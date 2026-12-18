@@ -61,5 +61,25 @@ jobs:
           assert "https://x.tld/redirect?next=/admin" in kw
           assert bh.collect_js(["https://x.tld/static/app.js"]) == ["https://x.tld/static/app.js"]
 
+          # v1.2: security headers, WAF/challenge, live discovery helpers
+          missing = bh.audit_security_headers({"content-security-policy": "default-src 'self'"})
+          assert "Content-Security-Policy" not in missing
+          assert "X-Frame-Options" in missing
+          assert bh.is_challenge_body("<title>Just a moment...</title>")
+          assert bh.is_challenge_response({"x-vercel-mitigated": "challenge"}, "")
+          assert bh.is_waf_deny({"x-vercel-mitigated": "deny"}, "Forbidden")
+
+          html = '<script src="/a.js"></script><a href="/login">x</a><a href="https://evil.tld/x">y</a>'
+          assets = bh.extract_page_urls(html, "https://example.com/", "example.com")
+          assert "https://example.com/a.js" in assets
+          assert "https://example.com/login" in assets
+          assert not any("evil.tld" in u for u in assets)
+
+          robots = ("Disallow: /login" + chr(10)
+                    + "Sitemap: http://localhost:3000/sitemap.xml" + chr(10))
+          rurls, paths, notes = bh.parse_robots(robots, "https://example.com/", "example.com")
+          assert paths == ["/login"], paths
+          assert notes and "localhost" in notes[0]
+
           print("offline logic tests passed")
           PY

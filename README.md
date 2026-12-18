@@ -7,7 +7,8 @@
 
 ```
 passive subdomain enum → DNS resolve → live probe → tech fingerprint
-      → URL harvest → parameter/file triage → JS secret hunt → report
+      → security header audit → URL harvest (archive + live HTML)
+      → parameter/file triage → JS secret hunt → report
 ```
 
 ## Why another recon tool?
@@ -24,6 +25,15 @@ What it does differently:
   produce hundreds of fake "directories".
 - **Source fallback chain** — Wayback throttles with 429 aggressively; it retries with
   backoff then falls back to CommonCrawl, OTX and urlscan.
+- **Live HTML asset discovery** — when archives are empty or throttled (fresh Next.js/SPA
+  deploys), it crawls the live homepage + `robots.txt`, follows `Disallow` pages and extracts
+  `<script src>`, `<link href>` and same-domain links — so `secrets` can find JS chunks that
+  were never archived.
+- **WAF-aware dir brute** — soft-404 baseline, bot-challenge detection (body + headers),
+  `x-vercel-mitigated: deny` filtering, redirect-chain reporting and adaptive backoff/retry
+  when challenges spike.
+- **Security header audit** — every live host is checked for CSP, X-Frame-Options, nosniff,
+  Referrer-Policy, HSTS and Permissions-Policy; missing headers land in the report.
 - **Cumulative report** — run `recon`, then `urls`, then `dirs` into the same output dir and
   every section lands in one `report.md`.
 - **Readable terminal UI** — colored header, boxed section banners, TTY-only progress bar and
@@ -50,10 +60,10 @@ python bh.py recon -d target.com
 
 | Command   | What it does |
 |-----------|--------------|
-| `recon`   | 6 passive sources (crt.sh, hackertarget, OTX, certspotter, urlscan, rapiddns) → DNS resolve → live probe → tech fingerprint |
-| `urls`    | Harvest from Wayback (retry/backoff), CommonCrawl, OTX url_list, urlscan → triage params, sensitive files, keywords |
-| `secrets` | Fetch JS bundles → 28 secret patterns (AWS/GCP/Stripe/GitHub/Slack/JWT/private keys...) + internal endpoint extraction |
-| `dirs`    | Directory brute force with soft-404 detection and optional extension expansion |
+| `recon`   | 6 passive sources → DNS resolve → live probe → tech fingerprint → missing security-header audit |
+| `urls`    | Harvest from Wayback (retry/backoff), CommonCrawl, OTX url_list, urlscan **plus live HTML** (scripts/links/robots/sitemap) → triage params, sensitive files, keywords |
+| `secrets` | Fetch JS bundles (from `urls.json`, live HTML discovery, or archive fallback) → 28 secret patterns + internal endpoint extraction |
+| `dirs`    | Directory brute force with soft-404 detection, WAF/challenge filtering, redirect reporting, adaptive retry and `--delay` throttling |
 | `all`     | `recon` + `urls` + `secrets` in one pass |
 
 ## Usage
@@ -73,6 +83,9 @@ python bh.py secrets -u https://target.com/static/app.js
 
 # 5. Directory brute force (built-in wordlist)
 python bh.py dirs -u https://target.com
+
+# 5b. Throttled brute force for sensitive / WAF-fronted targets
+python bh.py dirs -u https://target.com --threads 5 --delay 0.3
 
 # 6. Directory brute force + custom wordlist + extensions
 python bh.py dirs -u https://target.com \
@@ -111,7 +124,7 @@ box at the end of every command.
 
 ```
   ────────────────────────────────────────────────────────────────
-  ◆ bh.py v1.1  · Bug Hunter Lite  · zero-dep recon
+  ◆ bh.py v1.2  · Bug Hunter Lite  · zero-dep recon
   ────────────────────────────────────────────────────────────────
 
   ╭────────────────────────────────────────────────────────────────╮
@@ -133,6 +146,7 @@ box at the end of every command.
   ├────────────────────────────────────────────────────────────────┤
   │ live hosts  2 / 8                                              │
   │ tech stack  Cloudflare                                         │
+  │ sec headers 2 missing                                          │
   │ json        bh_out\example.com\hosts.json                      │
   │ report      bh_out\example.com\report.md                       │
   ╰────────────────────────────────────────────────────────────────╯
@@ -144,16 +158,16 @@ box at the end of every command.
 
 ```
 bh_out/<domain>/
-├── hosts.json     # subdomain, IP, status, server, title, tech
-├── urls.json      # all URLs + param/file/keyword triage
+├── hosts.json     # subdomain, IP, status, server, title, tech, missing headers
+├── urls.json      # all URLs (archive + live) + param/file/keyword triage + js_files
 ├── secrets.json   # secret hits per JS file
-├── dirs.json      # directory brute results
+├── dirs.json      # directory brute results (status, size, redirect target)
 └── report.md      # cumulative report
 ```
 
-`report.md` contains: summary table, live hosts table, resolving-but-dead hosts,
-parameterized URLs, sensitive files, JS secrets/endpoints, directory brute results,
-and a next-steps checklist.
+`report.md` contains: summary table, live hosts table, missing security headers, resolving-
+but-dead hosts, parameterized URLs, sensitive files, JS secrets/endpoints, directory brute
+results (with redirect targets), and a next-steps checklist.
 
 ## How detection works
 
@@ -162,6 +176,24 @@ that IP set is dropped.
 
 **Soft-404** — request a random path first, record status and body length. Any later path
 with the same status and a body length within 60 bytes is treated as "not found".
+
+**Challenge / WAF handling** — challenge interstitials are detected from body markers and
+`x-vercel-mitigated` / `cf-mitigated` headers. WAF deny pages (`deny`) are ignored instead of
+being reported as paths. If ≥25% of a dir pass is challenged, `dirs` pauses, lowers
+concurrency and retries only the blocked paths once (with at least 0.25s spacing).
+
+**Redirects in `dirs`** — requests are sent without auto-following redirects, so a 301/302/
+307/308 is recorded with its `Location` target instead of being misreported as a 200 page.
+
+**Live HTML discovery** — fetches the live homepage and `robots.txt`, extracts same-domain
+`<script src>`, `<link href>` and `<a href>` URLs, follows up to 5 concrete `Disallow` paths
+(skipping wildcards) and picks up `Sitemap:` URLs. A `localhost`/`127.0.0.1` sitemap in
+`robots.txt` is logged as a note. This runs even when Wayback returns 429 or has no history.
+
+**Security headers** — every live host is audited for `Content-Security-Policy`,
+`X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy`,
+`Strict-Transport-Security` and `Permissions-Policy`; missing ones are listed per host in
+`report.md`.
 
 **Tech fingerprint** — 36 signatures over headers + first 60 KB of body (CDN, server,
 framework, CMS, analytics, captcha).
@@ -179,15 +211,19 @@ candidates.
 
 - TLS verification is disabled on purpose (recon targets often have broken certs). Never
   use this for anything transactional.
-- Passive-only discovery. No DNS brute forcing — pair it with `puredns`/`shuffledns` if you
+- Passive archive sources are combined with a small live HTML crawl (homepage, robots.txt,
+  a few disallowed pages). No DNS brute forcing — pair it with `puredns`/`shuffledns` if you
   want active enumeration.
 - Built-in wordlist is 94 paths — a starter, not a replacement for SecLists.
-- Rate limiting the target is your responsibility. Lower `--threads` on sensitive targets.
+- Rate limiting the target is your responsibility. Lower `--threads`, raise `--delay`, or
+  keep the default `auto` color mode off when logging.
 - ANSI colors are opt-in via a TTY or `--color always`; piped output stays plain and safe
   to log.
 
 ## Roadmap
 
+- [x] Live HTML asset discovery (script/link/robots) — v1.2
+- [x] Security header audit + WAF deny filtering + adaptive dir retry — v1.2
 - [ ] Parameter fuzzer (auto-payload on triaged param URLs)
 - [ ] CORS / open-redirect / host-header checks
 - [ ] Subdomain takeover detector (dangling CNAME fingerprints)

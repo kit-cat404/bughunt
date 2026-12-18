@@ -31,6 +31,7 @@ import re
 import socket
 import ssl
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -38,7 +39,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
-VERSION = "1.1"
+VERSION = "1.2"
 MAXBODY = 3 * 1024 * 1024
 
 # ---------------------------------------------------------------- http layer
@@ -54,24 +55,43 @@ CTX.check_hostname = False
 CTX.verify_mode = ssl.CERT_NONE
 
 OPENER = None
+OPENER_NOREDIRECT = None
 PROXY = None
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _build_opener(proxy, no_redirect=False):
+    handlers = [urllib.request.HTTPSHandler(context=CTX)]
+    if no_redirect:
+        handlers.append(_NoRedirect())
+    if proxy:
+        handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    return urllib.request.build_opener(*handlers)
 
 
 def set_proxy(proxy):
     """proxy: http://user:pass@host:port or socks5://host:port (socks needs extra lib)"""
-    global OPENER, PROXY
+    global OPENER, OPENER_NOREDIRECT, PROXY
     PROXY = proxy
-    handlers = [urllib.request.HTTPSHandler(context=CTX)]
-    if proxy:
-        handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
-    OPENER = urllib.request.build_opener(*handlers)
+    OPENER = _build_opener(proxy, False)
+    OPENER_NOREDIRECT = _build_opener(proxy, True)
 
 
 set_proxy(None)
 
 
-def http(url, method="GET", timeout=15, headers=None, data=None, maxbody=MAXBODY):
-    """Return (status, headers_dict, body_text). Never raises for HTTP errors."""
+def http(url, method="GET", timeout=15, headers=None, data=None, maxbody=MAXBODY,
+         follow_redirects=True):
+    """Return (status, headers_dict, body_text). Never raises for HTTP errors.
+
+    With follow_redirects=False a 3xx is returned as-is (Location in headers),
+    which lets callers report redirect targets instead of silently following them.
+    """
+    opener = OPENER if follow_redirects else OPENER_NOREDIRECT
     req = urllib.request.Request(url, method=method, data=data)
     req.add_header("User-Agent", random.choice(UA_POOL))
     req.add_header("Accept", "*/*")
@@ -81,7 +101,7 @@ def http(url, method="GET", timeout=15, headers=None, data=None, maxbody=MAXBODY
         for k, v in headers.items():
             req.add_header(k, v)
     try:
-        with OPENER.open(req, timeout=timeout) as r:
+        with opener.open(req, timeout=timeout) as r:
             raw = r.read(maxbody)
             return r.status, {k.lower(): v for k, v in r.headers.items()}, decode(raw)
     except urllib.error.HTTPError as e:
@@ -477,7 +497,7 @@ def summary_box(title, rows):
     log("  " + paint("├" + "─" * inner + "┤", CYAN))
     for label, value, color in rows:
         lab = label[:label_w].ljust(label_w)
-        max_val = inner - 1 - 2 - label_w
+        max_val = inner - 4 - label_w
         val = value if len(value) <= max_val else "…" + value[-(max_val - 1):]
         visible = " " + lab + "  " + val
         pad = inner - len(visible)
@@ -609,6 +629,21 @@ def enumerate_subdomains(domain, threads=6):
 
 TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
 
+SECURITY_HEADERS = [
+    ("Content-Security-Policy", "content-security-policy"),
+    ("X-Frame-Options", "x-frame-options"),
+    ("X-Content-Type-Options", "x-content-type-options"),
+    ("Referrer-Policy", "referrer-policy"),
+    ("Strict-Transport-Security", "strict-transport-security"),
+    ("Permissions-Policy", "permissions-policy"),
+]
+
+
+def audit_security_headers(hdrs):
+    """Return list of missing baseline security header names."""
+    return [name for name, key in SECURITY_HEADERS
+            if not (hdrs.get(key) or "").strip()]
+
 
 def probe_host(host, timeout=12):
     """Return dict with status/url/server/title/tech/ips or None."""
@@ -635,6 +670,7 @@ def probe_host(host, timeout=12):
             "tech": tech,
             "ips": ips,
             "len": len(body or ""),
+            "headers_missing": audit_security_headers(hdrs),
         }
     return None
 
@@ -751,6 +787,138 @@ def collect_js(urls):
     return sorted(js)
 
 
+# --------------------------------------------------- live HTML asset discovery
+
+SCRIPT_SRC_RE = re.compile(
+    r"""<script\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))""", re.I)
+LINK_HREF_RE = re.compile(
+    r"""<link\b[^>]*\bhref\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))""", re.I)
+ANCHOR_HREF_RE = re.compile(
+    r"""<a\b[^>]*\bhref\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))""", re.I)
+
+
+def _attr_value(m):
+    return next((g for g in m.groups() if g), "")
+
+
+def _same_domain_url(raw, base_url, domain):
+    raw = (raw or "").strip()
+    if not raw or raw.startswith(("#", "javascript:", "mailto:", "tel:", "data:")):
+        return None
+    u = urllib.parse.urldefrag(urllib.parse.urljoin(base_url, raw))[0]
+    p = urllib.parse.urlparse(u)
+    if p.scheme not in ("http", "https"):
+        return None
+    host = (p.hostname or "").lower()
+    if not host or not is_sub_of(host, domain):
+        return None
+    return u
+
+
+def extract_page_urls(html, base_url, domain, include_links=True):
+    """Extract same-domain script/link (and optionally anchor) URLs from HTML."""
+    found = set()
+    for rx in (SCRIPT_SRC_RE, LINK_HREF_RE):
+        for m in rx.finditer(html or ""):
+            u = _same_domain_url(_attr_value(m), base_url, domain)
+            if u:
+                found.add(u)
+    if include_links:
+        for m in ANCHOR_HREF_RE.finditer(html or ""):
+            u = _same_domain_url(_attr_value(m), base_url, domain)
+            if u:
+                found.add(u)
+    return found
+
+
+def parse_robots(text, base_url, domain):
+    """Return (same-domain URLs, fetchable disallow paths, notes) from robots.txt."""
+    urls, paths, notes = set(), [], []
+    seen = set()
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        key, val = key.strip().lower(), val.strip()
+        if not val:
+            continue
+        if key == "sitemap":
+            u = _same_domain_url(val, base_url, domain)
+            if u:
+                urls.add(u)
+            if re.search(r"(?i)(localhost|127\.0\.0\.1)", val):
+                notes.append("robots.txt Sitemap points to %s" % val)
+        elif key == "disallow":
+            if "*" in val or val in ("/", ""):
+                continue
+            p = (val if val.startswith("/") else "/" + val).rstrip("/") or "/"
+            if p not in seen:
+                seen.add(p)
+                paths.append(p)
+    return urls, paths[:5], notes
+
+
+def live_discover(domain, timeout=12, max_pages=5):
+    """Fetch live homepage/robots/disallowed pages and extract JS/asset/page URLs.
+
+    Returns (urls_set, stats). Gives URL/JS discovery even when Wayback is 429
+    or the target has never been archived (common for fresh Next.js deploys).
+    """
+    domain = norm_host(domain)
+    base = None
+    home_html = ""
+    for scheme in ("https", "http"):
+        root = "%s://%s/" % (scheme, domain)
+        st, hdrs, body = http(root, timeout=timeout, maxbody=600 * 1024)
+        if st == 0:
+            continue
+        base = root
+        if is_challenge_body(body):
+            log("  [!] live discovery: homepage is a bot-challenge page (status %s)" % st)
+        else:
+            home_html = body or ""
+        break
+
+    stats = {"pages": 0, "urls": 0, "notes": [], "challenge": False}
+    if not base:
+        return set(), stats
+
+    urls = {base}
+    page_urls = [base]
+    if home_html:
+        urls |= extract_page_urls(home_html, base, domain)
+        stats["pages"] = 1
+    else:
+        stats["challenge"] = True
+
+    st, _, robots = http(base + "robots.txt", timeout=timeout, maxbody=200 * 1024)
+    if st == 200 and robots and not is_challenge_body(robots):
+        r_urls, paths, notes = parse_robots(robots, base, domain)
+        urls |= r_urls
+        stats["notes"].extend(notes)
+        for p in paths[:max_pages]:
+            page_url = urllib.parse.urljoin(base, p)
+            if page_url in page_urls:
+                continue
+            page_urls.append(page_url)
+            st2, _, body2 = http(page_url, timeout=timeout, maxbody=600 * 1024)
+            if st2 <= 0:
+                continue
+            if is_challenge_body(body2):
+                stats["challenge"] = True
+                continue
+            if st2 == 200 and body2:
+                urls.add(page_url)
+                urls |= extract_page_urls(body2, page_url, domain)
+                stats["pages"] += 1
+
+    urls = {u for u in urls
+            if is_sub_of((urllib.parse.urlparse(u).hostname or "").lower(), domain)}
+    stats["urls"] = len(urls)
+    return urls, stats
+
+
 # ------------------------------------------------------------ secret hunter
 
 def scan_secrets(text):
@@ -830,7 +998,35 @@ def soft404_len(base_url, timeout=10):
     return (st, len(body or ""), is_challenge_body(body))
 
 
-def brute_dirs(base_url, words, threads=25, timeout=10, extra_ext=None):
+def is_challenge_response(hdrs, body):
+    """True for body-level challenges and WAF challenge headers."""
+    if is_challenge_body(body):
+        return True
+    hdrs = hdrs or {}
+    if (hdrs.get("x-vercel-mitigated") or "").strip().lower() == "challenge":
+        return True
+    if (hdrs.get("cf-mitigated") or "").strip().lower() == "challenge":
+        return True
+    return False
+
+
+def is_waf_deny(hdrs, body):
+    """True if response is a WAF deny/block page, not an application resource."""
+    hdrs = hdrs or {}
+    if (hdrs.get("x-vercel-mitigated") or "").strip().lower() == "deny":
+        return True
+    if (hdrs.get("cf-mitigated") or "").strip().lower() == "deny":
+        return True
+    if hdrs.get("x-sucuri-id") and "access denied" in (body or "")[:500].lower():
+        return True
+    return False
+
+
+_CHALLENGE_SENTINEL = "__bh_challenge__"
+_WAF_SENTINEL = "__bh_waf_deny__"
+
+
+def brute_dirs(base_url, words, threads=25, timeout=10, extra_ext=None, delay=0.0):
     base = base_url.rstrip("/") + "/"
     w404, l404, base_challenge = soft404_len(base_url, timeout=timeout)
     log("  [*] soft-404 baseline: status=%s len=%s%s" % (w404, l404, " [CHALLENGE]" if base_challenge else ""))
@@ -851,23 +1047,37 @@ def brute_dirs(base_url, words, threads=25, timeout=10, extra_ext=None):
         words = list(dict.fromkeys(words))
 
     found = []
-    blocked = 0
+    total_words = len(words)
+    throttle_lock = threading.Lock()
+    next_slot = [0.0]
+
+    def throttle():
+        if delay <= 0:
+            return
+        with throttle_lock:
+            now = time.time()
+            wait = max(0.0, next_slot[0] - now)
+            next_slot[0] = max(now, next_slot[0]) + delay
+        if wait > 0:
+            time.sleep(wait)
 
     def worker(w):
-        nonlocal blocked
+        throttle()
         url = base + w.lstrip("/")
-        st, hdrs, body = http(url, timeout=timeout, maxbody=64 * 1024)
+        st, hdrs, body = http(url, timeout=timeout, maxbody=64 * 1024,
+                              follow_redirects=False)
         ln = len(body or "")
         if st == 0:
             return None
-        if is_challenge_body(body):
-            blocked += 1
-            return None
+        if is_challenge_response(hdrs, body):
+            return _CHALLENGE_SENTINEL
+        if is_waf_deny(hdrs, body):
+            return _WAF_SENTINEL
         if st in (404, 410):
             return None
         if st == w404 and abs(ln - l404) < 60:
             return None
-        return {
+        res = {
             "path": w,
             "url": url,
             "status": st,
@@ -875,28 +1085,62 @@ def brute_dirs(base_url, words, threads=25, timeout=10, extra_ext=None):
             "server": hdrs.get("server", ""),
             "ctype": hdrs.get("content-type", ""),
         }
+        loc = hdrs.get("location")
+        if st in (301, 302, 303, 307, 308) and loc:
+            res["redirect"] = urllib.parse.urljoin(url, loc)
+        return res
 
-    prog = Progress(len(words), "bruteforcing")
-    with ThreadPoolExecutor(max_workers=threads) as ex:
-        futs = {ex.submit(worker, w): w for w in words}
-        for fut in as_completed(futs):
-            try:
-                r = fut.result()
-            except Exception:
-                r = None
-            prog.update()
-            if r:
-                prog.clear()
-                found.append(r)
-                log("  [+] %s %-8s %s" % (
-                    paint("%-3s" % r["status"], BOLD, status_color(r["status"])),
-                    str(r["len"]) + "b", r["url"]))
-    prog.clear()
-    if blocked:
-        log("  [!] %d/%d responses were bot-challenge pages (WAF/anti-bot) — ignored." % (blocked, len(words)))
-        log("  [!] lower --threads or retry later for reliable results.")
-    found.sort(key=lambda x: (x["status"], x["path"]))
-    return found
+    def run_pass(paths, workers, label):
+        challenges, waf_hits = [], 0
+        prog = Progress(len(paths), label)
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = {ex.submit(worker, w): w for w in paths}
+            for fut in as_completed(futs):
+                w = futs[fut]
+                try:
+                    r = fut.result()
+                except Exception:
+                    r = None
+                prog.update()
+                if r == _CHALLENGE_SENTINEL:
+                    challenges.append(w)
+                elif r == _WAF_SENTINEL:
+                    waf_hits += 1
+                elif r:
+                    prog.clear()
+                    found.append(r)
+                    extra = " -> " + r["redirect"] if r.get("redirect") else ""
+                    log("  [+] %s %-8s %s%s" % (
+                        paint("%-3s" % r["status"], BOLD, status_color(r["status"])),
+                        str(r["len"]) + "b", r["url"], extra))
+        prog.clear()
+        return challenges, waf_hits
+
+    blocked_paths, waf = run_pass(words, threads, "bruteforcing")
+    if waf:
+        log("  [!] %d WAF-deny response(s) ignored (block page, not a real path)." % waf)
+
+    if blocked_paths:
+        ratio = len(blocked_paths) / float(total_words or 1)
+        log("  [!] %d/%d responses were bot-challenge pages (WAF/anti-bot)." % (len(blocked_paths), total_words))
+        if ratio >= 0.25 and blocked_paths:
+            retry_threads = max(1, min(threads // 2, 4))
+            delay = max(delay, 0.25)
+            log("  [*] challenge ratio high (%.0f%%) — pausing 6s, retrying %d path(s) at %d threads, delay %.2fs"
+                % (ratio * 100, len(blocked_paths), retry_threads, delay))
+            time.sleep(6)
+            blocked2, waf2 = run_pass(blocked_paths, retry_threads, "retrying")
+            if waf2:
+                log("  [!] %d WAF-deny response(s) ignored during retry." % waf2)
+            if blocked2:
+                log("  [!] %d path(s) still challenge after retry — results incomplete." % len(blocked2))
+                log("  [!] lower --threads, add --delay, or retry later.")
+        else:
+            log("  [!] lower --threads or add --delay for full coverage.")
+
+    uniq = {r["path"]: r for r in found}
+    all_found = sorted(uniq.values(), key=lambda x: (x["status"], x["path"]))
+    return all_found
 
 
 # ------------------------------------------------------------------ report
@@ -954,7 +1198,7 @@ def write_report(outdir, domain, data):
     a("| URLs harvested | %d |" % len(data.get("urls") or []))
     a("| URLs with params | %d |" % len(data.get("param_urls") or []))
     a("| JS files scanned | %d |" % len(data.get("js_files") or []))
-    a("| Secret hits | %d |" % sum(len(r["secrets"]) for r in (data.get("js_hits") or [])))
+    a("| Secret hits | %d |" % sum(len(r.get("secrets") or []) for r in (data.get("js_hits") or []) if isinstance(r, dict)))
     a("")
 
     if live:
@@ -968,6 +1212,16 @@ def write_report(outdir, domain, data):
                 ", ".join(h.get("tech") or [])[:60] or "-",
                 (h.get("title") or "-")[:50].replace("|", "\\|"),
             ))
+        a("")
+
+    hdr_hosts = [h for h in live if h.get("headers_missing")]
+    if hdr_hosts:
+        a("## Missing Security Headers")
+        a("")
+        a("| Host | Missing |")
+        a("|---|---|")
+        for h in sorted(hdr_hosts, key=lambda x: x["host"]):
+            a("| `%s` | %s |" % (h["host"], ", ".join(h["headers_missing"])))
         a("")
 
     dead = [h for h in hosts if not h.get("status")]
@@ -998,20 +1252,24 @@ def write_report(outdir, domain, data):
         a("## JS Secrets & Endpoints")
         a("")
         for r in js_hits:
-            a("### `%s`" % r["url"])
+            if not isinstance(r, dict):
+                continue
+            a("### `%s`" % r.get("url", "?"))
             a("")
-            if r["secrets"]:
+            secrets = r.get("secrets") or []
+            endpoints = r.get("endpoints") or []
+            if secrets:
                 a("**Secrets:**")
                 a("")
                 a("```")
-                for name, val in r["secrets"][:40]:
+                for name, val in secrets[:40]:
                     a("[%s] %s" % (name, val))
                 a("```")
                 a("")
-            if r["endpoints"]:
+            if endpoints:
                 a("**Endpoints:**")
                 a("")
-                for e in r["endpoints"][:60]:
+                for e in endpoints[:60]:
                     a("- `%s`" % e)
                 a("")
 
@@ -1019,10 +1277,12 @@ def write_report(outdir, domain, data):
     if dirs:
         a("## Directory Brute Results")
         a("")
-        a("| Status | Size | URL | Type |")
-        a("|---|---|---|---|")
+        a("| Status | Size | URL | Redirect | Type |")
+        a("|---|---|---|---|---|")
         for d in dirs:
-            a("| %s | %s | %s | %s |" % (d["status"], d["len"], d["url"], d["ctype"][:40]))
+            a("| %s | %s | %s | %s | %s |" % (
+                d.get("status"), d.get("len"), d.get("url"),
+                d.get("redirect") or "-", (d.get("ctype") or "")[:40]))
         a("")
 
     a("## Next Steps")
@@ -1103,9 +1363,11 @@ def cmd_recon(args):
     data["hosts"] = all_hosts
     jp = save_json(outdir, "hosts.json", all_hosts)
     rp = write_report(outdir, domain, data)
+    missing_hdrs = sum(len(h.get("headers_missing") or []) for h in hosts)
     summary_box("RECON COMPLETE", [
         ("live hosts", "%d / %d" % (len(hosts), len(subs)), GREEN if hosts else YELLOW),
         ("tech stack", " | ".join(sorted({t for h in hosts for t in (h.get("tech") or [])})[:4]) or "-"),
+        ("sec headers", "%d missing" % missing_hdrs, YELLOW if missing_hdrs else GREEN),
         ("json", jp),
         ("report", rp),
     ])
@@ -1138,7 +1400,14 @@ def cmd_urls(args):
     log("  [+] urlscan: %d" % len(us))
     urls |= us
 
-    urls = sorted(u for u in urls if is_sub_of(urllib.parse.urlparse(u).hostname or "", domain))
+    log("  [*] live html assets...")
+    live, lstats = live_discover(domain, timeout=args.timeout)
+    for note in lstats.get("notes") or []:
+        log("  [!] %s" % note)
+    log("  [+] live html: %d urls (%d pages)" % (len(live), lstats.get("pages", 0)))
+    urls |= live
+
+    urls = sorted(u for u in urls if is_sub_of((urllib.parse.urlparse(u).hostname or "").lower(), domain))[: args.limit]
     params, files, kw = triage_urls(urls)
     log("  [*] total %d | params %d | files %d | keyword %d" % (len(urls), len(params), len(files), len(kw)))
 
@@ -1175,14 +1444,34 @@ def cmd_secrets(args):
     elif domain:
         uj = os.path.join(outdir, "urls.json")
         if os.path.exists(uj):
-            with open(uj, encoding="utf-8") as f:
-                urls = json.load(f).get("js_files", [])
-        else:
-            log("  [!] no urls.json; harvesting first")
+            try:
+                with open(uj, encoding="utf-8") as f:
+                    urls = json.load(f).get("js_files", []) or []
+            except Exception:
+                urls = []
+        log("  [*] discovering live JS from HTML...")
+        live, lstats = live_discover(domain, timeout=args.timeout)
+        live_js = collect_js(live)
+        if live_js:
+            log("  [+] live discovery: %d JS file(s)" % len(live_js))
+        urls = sorted(set(urls) | set(live_js))
+        if not urls:
+            log("  [!] no live JS files; trying archive sources")
             urls = collect_js(urls_wayback(domain, args.limit) | urls_commoncrawl(domain, args.limit))
     if not urls:
         log("  [-] no JS files found")
-        return {"domain": domain, "js_hits": []}
+        data = load_previous(outdir)
+        data["domain"] = domain
+        data["js_files"] = []
+        save_json(outdir, "secrets.json", data.get("js_hits") or [])
+        rp = write_report(outdir, domain or "js_scan", data)
+        summary_box("JS SECRET HUNT COMPLETE", [
+            ("scanned", 0),
+            ("with findings", 0),
+            ("secret hits", 0, GREEN),
+            ("report", rp),
+        ])
+        return data
 
     urls = urls[: args.max_js]
     log("  [*] scanning %d JS files..." % len(urls))
@@ -1223,7 +1512,8 @@ def cmd_dirs(args):
     log("  [*] %d words, %d threads" % (len(words), args.threads))
 
     ext = args.ext.split(",") if args.ext else None
-    found = brute_dirs(base, words, threads=args.threads, timeout=args.timeout, extra_ext=ext)
+    found = brute_dirs(base, words, threads=args.threads, timeout=args.timeout,
+                       extra_ext=ext, delay=args.delay)
 
     data = load_previous(outdir)
     data.setdefault("domain", host)
@@ -1287,6 +1577,8 @@ examples:
         sp.add_argument("--proxy", help="http(s) proxy, e.g. http://127.0.0.1:8080")
         sp.add_argument("--timeout", type=int, default=12, help="per-request timeout (s)")
         sp.add_argument("--threads", type=int, default=25, help="concurrency")
+        sp.add_argument("--delay", type=float, default=0.0,
+                        help="min seconds between requests for dirs (default 0)")
         sp.add_argument("--color", choices=["auto", "always", "never"], default="auto",
                         help="ANSI color mode (default: auto, off when piped)")
 
