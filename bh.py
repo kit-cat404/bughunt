@@ -1,0 +1,1123 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+bh.py - Bug Hunter Lite Toolkit
+================================
+Zero-dependency (stdlib only) recon pipeline for bug bounty / pentest.
+
+Modules:
+  recon   : passive subdomain enum -> DNS resolve -> live host -> tech fingerprint
+  urls    : wayback + commoncrawl URL harvest -> param / extension / keyword triage
+  secrets : fetch JS bundles -> regex hunt API keys, tokens, endpoints
+  dirs    : directory brute force with soft-404 detection
+  all     : recon + urls + secrets in one shot -> report.md
+  report  : regenerate report.md from saved json
+
+Usage:
+  python bh.py recon   -d example.com
+  python bh.py urls    -d example.com
+  python bh.py secrets -d example.com
+  python bh.py dirs    -u https://example.com
+  python bh.py all     -d example.com
+
+Author: operator tooling. Use only on assets inside your scope.
+"""
+
+import argparse
+import json
+import os
+import random
+import re
+import socket
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+
+VERSION = "1.0"
+MAXBODY = 3 * 1024 * 1024
+
+# ---------------------------------------------------------------- http layer
+
+UA_POOL = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15",
+    "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0",
+]
+
+CTX = ssl.create_default_context()
+CTX.check_hostname = False
+CTX.verify_mode = ssl.CERT_NONE
+
+OPENER = None
+PROXY = None
+
+
+def set_proxy(proxy):
+    """proxy: http://user:pass@host:port or socks5://host:port (socks needs extra lib)"""
+    global OPENER, PROXY
+    PROXY = proxy
+    handlers = [urllib.request.HTTPSHandler(context=CTX)]
+    if proxy:
+        handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    OPENER = urllib.request.build_opener(*handlers)
+
+
+set_proxy(None)
+
+
+def http(url, method="GET", timeout=15, headers=None, data=None, maxbody=MAXBODY):
+    """Return (status, headers_dict, body_text). Never raises for HTTP errors."""
+    req = urllib.request.Request(url, method=method, data=data)
+    req.add_header("User-Agent", random.choice(UA_POOL))
+    req.add_header("Accept", "*/*")
+    req.add_header("Accept-Encoding", "identity")
+    req.add_header("Connection", "close")
+    if headers:
+        for k, v in headers.items():
+            req.add_header(k, v)
+    try:
+        with OPENER.open(req, timeout=timeout) as r:
+            raw = r.read(maxbody)
+            return r.status, {k.lower(): v for k, v in r.headers.items()}, decode(raw)
+    except urllib.error.HTTPError as e:
+        try:
+            raw = e.read(maxbody)
+        except Exception:
+            raw = b""
+        hdrs = {k.lower(): v for k, v in (e.headers.items() if e.headers else [])}
+        return e.code, hdrs, decode(raw)
+    except Exception as e:
+        return 0, {}, "%s: %s" % (type(e).__name__, e)
+
+
+def decode(raw):
+    if not raw:
+        return ""
+    try:
+        return raw.decode("utf-8", "replace")
+    except Exception:
+        return raw.decode("latin-1", "replace")
+
+
+def get_json(url, timeout=25):
+    st, _, body = http(url, timeout=timeout)
+    if st != 200 or not body:
+        return None
+    try:
+        return json.loads(body)
+    except Exception:
+        return None
+
+
+# ------------------------------------------------------------ dns / host ops
+
+def resolve(host):
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+        return sorted({i[4][0] for i in infos})
+    except Exception:
+        return []
+
+
+def detect_wildcard(domain):
+    """Random label that resolves => wildcard DNS. Returns set of wildcard IPs."""
+    rnd = "bh%s.%s" % (''.join(random.choice('abcdefghijklmnopqrstuvwxyz0123456789') for _ in range(12)), domain)
+    return set(resolve(rnd))
+
+
+# ------------------------------------------------------- tech fingerprints
+
+TECH = [
+    ("Cloudflare",      [r"cloudflare", r"__cfduid", r"cf-ray"]),
+    ("Akamai",          [r"akamai", r"akamai-ghost"]),
+    ("AWS CloudFront",  [r"cloudfront", r"x-amz-cf-id"]),
+    ("Fastly",          [r"fastly", r"x-served-by"]),
+    ("Nginx",           [r"^nginx"]),
+    ("Apache",          [r"^apache"]),
+    ("IIS",             [r"^microsoft-iis"]),
+    ("LiteSpeed",       [r"litespeed"]),
+    ("OpenResty",       [r"openresty"]),
+    ("Caddy",           [r"^caddy"]),
+    ("Express/Node",    [r"x-powered-by:\s*express", r"express"]),
+    ("PHP",             [r"x-powered-by:\s*php", r"\.php"]),
+    ("ASP.NET",         [r"x-aspnet-version", r"x-powered-by:\s*asp\.net", r"__viewstate"]),
+    ("Django",          [r"csrftoken", r"django"]),
+    ("Laravel",         [r"laravel_session", r"x-powered-by:\s*laravel"]),
+    ("Rails",           [r"_rails_session", r"x-runtime"]),
+    ("Spring Boot",     [r"whitelabel error page", r"x-application-context"]),
+    ("Next.js",         [r"__next_data__", r"/_next/static/"]),
+    ("Nuxt",            [r"__nuxt__", r"/_nuxt/"]),
+    ("React",           [r"data-reactroot", r"react-dom"]),
+    ("Vue",             [r"data-v-", r"vue\.js", r"__vue__"]),
+    ("Angular",         [r"ng-version", r"ng-app"]),
+    ("jQuery",          [r"jquery"]),
+    ("Bootstrap",       [r"bootstrap\.min\.(css|js)"]),
+    ("WordPress",       [r"wp-content", r"wp-includes", r"/wp-json/"]),
+    ("Drupal",          [r"drupal", r"sites/default/files"]),
+    ("Joomla",          [r"/media/jui/", r"joomla"]),
+    ("Magento",         [r"mage/cookies", r"magento"]),
+    ("Shopify",         [r"cdn\.shopify\.com", r"shopify"]),
+    ("Ghost",           [r"ghost-url", r"content=\"ghost"]),
+    ("Swagger UI",      [r"swagger-ui", r"swagger\.json"]),
+    ("GraphQL",         [r"graphql", r"/graphiql"]),
+    ("Firebase",        [r"firebaseio\.com", r"firebase"]),
+    ("Sentry",          [r"sentry\.io", r"sentry-dsn"]),
+    ("Google Analytics",[r"googletagmanager", r"google-analytics"]),
+    ("Cloudflare Turnstile", [r"challenges\.cloudflare\.com"]),
+    ("reCAPTCHA",       [r"google\.com/recaptcha", r"grecaptcha"]),
+]
+
+INTERESTING_EXT = re.compile(
+    r"\.(?:php\d?|asp|aspx|ashx|asmx|jsp|jspx|do|action|cgi|pl|py|rb|"
+    r"json|xml|yml|yaml|env|ini|conf|config|cfg|log|sql|bak|old|backup|swp|"
+    r"zip|tar|gz|rar|7z|db|sqlite|pem|key|p12|pfx|crt|git|svn|DS_Store)(?:$|[?#])",
+    re.I,
+)
+
+INTERESTING_KW = re.compile(
+    r"(?:^|[?&/])(?:redirect|url|next|return|returnurl|continue|dest|destination|"
+    r"callback|cb|target|rurl|out|view|file|filename|path|folder|dir|document|"
+    r"download|upload|load|page|template|include|require|src|source|"
+    r"id|uid|user|account|order|invoice|item|product|token|key|api_key|apikey|"
+    r"secret|password|passwd|pwd|email|mail|debug|test|admin|role|is_admin|"
+    r"format|type|action|cmd|exec|query|search|q|lang|locale|host|domain|"
+    r"proxy|wsdl|soap|xml|jsonp|callback)(?:=|/|$)",
+    re.I,
+)
+
+SECRET_PATTERNS = [
+    ("AWS Access Key",        r"\bAKIA[0-9A-Z]{16}\b"),
+    ("AWS Secret Key",        r"(?i)aws_?secret_?access_?key\s*[:=]\s*['\"]?([A-Za-z0-9/+=]{40})"),
+    ("Google API Key",        r"\bAIza[0-9A-Za-z\-_]{35}\b"),
+    ("Google OAuth Client",   r"\b[0-9]{8,}-[0-9a-z]{32}\.apps\.googleusercontent\.com\b"),
+    ("Stripe Secret",         r"\b(?:sk|rk)_live_[0-9a-zA-Z]{20,}\b"),
+    ("Stripe Publishable",    r"\bpk_live_[0-9a-zA-Z]{20,}\b"),
+    ("GitHub Token",          r"\bgh[pousr]_[A-Za-z0-9]{36,}\b"),
+    ("GitLab Token",          r"\bglpat-[A-Za-z0-9\-_]{20,}\b"),
+    ("Slack Token",           r"\bxox[baprs]-[0-9A-Za-z\-]{10,}\b"),
+    ("Slack Webhook",         r"https://hooks\.slack\.com/services/T[0-9A-Za-z_]+/B[0-9A-Za-z_]+/[0-9A-Za-z_]+"),
+    ("Private Key Block",     r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY(?: BLOCK)?-----"),
+    ("JWT",                   r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
+    ("Firebase DB",           r"https://[a-z0-9\-]+\.firebaseio\.com"),
+    ("Firebase API Key",      r"(?i)firebase[^0-9a-z]{0,20}AIza[0-9A-Za-z\-_]{35}"),
+    ("Mapbox Token",          r"\bpk\.[A-Za-z0-9\-_]{60,}\b"),
+    ("SendGrid Key",          r"\bSG\.[A-Za-z0-9_\-]{22}\.[A-Za-z0-9_\-]{43}\b"),
+    ("Twilio Key",            r"\bSK[0-9a-fA-F]{32}\b"),
+    ("Heroku Key",            r"(?i)heroku[^0-9a-z]{0,20}[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"),
+    ("NPM Token",             r"\bnpm_[A-Za-z0-9]{36}\b"),
+    ("DigitalOcean Token",    r"\bdop_v1_[a-f0-9]{64}\b"),
+    ("Shopify Token",         r"\bshp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}\b"),
+    ("Discord Webhook",       r"https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/[0-9]+/[A-Za-z0-9\-_]+"),
+    ("Discord Token",         r"\b(?:mfa\.[A-Za-z0-9\-_]{80,}|[A-Za-z0-9\-_]{24,26}\.[A-Za-z0-9\-_]{6}\.[A-Za-z0-9\-_]{25,30})\b"),
+    ("Telegram Bot Token",    r"\b[0-9]{8,10}:[A-Za-z0-9_\-]{35}\b"),
+    ("Basic Auth in URL",     r"\b(?:https?|ftp)://[^/\s:@]{2,}:[^/\s:@]{2,}@[^\s/]+"),
+    ("Generic Secret Assign", r"(?i)(?:api[_-]?key|api[_-]?secret|access[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key)\s*[:=]\s*['\"]([A-Za-z0-9_\-\.]{16,80})['\"]"),
+]
+
+ENDPOINT_RE = re.compile(
+    r"[\"'`]((?:https?://[^\"'`\s]{4,200})|(?:/(?:api|v[0-9]|graphql|rest|internal|admin|oauth|auth|user|account|payment|webhook)[^\"'`\s]{1,150}))[\"'`]",
+    re.I,
+)
+
+DEFAULT_WORDLIST = """admin
+administrator
+api
+api/v1
+api/v2
+app
+assets
+backup
+backups
+config
+config.json
+console
+dashboard
+db
+debug
+dev
+docs
+download
+env
+.env
+.git
+.git/config
+.git/HEAD
+.svn
+.htaccess
+.htpasswd
+.idea
+.vscode
+logs
+login
+logout
+metrics
+monitoring
+old
+panel
+phpinfo.php
+private
+prod
+public
+register
+robots.txt
+s3
+s3.yml
+secret
+secrets
+server-status
+settings
+setup
+shell
+sql
+sqlite
+staging
+static
+status
+storage
+swagger
+swagger-ui
+swagger.json
+test
+tmp
+upload
+uploads
+user
+users
+v1
+v2
+web.config
+wp-admin
+wp-config.php
+wp-content
+wp-json
+xmlrpc.php
+graphql
+graphiql
+actuator
+actuator/env
+actuator/health
+actuator/heapdump
+health
+healthz
+info
+version
+debug.log
+error.log
+access.log
+backup.zip
+backup.sql
+database.sql
+dump.sql
+dump.tar.gz
+site.zip
+www.zip
+config.php.bak
+index.php.bak
+""".split()
+
+
+# --------------------------------------------------------------- utilities
+
+def norm_host(h):
+    h = h.strip().lower().strip(".")
+    h = re.sub(r"^\*\.", "", h)
+    h = h.split("/")[0].split(":")[0]
+    return h
+
+
+def is_sub_of(host, domain):
+    return host == domain or host.endswith("." + domain)
+
+
+def base_domain(host):
+    parts = host.split(".")
+    if len(parts) <= 2:
+        return host
+    two_level = {"co", "com", "net", "org", "gov", "ac", "edu", "or", "ne", "go", "mil", "sch", "web", "my"}
+    if parts[-2] in two_level and len(parts) >= 3:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:])
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def banner(title):
+    log("")
+    log("=" * 70)
+    log("  " + title)
+    log("=" * 70)
+
+
+# ------------------------------------------------------- subdomain sources
+
+def src_crtsh(domain):
+    out = set()
+    data = get_json("https://crt.sh/?q=%%25.%s&output=json" % domain, timeout=40)
+    if isinstance(data, list):
+        for row in data:
+            for name in str(row.get("name_value", "")).split("\n"):
+                out.add(norm_host(name))
+    return out
+
+
+def src_hackertarget(domain):
+    out = set()
+    st, _, body = http("https://api.hackertarget.com/hostsearch/?q=%s" % domain, timeout=30)
+    if st == 200 and "," in body:
+        for line in body.splitlines():
+            if "," in line:
+                out.add(norm_host(line.split(",")[0]))
+    return out
+
+
+def src_otx(domain):
+    out = set()
+    data = get_json("https://otx.alienvault.com/api/v1/indicators/domain/%s/passive_dns" % domain, timeout=30)
+    if isinstance(data, dict):
+        for rec in data.get("passive_dns", []) or []:
+            out.add(norm_host(rec.get("hostname", "")))
+    return out
+
+
+def src_certspotter(domain):
+    out = set()
+    data = get_json(
+        "https://api.certspotter.com/v1/issuances?domain=%s&include_subdomains=true&expand=dns_names" % domain,
+        timeout=30,
+    )
+    if isinstance(data, list):
+        for row in data:
+            for name in row.get("dns_names", []) or []:
+                out.add(norm_host(name))
+    return out
+
+
+def src_urlscan(domain):
+    out = set()
+    data = get_json("https://urlscan.io/api/v1/search/?q=domain:%s&size=1000" % domain, timeout=30)
+    if isinstance(data, dict):
+        for row in data.get("results", []) or []:
+            dom = (row.get("page") or {}).get("domain")
+            if dom:
+                out.add(norm_host(dom))
+    return out
+
+
+def src_rapiddns(domain):
+    out = set()
+    st, _, body = http("https://rapiddns.io/subdomain/%s?full=1" % domain, timeout=30)
+    if st == 200 and body:
+        for m in re.finditer(r">([A-Za-z0-9_\-\.]+\.%s)<" % re.escape(domain), body):
+            out.add(norm_host(m.group(1)))
+    return out
+
+
+SUBDOMAIN_SOURCES = [
+    ("crt.sh", src_crtsh),
+    ("hackertarget", src_hackertarget),
+    ("alienvault-otx", src_otx),
+    ("certspotter", src_certspotter),
+    ("urlscan", src_urlscan),
+    ("rapiddns", src_rapiddns),
+]
+
+
+def enumerate_subdomains(domain, threads=6):
+    found = set()
+    with ThreadPoolExecutor(max_workers=threads) as ex:
+        futs = {ex.submit(fn, domain): name for name, fn in SUBDOMAIN_SOURCES}
+        for fut in as_completed(futs):
+            name = futs[fut]
+            try:
+                res = fut.result()
+            except Exception as e:
+                log("  [-] %-16s error: %s" % (name, e))
+                continue
+            clean = {h for h in res if h and is_sub_of(h, domain) and re.match(r"^[a-z0-9_\-\.]+$", h)}
+            found |= clean
+            log("  [+] %-16s %5d hosts" % (name, len(clean)))
+    return sorted(found)
+
+
+# --------------------------------------------------------- live host probe
+
+TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
+
+
+def probe_host(host, timeout=12):
+    """Return dict with status/url/server/title/tech/ips or None."""
+    ips = resolve(host)
+    if not ips:
+        return None
+    for scheme in ("https", "http"):
+        url = "%s://%s/" % (scheme, host)
+        st, hdrs, body = http(url, timeout=timeout, maxbody=200 * 1024)
+        if st == 0:
+            continue
+        title = ""
+        m = TITLE_RE.search(body or "")
+        if m:
+            title = re.sub(r"\s+", " ", m.group(1)).strip()[:120]
+        blob = ("\n".join("%s: %s" % kv for kv in hdrs.items()) + "\n" + (body or "")[:60000]).lower()
+        tech = sorted({name for name, pats in TECH if any(re.search(p, blob) for p in pats)})
+        return {
+            "host": host,
+            "url": url,
+            "status": st,
+            "server": hdrs.get("server", ""),
+            "title": title,
+            "tech": tech,
+            "ips": ips,
+            "len": len(body or ""),
+        }
+    return None
+
+
+# -------------------------------------------------------------- url harvest
+
+def urls_wayback(domain, limit=5000):
+    """CDX API with retry/backoff — it 429s aggressively under load."""
+    out = set()
+    q = (
+        "http://web.archive.org/cdx/search/cdx?url=*.%s/*&output=json&fl=original"
+        "&collapse=urlkey&filter=statuscode:200&limit=%d" % (domain, limit)
+    )
+    for attempt in range(3):
+        st, _, body = http(q, timeout=60)
+        if st == 200 and body.strip().startswith("["):
+            try:
+                data = json.loads(body)
+            except Exception:
+                data = []
+            for row in data[1:]:
+                if row:
+                    out.add(row[0])
+            return out
+        if st in (429, 503):
+            wait = 4 * (attempt + 1)
+            log("  [!] wayback %s, retry in %ds" % (st, wait))
+            time.sleep(wait)
+            continue
+        break
+    return out
+
+
+def urls_otx(domain, limit=5000):
+    """AlienVault OTX URL list — good fallback when wayback throttles."""
+    out = set()
+    page = 1
+    while len(out) < limit and page <= 10:
+        data = get_json(
+            "https://otx.alienvault.com/api/v1/indicators/domain/%s/url_list?limit=500&page=%d"
+            % (domain, page),
+            timeout=30,
+        )
+        if not isinstance(data, dict):
+            break
+        rows = data.get("url_list") or []
+        if not rows:
+            break
+        for row in rows:
+            u = row.get("url")
+            if u:
+                out.add(u)
+        if not data.get("has_next"):
+            break
+        page += 1
+    return out
+
+
+def urls_urlscan(domain, limit=5000):
+    out = set()
+    data = get_json("https://urlscan.io/api/v1/search/?q=domain:%s&size=1000" % domain, timeout=30)
+    if isinstance(data, dict):
+        for row in data.get("results", []) or []:
+            u = (row.get("page") or {}).get("url")
+            if u:
+                out.add(u)
+            if len(out) >= limit:
+                break
+    return out
+
+
+def urls_commoncrawl(domain, limit=5000):
+    out = set()
+    idx = get_json("https://index.commoncrawl.org/collinfo.json", timeout=30)
+    if not isinstance(idx, list) or not idx:
+        return out
+    api = idx[0].get("cdx-api")
+    if not api:
+        return out
+    st, _, body = http(
+        "%s?url=*.%s&output=json&fl=url&collapse=urlkey&limit=%d" % (api, domain, limit),
+        timeout=60,
+    )
+    if st == 200 and body:
+        for line in body.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                out.add(json.loads(line)["url"])
+            except Exception:
+                continue
+    return out
+
+
+def triage_urls(urls):
+    params, files, kw = [], [], []
+    for u in urls:
+        if "?" in u:
+            params.append(u)
+        if INTERESTING_EXT.search(u):
+            files.append(u)
+        if INTERESTING_KW.search(u):
+            kw.append(u)
+    return sorted(set(params)), sorted(set(files)), sorted(set(kw))
+
+
+def collect_js(urls):
+    js = set()
+    for u in urls:
+        path = urllib.parse.urlparse(u).path.lower()
+        if path.endswith(".js") or ".js?" in u.lower():
+            js.add(u)
+    return sorted(js)
+
+
+# ------------------------------------------------------------ secret hunter
+
+def scan_secrets(text):
+    hits = []
+    for name, pat in SECRET_PATTERNS:
+        for m in re.finditer(pat, text):
+            val = m.group(0)
+            if len(val) > 300:
+                val = val[:300] + "..."
+            hits.append((name, val))
+    return hits
+
+
+def extract_endpoints(text):
+    eps = set()
+    for m in ENDPOINT_RE.finditer(text):
+        ep = m.group(1).strip()
+        if len(ep) < 4:
+            continue
+        eps.add(ep)
+    return sorted(eps)[:400]
+
+
+def hunt_js(urls, threads=20, timeout=15):
+    results = []
+    if not urls:
+        return results
+
+    def worker(u):
+        st, _, body = http(u, timeout=timeout, maxbody=MAXBODY)
+        if st != 200 or not body:
+            return None
+        return {
+            "url": u,
+            "size": len(body),
+            "secrets": scan_secrets(body),
+            "endpoints": extract_endpoints(body),
+        }
+
+    with ThreadPoolExecutor(max_workers=threads) as ex:
+        futs = {ex.submit(worker, u): u for u in urls}
+        for fut in as_completed(futs):
+            try:
+                r = fut.result()
+            except Exception:
+                r = None
+            if r and (r["secrets"] or r["endpoints"]):
+                results.append(r)
+    results.sort(key=lambda x: -len(x["secrets"]))
+    return results
+
+
+# ----------------------------------------------------------- dir brute force
+
+def soft404_len(base_url, timeout=10):
+    rnd = "bh-%s-%d" % (''.join(random.choice('abcdefghijklmnopqrstuvwxyz') for _ in range(10)), random.randint(100, 999))
+    url = base_url.rstrip("/") + "/" + rnd
+    st, _, body = http(url, timeout=timeout, maxbody=100 * 1024)
+    return (st, len(body or ""))
+
+
+def brute_dirs(base_url, words, threads=25, timeout=10, extra_ext=None):
+    base = base_url.rstrip("/") + "/"
+    w404, l404 = soft404_len(base_url, timeout=timeout)
+    log("  [*] soft-404 baseline: status=%s len=%s" % (w404, l404))
+
+    words = list(dict.fromkeys(words))
+    if extra_ext:
+        ext_words = []
+        for w in words:
+            if "." not in w:
+                for e in extra_ext:
+                    ext_words.append(w + "." + e)
+        words += ext_words
+        words = list(dict.fromkeys(words))
+
+    found = []
+
+    def worker(w):
+        url = base + w.lstrip("/")
+        st, hdrs, body = http(url, timeout=timeout, maxbody=64 * 1024)
+        ln = len(body or "")
+        if st == 0:
+            return None
+        if st in (404, 410):
+            return None
+        if st == w404 and abs(ln - l404) < 60:
+            return None
+        return {
+            "path": w,
+            "url": url,
+            "status": st,
+            "len": ln,
+            "server": hdrs.get("server", ""),
+            "ctype": hdrs.get("content-type", ""),
+        }
+
+    with ThreadPoolExecutor(max_workers=threads) as ex:
+        futs = {ex.submit(worker, w): w for w in words}
+        for fut in as_completed(futs):
+            try:
+                r = fut.result()
+            except Exception:
+                r = None
+            if r:
+                found.append(r)
+                log("  [+] %-3s %-8s %s" % (r["status"], str(r["len"]) + "b", r["url"]))
+    found.sort(key=lambda x: (x["status"], x["path"]))
+    return found
+
+
+# ------------------------------------------------------------------ report
+
+def load_previous(outdir):
+    """Merge results from earlier runs in the same outdir so report stays cumulative."""
+    d = {}
+    if not os.path.isdir(outdir):
+        return d
+    try:
+        with open(os.path.join(outdir, "hosts.json"), encoding="utf-8") as f:
+            d["hosts"] = json.load(f)
+    except Exception:
+        pass
+    try:
+        with open(os.path.join(outdir, "urls.json"), encoding="utf-8") as f:
+            obj = json.load(f)
+        if isinstance(obj, dict):
+            d.update(obj)
+    except Exception:
+        pass
+    try:
+        with open(os.path.join(outdir, "secrets.json"), encoding="utf-8") as f:
+            d["js_hits"] = json.load(f)
+    except Exception:
+        pass
+    try:
+        with open(os.path.join(outdir, "dirs.json"), encoding="utf-8") as f:
+            d["dirs"] = json.load(f)
+    except Exception:
+        pass
+    return d
+
+
+def write_report(outdir, domain, data):
+    os.makedirs(outdir, exist_ok=True)
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    path = os.path.join(outdir, "report.md")
+    lines = []
+    a = lines.append
+    a("# Bug Hunter Report — `%s`" % domain)
+    a("")
+    a("- Generated: %s" % ts)
+    a("- Tool: bh.py v%s" % VERSION)
+    a("")
+
+    hosts = data.get("hosts") or []
+    live = [h for h in hosts if h.get("status")]
+    a("## Summary")
+    a("")
+    a("| Metric | Count |")
+    a("|---|---|")
+    a("| Subdomains discovered | %d |" % len(hosts))
+    a("| Live hosts | %d |" % len(live))
+    a("| URLs harvested | %d |" % len(data.get("urls") or []))
+    a("| URLs with params | %d |" % len(data.get("param_urls") or []))
+    a("| JS files scanned | %d |" % len(data.get("js_files") or []))
+    a("| Secret hits | %d |" % sum(len(r["secrets"]) for r in (data.get("js_hits") or [])))
+    a("")
+
+    if live:
+        a("## Live Hosts")
+        a("")
+        a("| Status | Host | Server | Tech | Title |")
+        a("|---|---|---|---|---|")
+        for h in sorted(live, key=lambda x: x["host"]):
+            a("| %s | `%s` | %s | %s | %s |" % (
+                h["status"], h["host"], (h.get("server") or "-")[:28],
+                ", ".join(h.get("tech") or [])[:60] or "-",
+                (h.get("title") or "-")[:50].replace("|", "\\|"),
+            ))
+        a("")
+
+    dead = [h for h in hosts if not h.get("status")]
+    if dead:
+        a("## Resolving but Dead")
+        a("")
+        for h in dead[:300]:
+            a("- `%s` -> %s" % (h["host"], ", ".join(h.get("ips") or []) or "(no DNS)"))
+        a("")
+
+    for section, key, limit in [
+        ("Parameterized URLs (IDOR/SSRF/XSS candidates)", "param_urls", 200),
+        ("Interesting Files / Backups", "file_urls", 200),
+        ("Keyword-Matched URLs", "kw_urls", 200),
+    ]:
+        items = data.get(key) or []
+        if items:
+            a("## %s" % section)
+            a("")
+            for u in items[:limit]:
+                a("- %s" % u)
+            if len(items) > limit:
+                a("- ... and %d more (see json)" % (len(items) - limit))
+            a("")
+
+    js_hits = data.get("js_hits") or []
+    if js_hits:
+        a("## JS Secrets & Endpoints")
+        a("")
+        for r in js_hits:
+            a("### `%s`" % r["url"])
+            a("")
+            if r["secrets"]:
+                a("**Secrets:**")
+                a("")
+                a("```")
+                for name, val in r["secrets"][:40]:
+                    a("[%s] %s" % (name, val))
+                a("```")
+                a("")
+            if r["endpoints"]:
+                a("**Endpoints:**")
+                a("")
+                for e in r["endpoints"][:60]:
+                    a("- `%s`" % e)
+                a("")
+
+    dirs = data.get("dirs") or []
+    if dirs:
+        a("## Directory Brute Results")
+        a("")
+        a("| Status | Size | URL | Type |")
+        a("|---|---|---|---|")
+        for d in dirs:
+            a("| %s | %s | %s | %s |" % (d["status"], d["len"], d["url"], d["ctype"][:40]))
+        a("")
+
+    a("## Next Steps")
+    a("")
+    a("1. Probe parameterized URLs for IDOR / SSRF / open redirect / XSS.")
+    a("2. Fetch backup & config files — check for source disclosure and creds.")
+    a("3. Validate every JS secret; check scope before use.")
+    a("4. Run `bh.py dirs` on each live host with a bigger wordlist.")
+    a("5. Fingerprint outdated versions -> map to CVE (nuclei, searchsploit).")
+    a("")
+
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    return path
+
+
+def save_json(outdir, name, obj):
+    os.makedirs(outdir, exist_ok=True)
+    p = os.path.join(outdir, name)
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=2, ensure_ascii=False)
+    return p
+
+
+# ----------------------------------------------------------------- commands
+
+def cmd_recon(args):
+    domain = norm_host(args.domain)
+    outdir = args.out or os.path.join("bh_out", domain)
+    banner("RECON: %s" % domain)
+
+    wild = detect_wildcard(domain)
+    if wild:
+        log("  [!] wildcard DNS detected -> %s (filtering later)" % ", ".join(sorted(wild)))
+
+    log("  [*] enumerating passive sources...")
+    subs = enumerate_subdomains(domain, threads=args.threads)
+    log("  [*] total unique subdomains: %d" % len(subs))
+
+    if wild:
+        filtered = []
+        for h in subs:
+            ips = set(resolve(h))
+            if ips and ips.issubset(wild):
+                continue
+            filtered.append(h)
+        log("  [*] after wildcard filter: %d" % len(filtered))
+        subs = filtered
+
+    log("  [*] probing live hosts...")
+    hosts = []
+    with ThreadPoolExecutor(max_workers=args.threads) as ex:
+        futs = {ex.submit(probe_host, h, args.timeout): h for h in subs}
+        done = 0
+        for fut in as_completed(futs):
+            done += 1
+            try:
+                r = fut.result()
+            except Exception:
+                r = None
+            if r:
+                hosts.append(r)
+                log("  [+] %-3s %-45s %s" % (r["status"], r["host"], ", ".join(r["tech"][:3])))
+            elif done % 25 == 0:
+                log("  [*] progress %d/%d" % (done, len(subs)))
+
+    all_hosts = []
+    seen = {h["host"] for h in hosts}
+    for h in subs:
+        if h not in seen:
+            all_hosts.append({"host": h, "status": 0, "ips": resolve(h)})
+    all_hosts = hosts + all_hosts
+
+    data = load_previous(outdir)
+    data["domain"] = domain
+    data["hosts"] = all_hosts
+    jp = save_json(outdir, "hosts.json", all_hosts)
+    rp = write_report(outdir, domain, data)
+    banner("DONE")
+    log("  live hosts : %d / %d" % (len(hosts), len(subs)))
+    log("  json       : %s" % jp)
+    log("  report     : %s" % rp)
+    return data
+
+
+def cmd_urls(args):
+    domain = norm_host(args.domain)
+    outdir = args.out or os.path.join("bh_out", domain)
+    banner("URL HARVEST: %s" % domain)
+
+    urls = set()
+    log("  [*] wayback...")
+    wb = urls_wayback(domain, args.limit)
+    log("  [+] wayback: %d" % len(wb))
+    urls |= wb
+
+    log("  [*] commoncrawl...")
+    cc = urls_commoncrawl(domain, args.limit)
+    log("  [+] commoncrawl: %d" % len(cc))
+    urls |= cc
+
+    log("  [*] alienvault otx...")
+    otx = urls_otx(domain, args.limit)
+    log("  [+] otx: %d" % len(otx))
+    urls |= otx
+
+    log("  [*] urlscan...")
+    us = urls_urlscan(domain, args.limit)
+    log("  [+] urlscan: %d" % len(us))
+    urls |= us
+
+    urls = sorted(u for u in urls if is_sub_of(urllib.parse.urlparse(u).hostname or "", domain))
+    params, files, kw = triage_urls(urls)
+    log("  [*] total %d | params %d | files %d | keyword %d" % (len(urls), len(params), len(files), len(kw)))
+
+    data = load_previous(outdir)
+    data.update({
+        "domain": domain,
+        "urls": urls,
+        "param_urls": params,
+        "file_urls": files,
+        "kw_urls": kw,
+        "js_files": collect_js(urls),
+    })
+    save_json(outdir, "urls.json", data)
+    rp = write_report(outdir, domain, data)
+    banner("DONE")
+    log("  report: %s" % rp)
+    return data
+
+
+def cmd_secrets(args):
+    domain = norm_host(args.domain) if args.domain else None
+    outdir = args.out or os.path.join("bh_out", domain or "js_scan")
+    banner("JS SECRET HUNT: %s" % (domain or args.url))
+
+    urls = []
+    if args.url:
+        urls = [args.url]
+    elif domain:
+        uj = os.path.join(outdir, "urls.json")
+        if os.path.exists(uj):
+            with open(uj, encoding="utf-8") as f:
+                urls = json.load(f).get("js_files", [])
+        else:
+            log("  [!] no urls.json; harvesting first")
+            urls = collect_js(urls_wayback(domain, args.limit) | urls_commoncrawl(domain, args.limit))
+    if not urls:
+        log("  [-] no JS files found")
+        return {"domain": domain, "js_hits": []}
+
+    urls = urls[: args.max_js]
+    log("  [*] scanning %d JS files..." % len(urls))
+    hits = hunt_js(urls, threads=args.threads, timeout=args.timeout)
+    total = sum(len(h["secrets"]) for h in hits)
+    log("  [+] %d files with findings, %d secret hits" % (len(hits), total))
+
+    for h in hits[:20]:
+        for name, val in h["secrets"][:5]:
+            log("  [!] %-22s %s" % (name, val[:90]))
+
+    data = load_previous(outdir)
+    data.update({"domain": domain, "js_files": urls, "js_hits": hits})
+    save_json(outdir, "secrets.json", hits)
+    rp = write_report(outdir, domain or "js_scan", data)
+    banner("DONE")
+    log("  report: %s" % rp)
+    return data
+
+
+def cmd_dirs(args):
+    base = args.url.rstrip("/")
+    host = urllib.parse.urlparse(base).hostname or "target"
+    outdir = args.out or os.path.join("bh_out", host)
+    banner("DIR BRUTE: %s" % base)
+
+    words = DEFAULT_WORDLIST
+    if args.wordlist:
+        with open(args.wordlist, encoding="utf-8", errors="replace") as f:
+            words = [l.strip() for l in f if l.strip() and not l.startswith("#")]
+    log("  [*] %d words, %d threads" % (len(words), args.threads))
+
+    ext = args.ext.split(",") if args.ext else None
+    found = brute_dirs(base, words, threads=args.threads, timeout=args.timeout, extra_ext=ext)
+
+    data = load_previous(outdir)
+    data.setdefault("domain", host)
+    data["dirs"] = found
+    save_json(outdir, "dirs.json", found)
+    rp = write_report(outdir, host, data)
+    banner("DONE")
+    log("  found: %d" % len(found))
+    log("  report: %s" % rp)
+    return data
+
+
+def cmd_all(args):
+    d = cmd_recon(args)
+    u = cmd_urls(args)
+    d.update(u)
+    s = cmd_secrets(args)
+    d["js_hits"] = s.get("js_hits", [])
+    d["js_files"] = s.get("js_files", d.get("js_files", []))
+    outdir = args.out or os.path.join("bh_out", norm_host(args.domain))
+    rp = write_report(outdir, norm_host(args.domain), d)
+    banner("FULL REPORT")
+    log("  %s" % rp)
+    return d
+
+
+# --------------------------------------------------------------------- cli
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="bh.py",
+        description="Bug Hunter Lite Toolkit — passive recon to report, stdlib only.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+examples:
+  python bh.py recon   -d example.com
+  python bh.py urls    -d example.com --limit 8000
+  python bh.py secrets -d example.com --max-js 200
+  python bh.py secrets -u https://example.com/app.js
+  python bh.py dirs    -u https://example.com -w wordlist.txt --ext php,bak
+  python bh.py all     -d example.com -o ./out_example
+  python bh.py recon   -d example.com --proxy http://127.0.0.1:8080
+        """,
+    )
+    p.add_argument("-v", "--version", action="version", version="bh.py " + VERSION)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def common(sp):
+        sp.add_argument("-d", "--domain", help="target domain")
+        sp.add_argument("-u", "--url", help="single target URL (dirs/secrets)")
+        sp.add_argument("-o", "--out", help="output directory")
+        sp.add_argument("--proxy", help="http(s) proxy, e.g. http://127.0.0.1:8080")
+        sp.add_argument("--timeout", type=int, default=12, help="per-request timeout (s)")
+        sp.add_argument("--threads", type=int, default=25, help="concurrency")
+
+    sp = sub.add_parser("recon", help="subdomain enum + live probe + tech")
+    common(sp)
+
+    sp = sub.add_parser("urls", help="wayback + commoncrawl harvest + triage")
+    common(sp)
+    sp.add_argument("--limit", type=int, default=5000)
+
+    sp = sub.add_parser("secrets", help="scan JS bundles for secrets/endpoints")
+    common(sp)
+    sp.add_argument("--limit", type=int, default=5000)
+    sp.add_argument("--max-js", type=int, default=150)
+
+    sp = sub.add_parser("dirs", help="directory brute force")
+    common(sp)
+    sp.add_argument("-w", "--wordlist", help="wordlist path (default builtin)")
+    sp.add_argument("--ext", help="comma ext list to append, e.g. php,bak,old")
+
+    sp = sub.add_parser("all", help="recon + urls + secrets")
+    common(sp)
+    sp.add_argument("--limit", type=int, default=5000)
+    sp.add_argument("--max-js", type=int, default=150)
+
+    return p
+
+
+def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+    p = build_parser()
+    args = p.parse_args()
+
+    if getattr(args, "proxy", None):
+        set_proxy(args.proxy)
+        log("[*] proxy: %s" % args.proxy)
+
+    if args.cmd in ("recon", "urls", "secrets", "all") and not args.domain and not args.url:
+        p.error("--domain or --url required")
+    if args.cmd == "dirs" and not args.url:
+        p.error("dirs requires --url")
+
+    t0 = time.time()
+    try:
+        {"recon": cmd_recon, "urls": cmd_urls, "secrets": cmd_secrets,
+         "dirs": cmd_dirs, "all": cmd_all}[args.cmd](args)
+    except KeyboardInterrupt:
+        log("\n[!] interrupted")
+        sys.exit(130)
+    log("\n[*] elapsed: %.1fs" % (time.time() - t0))
+
+
+if __name__ == "__main__":
+    main()
