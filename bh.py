@@ -38,7 +38,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
-VERSION = "1.0"
+VERSION = "1.1"
 MAXBODY = 3 * 1024 * 1024
 
 # ---------------------------------------------------------------- http layer
@@ -344,15 +344,174 @@ def base_domain(host):
     return ".".join(parts[-2:])
 
 
-def log(msg):
-    print(msg, flush=True)
+# --------------------------------------------------------------- ui / color
+
+CSI = "\033["
+RESET = CSI + "0m"
+BOLD = CSI + "1m"
+DIM = CSI + "2m"
+RED = CSI + "31m"
+GREEN = CSI + "32m"
+YELLOW = CSI + "33m"
+BLUE = CSI + "34m"
+MAGENTA = CSI + "35m"
+CYAN = CSI + "36m"
+GRAY = CSI + "90m"
+BRED = CSI + "91m"
+BGREEN = CSI + "92m"
+BYELLOW = CSI + "93m"
+BBLUE = CSI + "94m"
+BMAGENTA = CSI + "95m"
+BCYAN = CSI + "96m"
+
+USE_COLOR = False
+_LEVEL_COLORS = {"[+]": GREEN, "[*]": CYAN, "[!]": YELLOW, "[-]": RED}
+_ASCII_FALLBACK = {
+    "─": "-", "│": "|", "╭": "+", "╮": "+", "╰": "+", "╯": "+",
+    "├": "+", "┤": "+", "▸": ">", "◆": "*", "█": "#", "░": ".", "·": "-",
+    "…": "~",
+}
+
+
+def safe_out(text):
+    """Make text encodable for stdout (e.g. cp1252 consoles without box chars)."""
+    enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        str(text).encode(enc)
+        return str(text)
+    except (UnicodeEncodeError, LookupError):
+        plain = "".join(_ASCII_FALLBACK.get(ch, ch) for ch in str(text))
+        return plain.encode(enc, errors="replace").decode(enc, errors="replace")
+
+
+def paint(text, *styles):
+    if not USE_COLOR or not styles:
+        return str(text)
+    return "".join(styles) + str(text) + RESET
+
+
+def gradient(text, palette):
+    if not USE_COLOR:
+        return text
+    return "".join(palette[i % len(palette)] + ch for i, ch in enumerate(text)) + RESET
+
+
+def status_color(st):
+    if 200 <= st < 300:
+        return GREEN
+    if 300 <= st < 400:
+        return CYAN
+    if 400 <= st < 500:
+        return YELLOW
+    if st >= 500:
+        return RED
+    return DIM
+
+
+def init_ui(color_mode="auto"):
+    """Enable ANSI on Windows consoles; disable on pipes, NO_COLOR or --color never."""
+    global USE_COLOR
+    if color_mode == "never" or os.environ.get("NO_COLOR"):
+        USE_COLOR = False
+        return
+    if color_mode == "auto" and not sys.stdout.isatty():
+        USE_COLOR = False
+        return
+    if os.name == "nt":
+        try:
+            import ctypes
+            kernel = ctypes.windll.kernel32
+            handle = kernel.GetStdHandle(-11)
+            mode = ctypes.c_uint32()
+            if kernel.GetConsoleMode(handle, ctypes.byref(mode)):
+                kernel.SetConsoleMode(handle, mode.value | 0x0004)
+        except Exception:
+            pass
+    USE_COLOR = True
+
+
+def log(msg=""):
+    out = str(msg)
+    if USE_COLOR and out:
+        m = re.match(r"^(\s*)(\[\+\]|\[\*\]|\[!\]|\[-\])(.*)$", out)
+        if m:
+            lead, tag, rest = m.groups()
+            out = lead + BOLD + _LEVEL_COLORS[tag] + tag + RESET + rest
+    print(safe_out(out), flush=True)
+
+
+def print_header():
+    rule = "─" * 64
+    word = gradient("bh.py", [BCYAN, BCYAN, CYAN, BMAGENTA, BMAGENTA])
+    word = paint(word, BOLD) if USE_COLOR else word
+    log("")
+    log("  " + paint(rule, CYAN))
+    log("  " + paint("◆", BCYAN) + " " + word + " "
+        + paint("v" + VERSION, DIM) + "  " + paint("·", GRAY) + " "
+        + paint("Bug Hunter Lite", BOLD) + "  " + paint("·", GRAY) + " "
+        + paint("zero-dep recon", DIM))
+    log("  " + paint(rule, CYAN))
 
 
 def banner(title):
+    inner = 64
     log("")
-    log("=" * 70)
-    log("  " + title)
-    log("=" * 70)
+    log("  " + paint("╭" + "─" * inner + "╮", CYAN))
+    text = ("▸ " + title)[: inner - 2]
+    pad = inner - 1 - len(text)
+    log("  " + paint("│", CYAN) + " " + paint(text, BOLD, BCYAN) + " " * pad + paint("│", CYAN))
+    log("  " + paint("╰" + "─" * inner + "╯", CYAN))
+
+
+def summary_box(title, rows):
+    """rows: list of (label, value) or (label, value, color)."""
+    inner = 64
+    rows = [(str(r[0]), str(r[1]), (r[2] if len(r) > 2 else "")) for r in rows]
+    label_w = min(max((len(r[0]) for r in rows), default=0), 18)
+
+    log("")
+    log("  " + paint("╭" + "─" * inner + "╮", CYAN))
+    head = ("▸ " + title)[: inner - 2]
+    log("  " + paint("│", CYAN) + " " + paint(head, BOLD, BCYAN)
+        + " " * (inner - 1 - len(head)) + paint("│", CYAN))
+    log("  " + paint("├" + "─" * inner + "┤", CYAN))
+    for label, value, color in rows:
+        lab = label[:label_w].ljust(label_w)
+        max_val = inner - 1 - 2 - label_w
+        val = value if len(value) <= max_val else "…" + value[-(max_val - 1):]
+        visible = " " + lab + "  " + val
+        pad = inner - len(visible)
+        line = " " + paint(lab, DIM) + "  " + paint(val, BOLD, color)
+        log("  " + paint("│", CYAN) + line + " " * max(0, pad) + paint("│", CYAN))
+    log("  " + paint("╰" + "─" * inner + "╯", CYAN))
+
+
+class Progress:
+    """Single-line progress bar; rendered only on a TTY, skipped when piped."""
+
+    def __init__(self, total, label="working"):
+        self.total = max(1, int(total))
+        self.done = 0
+        self.label = label
+        self.enabled = sys.stdout.isatty()
+
+    def update(self, n=1):
+        self.done += n
+        if not self.enabled:
+            return
+        width = 24
+        frac = min(1.0, self.done / self.total)
+        filled = int(width * frac)
+        bar = "█" * filled + "░" * (width - filled)
+        if USE_COLOR:
+            bar = CYAN + bar + RESET
+        sys.stdout.write(safe_out("\r  %s %3d/%-3d %s" % (bar, self.done, self.total, paint(self.label, DIM)) + " " * 6))
+        sys.stdout.flush()
+
+    def clear(self):
+        if self.enabled:
+            sys.stdout.write("\r" + " " * 110 + "\r")
+            sys.stdout.flush()
 
 
 # ------------------------------------------------------- subdomain sources
@@ -717,6 +876,7 @@ def brute_dirs(base_url, words, threads=25, timeout=10, extra_ext=None):
             "ctype": hdrs.get("content-type", ""),
         }
 
+    prog = Progress(len(words), "bruteforcing")
     with ThreadPoolExecutor(max_workers=threads) as ex:
         futs = {ex.submit(worker, w): w for w in words}
         for fut in as_completed(futs):
@@ -724,9 +884,14 @@ def brute_dirs(base_url, words, threads=25, timeout=10, extra_ext=None):
                 r = fut.result()
             except Exception:
                 r = None
+            prog.update()
             if r:
+                prog.clear()
                 found.append(r)
-                log("  [+] %-3s %-8s %s" % (r["status"], str(r["len"]) + "b", r["url"]))
+                log("  [+] %s %-8s %s" % (
+                    paint("%-3s" % r["status"], BOLD, status_color(r["status"])),
+                    str(r["len"]) + "b", r["url"]))
+    prog.clear()
     if blocked:
         log("  [!] %d/%d responses were bot-challenge pages (WAF/anti-bot) — ignored." % (blocked, len(words)))
         log("  [!] lower --threads or retry later for reliable results.")
@@ -909,20 +1074,22 @@ def cmd_recon(args):
 
     log("  [*] probing live hosts...")
     hosts = []
+    prog = Progress(len(subs), "probing hosts")
     with ThreadPoolExecutor(max_workers=args.threads) as ex:
         futs = {ex.submit(probe_host, h, args.timeout): h for h in subs}
-        done = 0
         for fut in as_completed(futs):
-            done += 1
             try:
                 r = fut.result()
             except Exception:
                 r = None
+            prog.update()
             if r:
+                prog.clear()
                 hosts.append(r)
-                log("  [+] %-3s %-45s %s" % (r["status"], r["host"], ", ".join(r["tech"][:3])))
-            elif done % 25 == 0:
-                log("  [*] progress %d/%d" % (done, len(subs)))
+                log("  [+] %s %-45s %s" % (
+                    paint("%-3s" % r["status"], BOLD, status_color(r["status"])),
+                    r["host"], paint(", ".join(r["tech"][:3]) or "-", DIM)))
+    prog.clear()
 
     all_hosts = []
     seen = {h["host"] for h in hosts}
@@ -936,10 +1103,12 @@ def cmd_recon(args):
     data["hosts"] = all_hosts
     jp = save_json(outdir, "hosts.json", all_hosts)
     rp = write_report(outdir, domain, data)
-    banner("DONE")
-    log("  live hosts : %d / %d" % (len(hosts), len(subs)))
-    log("  json       : %s" % jp)
-    log("  report     : %s" % rp)
+    summary_box("RECON COMPLETE", [
+        ("live hosts", "%d / %d" % (len(hosts), len(subs)), GREEN if hosts else YELLOW),
+        ("tech stack", " | ".join(sorted({t for h in hosts for t in (h.get("tech") or [])})[:4]) or "-"),
+        ("json", jp),
+        ("report", rp),
+    ])
     return data
 
 
@@ -984,8 +1153,14 @@ def cmd_urls(args):
     })
     save_json(outdir, "urls.json", data)
     rp = write_report(outdir, domain, data)
-    banner("DONE")
-    log("  report: %s" % rp)
+    summary_box("URL HARVEST COMPLETE", [
+        ("urls", len(urls)),
+        ("params", len(params), YELLOW if params else ""),
+        ("files", len(files), YELLOW if files else ""),
+        ("keywords", len(kw), YELLOW if kw else ""),
+        ("js files", len(collect_js(urls))),
+        ("report", rp),
+    ])
     return data
 
 
@@ -1026,8 +1201,12 @@ def cmd_secrets(args):
     data.update({"domain": domain, "js_files": urls, "js_hits": list(merged.values())})
     save_json(outdir, "secrets.json", data["js_hits"])
     rp = write_report(outdir, domain or "js_scan", data)
-    banner("DONE")
-    log("  report: %s" % rp)
+    summary_box("JS SECRET HUNT COMPLETE", [
+        ("scanned", len(urls)),
+        ("with findings", len(hits), YELLOW if hits else ""),
+        ("secret hits", total, BRED if total else GREEN),
+        ("report", rp),
+    ])
     return data
 
 
@@ -1051,9 +1230,11 @@ def cmd_dirs(args):
     data["dirs"] = found
     save_json(outdir, "dirs.json", found)
     rp = write_report(outdir, host, data)
-    banner("DONE")
-    log("  found: %d" % len(found))
-    log("  report: %s" % rp)
+    summary_box("DIR BRUTE COMPLETE", [
+        ("found", len(found), GREEN if found else YELLOW),
+        ("words", len(words)),
+        ("report", rp),
+    ])
     return data
 
 
@@ -1066,8 +1247,15 @@ def cmd_all(args):
     d["js_files"] = s.get("js_files", d.get("js_files", []))
     outdir = args.out or os.path.join("bh_out", norm_host(args.domain))
     rp = write_report(outdir, norm_host(args.domain), d)
-    banner("FULL REPORT")
-    log("  %s" % rp)
+    hosts_live = [h for h in (d.get("hosts") or []) if h.get("status")]
+    secrethits = sum(len(r.get("secrets") or []) for r in (d.get("js_hits") or []) if isinstance(r, dict))
+    summary_box("FULL PIPELINE COMPLETE", [
+        ("live hosts", len(hosts_live), GREEN if hosts_live else YELLOW),
+        ("urls", len(d.get("urls") or [])),
+        ("js files", len(d.get("js_files") or [])),
+        ("secret hits", secrethits, BRED if secrethits else GREEN),
+        ("report", rp),
+    ])
     return d
 
 
@@ -1099,6 +1287,8 @@ examples:
         sp.add_argument("--proxy", help="http(s) proxy, e.g. http://127.0.0.1:8080")
         sp.add_argument("--timeout", type=int, default=12, help="per-request timeout (s)")
         sp.add_argument("--threads", type=int, default=25, help="concurrency")
+        sp.add_argument("--color", choices=["auto", "always", "never"], default="auto",
+                        help="ANSI color mode (default: auto, off when piped)")
 
     sp = sub.add_parser("recon", help="subdomain enum + live probe + tech")
     common(sp)
@@ -1133,15 +1323,18 @@ def main():
             pass
     p = build_parser()
     args = p.parse_args()
-
-    if getattr(args, "proxy", None):
-        set_proxy(args.proxy)
-        log("[*] proxy: %s" % args.proxy)
+    init_ui(getattr(args, "color", "auto"))
 
     if args.cmd in ("recon", "urls", "secrets", "all") and not args.domain and not args.url:
         p.error("--domain or --url required")
     if args.cmd == "dirs" and not args.url:
         p.error("dirs requires --url")
+
+    print_header()
+
+    if getattr(args, "proxy", None):
+        set_proxy(args.proxy)
+        log("  [*] proxy: %s" % args.proxy)
 
     t0 = time.time()
     try:

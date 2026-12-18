@@ -5,6 +5,7 @@ __pycache__/
 
 # Tool output
 bh_out/
+bh_out_*/
 out_*/
 *.log
 

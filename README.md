@@ -26,6 +26,8 @@ What it does differently:
   backoff then falls back to CommonCrawl, OTX and urlscan.
 - **Cumulative report** — run `recon`, then `urls`, then `dirs` into the same output dir and
   every section lands in one `report.md`.
+- **Readable terminal UI** — colored header, boxed section banners, TTY-only progress bar and
+  a summary box per command; automatically plain text when piped or logged.
 
 ## Install
 
@@ -85,14 +87,36 @@ python bh.py recon -d target.com --proxy http://127.0.0.1:8080
 
 # 9. Tuning
 python bh.py recon -d target.com --threads 40 --timeout 8
+
+# 10. Color control
+python bh.py recon -d target.com --color always   # force ANSI even when piped
+python bh.py recon -d target.com --color never    # plain text, no escapes
 ```
+
+## Terminal output
+
+`bh.py` renders a colored header, boxed section banners, a live progress bar and a summary
+box at the end of every command.
+
+- **Auto by default** — ANSI is enabled only when stdout is a TTY. Redirecting to a file,
+  piping into `tee`/`grep`, or running under CI produces plain text with no escape codes.
+- **`NO_COLOR=1`** disables colors even in a terminal.
+- **`--color auto|always|never`** overrides the detection per run.
+- **Legacy consoles** — if the active code page cannot encode the box-drawing characters,
+  they fall back to ASCII (`+ - |`) automatically instead of raising `UnicodeEncodeError`.
+- **Progress bar** — drawn only on a TTY, so it never pollutes logs.
+- **Machine output** — `*.json` and `report.md` never contain ANSI escapes.
 
 ## Sample output
 
 ```
-======================================================================
-  RECON: example.com
-======================================================================
+  ────────────────────────────────────────────────────────────────
+  ◆ bh.py v1.1  · Bug Hunter Lite  · zero-dep recon
+  ────────────────────────────────────────────────────────────────
+
+  ╭────────────────────────────────────────────────────────────────╮
+  │ ▸ RECON: example.com                                           │
+  ╰────────────────────────────────────────────────────────────────╯
   [*] enumerating passive sources...
   [+] crt.sh               6 hosts
   [+] certspotter          2 hosts
@@ -104,12 +128,14 @@ python bh.py recon -d target.com --threads 40 --timeout 8
   [+] 200 example.com                                   Cloudflare
   [+] 200 www.example.com                               Cloudflare
 
-======================================================================
-  DONE
-======================================================================
-  live hosts : 2 / 8
-  json       : bh_out\example.com\hosts.json
-  report     : bh_out\example.com\report.md
+  ╭────────────────────────────────────────────────────────────────╮
+  │ ▸ RECON COMPLETE                                               │
+  ├────────────────────────────────────────────────────────────────┤
+  │ live hosts  2 / 8                                              │
+  │ tech stack  Cloudflare                                         │
+  │ json        bh_out\example.com\hosts.json                      │
+  │ report      bh_out\example.com\report.md                       │
+  ╰────────────────────────────────────────────────────────────────╯
 
 [*] elapsed: 5.0s
 ```
@@ -157,7 +183,8 @@ candidates.
   want active enumeration.
 - Built-in wordlist is 94 paths — a starter, not a replacement for SecLists.
 - Rate limiting the target is your responsibility. Lower `--threads` on sensitive targets.
-- No ANSI colors, so output is safe to pipe and log.
+- ANSI colors are opt-in via a TTY or `--color always`; piped output stays plain and safe
+  to log.
 
 ## Roadmap
 
