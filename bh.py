@@ -646,17 +646,40 @@ def hunt_js(urls, threads=20, timeout=15):
 
 # ----------------------------------------------------------- dir brute force
 
+CHALLENGE_MARKERS = (
+    "vercel security checkpoint",
+    "just a moment...",
+    "attention required! | cloudflare",
+    "enable javascript and cookies to continue",
+    "checking your browser before accessing",
+    "cf-chl-",
+    "ddos-guard",
+    "sucuri website firewall",
+)
+
+
+def is_challenge_body(body):
+    """True if body looks like a WAF/anti-bot interstitial instead of an app page."""
+    low = (body or "")[:10000].lower()
+    return any(m in low for m in CHALLENGE_MARKERS)
+
+
 def soft404_len(base_url, timeout=10):
     rnd = "bh-%s-%d" % (''.join(random.choice('abcdefghijklmnopqrstuvwxyz') for _ in range(10)), random.randint(100, 999))
     url = base_url.rstrip("/") + "/" + rnd
     st, _, body = http(url, timeout=timeout, maxbody=100 * 1024)
-    return (st, len(body or ""))
+    return (st, len(body or ""), is_challenge_body(body))
 
 
 def brute_dirs(base_url, words, threads=25, timeout=10, extra_ext=None):
     base = base_url.rstrip("/") + "/"
-    w404, l404 = soft404_len(base_url, timeout=timeout)
-    log("  [*] soft-404 baseline: status=%s len=%s" % (w404, l404))
+    w404, l404, base_challenge = soft404_len(base_url, timeout=timeout)
+    log("  [*] soft-404 baseline: status=%s len=%s%s" % (w404, l404, " [CHALLENGE]" if base_challenge else ""))
+
+    if base_challenge:
+        log("  [!] baseline returns a bot-challenge page (status %s) — dir brute aborted." % w404)
+        log("  [!] target is behind anti-bot/WAF; retry later with lower --threads.")
+        return []
 
     words = list(dict.fromkeys(words))
     if extra_ext:
@@ -669,12 +692,17 @@ def brute_dirs(base_url, words, threads=25, timeout=10, extra_ext=None):
         words = list(dict.fromkeys(words))
 
     found = []
+    blocked = 0
 
     def worker(w):
+        nonlocal blocked
         url = base + w.lstrip("/")
         st, hdrs, body = http(url, timeout=timeout, maxbody=64 * 1024)
         ln = len(body or "")
         if st == 0:
+            return None
+        if is_challenge_body(body):
+            blocked += 1
             return None
         if st in (404, 410):
             return None
@@ -699,6 +727,9 @@ def brute_dirs(base_url, words, threads=25, timeout=10, extra_ext=None):
             if r:
                 found.append(r)
                 log("  [+] %-3s %-8s %s" % (r["status"], str(r["len"]) + "b", r["url"]))
+    if blocked:
+        log("  [!] %d/%d responses were bot-challenge pages (WAF/anti-bot) — ignored." % (blocked, len(words)))
+        log("  [!] lower --threads or retry later for reliable results.")
     found.sort(key=lambda x: (x["status"], x["path"]))
     return found
 
