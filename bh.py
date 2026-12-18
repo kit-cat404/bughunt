@@ -989,8 +989,11 @@ def cmd_secrets(args):
             log("  [!] %-22s %s" % (name, val[:90]))
 
     data = load_previous(outdir)
-    data.update({"domain": domain, "js_files": urls, "js_hits": hits})
-    save_json(outdir, "secrets.json", hits)
+    merged = {r["url"]: r for r in (data.get("js_hits") or []) if isinstance(r, dict) and r.get("url")}
+    for r in hits:
+        merged[r["url"]] = r
+    data.update({"domain": domain, "js_files": urls, "js_hits": list(merged.values())})
+    save_json(outdir, "secrets.json", data["js_hits"])
     rp = write_report(outdir, domain or "js_scan", data)
     banner("DONE")
     log("  report: %s" % rp)
