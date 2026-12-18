@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.9", "3.10", "3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Syntax check
+        run: python -m py_compile bh.py
+
+      - name: CLI smoke test
+        run: |
+          python bh.py --version
+          python bh.py --help
+
+      - name: Offline logic test
+        run: |
+          python - <<'PY'
+          import importlib.util, sys
+          spec = importlib.util.spec_from_file_location("bh", "bh.py")
+          bh = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(bh)
+
+          # host normalization / scope checks
+          assert bh.norm_host("*.API.Example.COM.") == "api.example.com"
+          assert bh.is_sub_of("a.example.com", "example.com")
+          assert not bh.is_sub_of("example.com.evil.tld", "example.com")
+          assert bh.base_domain("a.b.example.co.uk") == "example.co.uk"
+
+          # secret patterns must fire
+          hits = bh.scan_secrets('aws = "AKIAABCDEFGHIJKLMNOP"')
+          assert any("AWS" in n for n, _ in hits), hits
+
+          hits = bh.scan_secrets('key = "sk_live_' + "a" * 30 + '"')
+          assert any("Stripe" in n for n, _ in hits), hits
+
+          # URL triage
+          params, files, kw = bh.triage_urls([
+              "https://x.tld/api?id=1",
+              "https://x.tld/backup.zip",
+              "https://x.tld/redirect?next=/admin",
+              "https://x.tld/static/app.js",
+          ])
+          assert "https://x.tld/api?id=1" in params
+          assert "https://x.tld/backup.zip" in files
+          assert "https://x.tld/redirect?next=/admin" in kw
+          assert bh.collect_js(["https://x.tld/static/app.js"]) == ["https://x.tld/static/app.js"]
+
+          print("offline logic tests passed")
+          PY
