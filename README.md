@@ -49,7 +49,7 @@ What it does differently:
 ## Install
 
 ```bash
-git clone https://github.com/Irsyad41/bughunt.git
+git clone https://github.com/kit-cat404/bughunt.git
 cd bughunt
 python bh.py --help
 ```
@@ -59,7 +59,7 @@ Requirements: Python 3.9+ and network access. That's it.
 **Quick start (no clone):**
 
 ```bash
-curl -O https://raw.githubusercontent.com/Irsyad41/bughunt/main/bh.py
+curl -O https://raw.githubusercontent.com/kit-cat404/bughunt/main/bh.py
 python bh.py recon -d target.com
 ```
 
