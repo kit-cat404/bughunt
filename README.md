@@ -9,7 +9,8 @@
 passive subdomain enum → DNS resolve → live probe → tech fingerprint
       → security header audit → URL harvest (archive + live HTML)
       → parameter/file triage → JS secret hunt
-      → param fuzz / CORS / takeover / GraphQL → report → diff vs baseline
+      → param fuzz / hidden params / CORS / takeover / GraphQL
+      → report → diff vs baseline → multi-run history
 ```
 
 ## Why another recon tool?
@@ -56,6 +57,14 @@ What it does differently:
 - **Retest diff mode** — `bh.py diff --old <prev> --new <cur>` compares two output directories
   and highlights **new** and **resolved** findings/modules, writes `diff.md` + `diff.json`, and
   `--fail-on-new` exits 2 when new medium/high/critical findings appear (CI-friendly).
+- **Hidden parameter discovery** — `bh.py params -u URL` baselines the response twice, sends two
+  random-parameter controls, then tests common parameter names (or `-w wordlist`): status change,
+  length delta beyond control spread, body-hash change against a stable control, or marker
+  reflection. Accepted params get a raw-XSS follow-up, and `--probe` runs the full
+  reflection/SQL/redirect/traversal probes on accepted params.
+- **Multi-run history** — `bh.py history --root ./bh_runs` (or `--runs a b c`) builds a timeline
+  across runs: new/resolved findings per run, findings still open with first-seen run and age,
+  skipped modules carried over instead of falsely resolved, `history.md` + `history.json`.
 - **Cumulative report** — run `recon`, then `urls`, then `dirs` into the same output dir and
   every section lands in one `report.md`.
 - **Readable terminal UI** — colored header, boxed section banners, TTY-only progress bar and
@@ -90,7 +99,9 @@ python bh.py recon -d target.com
 | `cors`    | CORS check: arbitrary-origin reflection, `null` origin, wildcard, credentialed preflight |
 | `takeover`| Subdomain takeover: DoH CNAME chain + provider fingerprint + dangling-DNS detection |
 | `graphql` | GraphQL endpoint discovery + `{__typename}` confirm + IDE/suggestions/batch/GET probes + introspection + safe root-query probes (no mutations) |
+| `params`  | Hidden query-parameter discovery: baseline ×2 vs random-param controls, builtin/`-w` names, raw-XSS follow-up, `--probe` full probes on accepted params |
 | `diff`    | Retest mode: compare two output dirs, list new/resolved findings, write `diff.md` + `diff.json`; `--fail-on-new` exits 2 |
+| `history` | Multi-run timeline from run dirs (`--runs` or `--root`): new/resolved per run, open findings with first-seen/age, `history.md` + `history.json` |
 | `config`  | Show resolved config/profile (secrets redacted), print path, or write an example `--init` |
 | `all`     | `recon` + `urls` + `secrets` in one pass; add `--active` to chain `takeover` + `cors` + `fuzz` + `graphql` |
 
@@ -140,6 +151,12 @@ python bh.py graphql -u https://target.com/graphql
 python bh.py graphql -d target.com --max-urls 12 --max-probes 5
 python bh.py graphql -u https://target.com/graphql -H "Authorization: Bearer $TOKEN"
 
+# 10c. Hidden query-parameter discovery
+python bh.py params -u https://target.com/search
+python bh.py params -u https://target.com/search --probe --max-fuzz 8
+python bh.py params -d target.com --max-urls 3 -w params.txt --max-words 120
+python bh.py params -u https://target.com/api/items --json --quiet | jq -c 'select(.event=="param")'
+
 # 11. NDJSON for jq / CI (logs stay on stderr)
 python bh.py fuzz -d target.com --json --quiet | jq -c 'select(.severity=="high")'
 
@@ -169,6 +186,12 @@ python bh.py all -d target.com -o ./out_after
 python bh.py diff --old ./out_before --new ./out_after
 python bh.py diff --old ./out_before --new ./out_after --only fuzz,cors,graphql --fail-on-new
 python bh.py diff --old ./out_before --new ./out_after --json --quiet | jq -c 'select(.change=="new")'
+
+# 13e. Multi-run history / trend (dirs in chronological order)
+python bh.py history --root ./bh_runs
+python bh.py history --runs ./run1 ./run2 ./run3 --only fuzz,params,graphql
+python bh.py history --root ./bh_runs --json --quiet | jq -c 'select(.event=="history_summary")'
+python bh.py history --root ./bh_runs --only fuzz,params,graphql
 
 # 14. Through Burp / mitmproxy
 python bh.py recon -d target.com --proxy http://127.0.0.1:8080
@@ -298,8 +321,8 @@ python bh.py diff --old ./out_before --new ./out_after
 `diff` reads the module JSON files from both directories (`hosts.json` → live hosts,
 `secrets.json` → secrets with a value digest so key rotation registers as new, `dirs.json` →
 paths with status, `fuzz.json` → fuzz findings + reflected host headers, `cors.json`,
-`takeover.json` → confirmed/dangling/potential, `graphql.json`) and compares by stable keys,
-so wording/token changes in evidence don't create false "new" findings.
+`takeover.json` → confirmed/dangling/potential, `graphql.json`, `params.json`) and compares
+by stable keys, so wording/token changes in evidence don't create false "new" findings.
 
 - Outputs `diff.md` and `diff.json` into `-o DIR` (default `<new>/diff`).
 - Each new/resolved item is printed and emitted as NDJSON (`event: "diff"`, `change: "new" |
@@ -310,6 +333,74 @@ so wording/token changes in evidence don't create false "new" findings.
 - `--fail-on-new` exits with code **2** if any new medium/high/critical finding appears (useful
   for scheduled retest jobs); info/low-only additions still exit 0.
 - Missing directories warn but don't crash; run against an empty baseline to seed.
+
+## Hidden parameter discovery
+
+```bash
+python bh.py params -u https://target.com/search
+python bh.py params -u https://target.com/search --probe --max-fuzz 8
+python bh.py params -d target.com --max-urls 3 -w params.txt --max-words 120
+```
+
+- **Baseline vs control** — the target URL is fetched twice (baseline), then twice with a random
+  query param `bhctl<hex>=bhxss<hex>` (control). Candidate names already present in the URL are
+  skipped.
+- **Candidates** — built-in list of ~180 common parameter names (`id`, `q`, `redirect`, `file`,
+  `debug`, `callback`, `token`, `next`, `page`, `api_key`, …) or your own list via
+  `-w/--wordlist` (one name per line, `#` comments ignored); `--max-words N` caps the list
+  (default 0 = all).
+- **Acceptance signals** — a param is accepted when any of these holds:
+  - status differs from the control responses;
+  - body length delta exceeds `max(40, 2 × control_spread + 10, 8% of median control length)`;
+  - body hash differs while both control responses were identical (stable control);
+  - the injected marker is reflected when neither control reflects it.
+  Unstable/dynamic pages (random tokens, changing ads) don't trip the hash-only signal, and small
+  length noise under the threshold is ignored.
+- **Follow-up checks** — every accepted param gets a raw-XSS check (`"><bhxss…>`):
+  `xss-reflected-raw` (high) when `<bhxss…>` survives unescaped, otherwise `reflection-encoded`
+  (low) when the marker was reflected. With `--probe`, up to `--max-fuzz` accepted params per URL
+  (default 5) also get the full `fuzz` probe set: `sql-error` (medium), `open-redirect` (medium
+  on redirect-ish names), `path-traversal` (high on file-ish names).
+- **Targets** — `-u URL` checks one URL. `-d domain` takes up to `--max-urls` (default 3) targets
+  from cached `urls.json` (`param_urls`, `kw_urls`, `urls`, static assets skipped), falling back
+  to live HTML discovery. `--threads` is capped at 10 for this command and `--delay` is honored.
+- **Output** — `params.json` holds one record per URL: `url`, `tried`, `baseline`/`control`
+  (`status`, `len`, `stable`), `accepted` (`param`, `status`, `len`, `signals`, `evidence`) and
+  `findings`. Re-runs on the same URL merge by URL, keeping earlier findings when `--probe` is
+  omitted later. `report.md` gets a Hidden Parameter Discovery section; NDJSON emits
+  `event: "param"` for accepted params and `event: "finding"` for the follow-up findings.
+- `params` is **not** chained into `all --active` (it is request-heavy: 4 baseline/control
+  requests + one per candidate name); run it explicitly on URLs that matter.
+
+## Multi-run history
+
+```bash
+python bh.py history --root ./bh_runs
+python bh.py history --runs ./run1 ./run2 ./run3 --only fuzz,params,graphql
+python bh.py history --root ./bh_runs --json --quiet | jq -c 'select(.event=="history_summary")'
+```
+
+`history` reads existing run output directories — no target requests — and builds a trend
+across them.
+
+- **Run selection** — `--runs DIR [DIR...]` uses the directories in the order given. `--root DIR`
+  takes every immediate subdirectory containing a known module JSON file (`hosts.json`,
+  `secrets.json`, `dirs.json`, `fuzz.json`, `cors.json`, `takeover.json`, `graphql.json`,
+  `params.json`), sorted naturally (`run2` before `run10`); if the root itself is a run dir it is
+  used directly.
+- **Per-module state** — each module is compared against its latest known state, so a module
+  that was skipped in an intermediate run is carried over (listed under `skipped_modules`) and is
+  neither falsely reported as new nor as resolved. New-only modules count as new.
+- **Timeline** — one row per run: `new`, `new_high_medium`, `resolved`, `unchanged`, `open`,
+  `modules`, `skipped_modules`.
+- **Open findings** — the currently open set across all known modules with `first_seen`,
+  `first_seen_index`, `last_seen`, `age_runs`, `runs_present`. A finding that is resolved and later
+  reappears is treated as new again. Sorted by severity.
+- **Output** — `history.md` + `history.json` in `-o DIR` (default `bh_out/history`). NDJSON:
+  `history_timeline` per run, `history_open` per open finding, one `history_summary`. `--only
+  MOD1,MOD2` filters modules, `--json`/`--quiet`/`--color` behave like the other commands.
+- `--runs`/`--root` is required; missing run dirs warn but don't crash (an empty run is counted
+  with zero findings).
 
 ## Terminal output
 
@@ -333,7 +424,7 @@ box at the end of every command.
 
 ```
   ────────────────────────────────────────────────────────────────
-  ◆ bh.py v1.5  · Bug Hunter Lite  · zero-dep recon
+  ◆ bh.py v1.6  · Bug Hunter Lite  · zero-dep recon
   ────────────────────────────────────────────────────────────────
 
   ╭────────────────────────────────────────────────────────────────╮
@@ -376,15 +467,18 @@ bh_out/<domain>/
 ├── takeover.json  # per-host CNAME chain, provider, verdict, evidence
 ├── graphql.json   # per-endpoint GraphQL probe results + findings
 ├── graphql_schemas.json  # raw introspection schemas when enabled
+├── params.json    # per-URL hidden-param discovery: baseline/control, accepted params, findings
 └── report.md      # cumulative report
 ```
 
 `diff` writes `diff.md` and `diff.json` to `-o DIR` (default `<new>/diff/`).
+`history` writes `history.md` and `history.json` to `-o DIR` (default `bh_out/history/`).
 
 `report.md` contains: summary table, live hosts table, missing security headers, resolving-
 but-dead hosts, parameterized URLs, sensitive files, JS secrets/endpoints, directory brute
 results (with redirect targets), parameter fuzzing, host-header injection, CORS
-misconfiguration, takeover candidates, GraphQL endpoints/findings, and a next-steps checklist.
+misconfiguration, takeover candidates, GraphQL endpoints/findings, hidden parameter discovery
+(accepted params + follow-up findings), and a next-steps checklist.
 
 ## How detection works
 
@@ -477,6 +571,20 @@ matters: dirs status, secret value hash, host name), and compares. Modules absen
 run are ignored; new-only modules count as new. Outputs new/resolved/unchanged counts,
 severity-sorted tables and NDJSON events.
 
+**Hidden params** (`params`) — sends two baseline and two random-control GET requests to a URL,
+then one GET per candidate param name carrying a unique `bhxss<hex>` marker. A candidate is
+accepted on status change, length delta beyond `max(40, 2×spread+10, 8%×median)`, body-hash
+change against a stable control, or unique marker reflection. Accepted params get a raw-XSS
+follow-up; `--probe` also runs the SQL-error, open-redirect and path-traversal probes on the
+first `--max-fuzz` accepted names. Dynamic pages whose control responses differ are protected
+from hash-only false positives. GET only, read-only.
+
+**History** (`history`) — walks the given run directories, reads their module JSON files via
+the same normalization used by `diff`, and tracks each module's latest known state. For each
+run it records new/resolved/unchanged/open counts and which modules were skipped; skipped
+modules keep their prior state. Currently open findings carry `first_seen`, `last_seen`,
+`age_runs` and `runs_present`. No requests are made to the target.
+
 ## Notes and limits
 
 - TLS verification is disabled on purpose (recon targets often have broken certs). Never
@@ -498,7 +606,8 @@ severity-sorted tables and NDJSON events.
   takeovers are out of scope.
 - `--active` on `all` chains `takeover` → `cors` → `fuzz` → `graphql` after
   `recon`/`urls`/`secrets`; it sends active probes, so use it only on assets inside your
-  written scope.
+  written scope. `params` is intentionally not part of `all --active` — run it separately on
+  URLs worth the extra requests.
 - `graphql` sends POST queries (introspection + minimal root-query probes) but never mutations;
   treat exposed schema/mutation names as recon leads and verify each manually. Domain mode
   probes up to `--max-urls` candidates (default 10) — keep `--delay` sane on production targets.
@@ -507,6 +616,14 @@ severity-sorted tables and NDJSON events.
 - `diff` compares only the files present in both output directories; modules missing in the
   new run are ignored rather than marked fixed. Evidence wording changes don't count as new
   findings (keys are structural), except secret values whose digest changed (rotation).
+- `params` is a discovery aid, not proof of a vulnerability: `param-found` is informational and
+  means the response changed when the parameter was added (it may simply be an ignored-but-logged
+  or reflected parameter). Dynamic pages can still produce noise — confirm accepted names and
+  any XSS/SQL/redirect/traversal hits manually before reporting. Use `-w` with a short custom
+  list on slow or rate-limited targets, and watch `--delay`/`--threads`.
+- `history` trusts the JSON files in the run directories; deleting a finding from a module file
+  counts as resolved. A finding resolved and later re-introduced is counted as new again with a
+  fresh `first_seen`.
 - Body fuzzing (`--post-json` / `--post-form`) sends state-changing `POST` requests. It is
   opt-in and requires an explicit `-u` endpoint — only use it on endpoints within scope and
   never against production write paths (e.g. create/delete/transfer) unless authorized.
@@ -529,8 +646,9 @@ severity-sorted tables and NDJSON events.
 - [x] POST/JSON body fuzzing with explicit opt-in — v1.4
 - [x] GraphQL endpoint fuzzing (introspection + safe query probes, no mutations) — v1.5
 - [x] Retest/diff mode (compare two runs and highlight new/resolved findings) — v1.5
+- [x] Hidden parameter discovery (baseline vs random control) — v1.6
+- [x] Multi-run trend tracking / history — v1.6
 - [ ] Scheduled baseline/regression hooks in CI (roadmap)
-- [ ] Multi-run trend tracking / history (roadmap)
 
 ## Legal
 

@@ -35,7 +35,9 @@ jobs:
           python bh.py cors -h
           python bh.py takeover -h
           python bh.py graphql -h
+          python bh.py params -h
           python bh.py diff -h
+          python bh.py history -h
           python bh.py config -h
 
       - name: Offline logic test
@@ -216,6 +218,74 @@ jobs:
               assert dd["resolved_findings"][0]["type"] == "open-redirect"
               dd2 = bh.compute_diff(old_r, new_r, old_m, new_m, only="fuzz")
               assert dd2["summary"]["modules_compared"] == ["fuzz"], dd2["summary"]
+              _w(new_d, "params.json", [{"url": "https://x/a?q=1", "accepted": [{"param": "q"}],
+                                          "findings": [{"url": "https://x/a?q=1", "param": "q",
+                                                        "type": "param-found", "severity": "info",
+                                                        "evidence": "found"}]}])
+              pr, pm = bh.collect_outdir_findings(new_d)
+              assert "params" in pm and any(r["module"] == "params" and r["param"] == "q" for r in pr), pm
+
+          # v1.6: hidden param discovery helpers + params in diff
+          same = {"status": 200, "len": 100, "hash": "aaa", "body": "hello"}
+          ok, sig, ref = bh.evaluate_param_probe(same, same, dict(same), "bhxss123456")
+          assert not ok and sig == [] and not ref, (ok, sig, ref)
+          ok, sig, ref = bh.evaluate_param_probe(same, same, {"status": 500, "len": 100, "hash": "aaa", "body": "x"}, "bhxss123456")
+          assert ok and any("status" in s for s in sig), sig
+          big = {"status": 200, "len": 200, "hash": "bbb", "body": "y" * 200}
+          ok, sig, ref = bh.evaluate_param_probe(same, same, big, "bhxss123456")
+          assert ok and any("len" in s for s in sig), sig
+          refl = {"status": 200, "len": 100, "hash": "aaa", "body": "x bhxss123456 y"}
+          ok, sig, ref = bh.evaluate_param_probe(same, same, refl, "bhxss123456")
+          assert ok and ref, (ok, sig, ref)
+          noisy1 = {"status": 200, "len": 100, "hash": "a1", "body": "a" * 100}
+          noisy2 = {"status": 200, "len": 104, "hash": "a2", "body": "b" * 104}
+          mid = {"status": 200, "len": 102, "hash": "c3", "body": "c" * 102}
+          ok, sig, _ref = bh.evaluate_param_probe(noisy1, noisy2, mid, "bhxss123456")
+          assert not ok, sig
+          assert len(bh.load_param_words(max_words=7)) == 7
+          assert len(bh.load_param_words()) > 100
+          assert bh.STATIC_ASSET_RE.search("https://x/app.js") and not bh.STATIC_ASSET_RE.search("https://x/search?q=1")
+
+          # v1.6: run history (natural sort, discovery, timeline, skipped modules, open first-seen)
+          assert sorted(["run10", "run2", "run1"], key=bh._natural_key) == ["run1", "run2", "run10"]
+          with _tempfile.TemporaryDirectory() as td:
+              root = _os.path.join(td, "runs")
+              r1, r2, r3 = [_os.path.join(root, n) for n in ("run1", "run2", "run3")]
+              for d in (r1, r2, r3):
+                  _os.makedirs(d)
+              _os.makedirs(_os.path.join(root, "not_a_run"))
+              fq = {"url": "https://x/a?q=1", "param": "q", "type": "xss-reflected-raw", "severity": "high", "evidence": "raw"}
+              fid = {"url": "https://x/a?id=1", "param": "id", "type": "param-found", "severity": "info", "evidence": "found"}
+              fc = {"url": "https://x/api", "type": "origin-reflect", "severity": "high", "evidence": "cors"}
+              fg = {"url": "https://x/graphql", "type": "graphql-introspection", "severity": "medium", "evidence": "on"}
+              def _wj(d, name, obj):
+                  with open(_os.path.join(d, name), "w", encoding="utf-8") as f:
+                      _json.dump(obj, f)
+              _wj(r1, "fuzz.json", {"findings": [fq]})
+              _wj(r1, "cors.json", [{"url": "https://x/api", "findings": [fc]}])
+              _wj(r1, "graphql.json", [{"url": "https://x/graphql", "findings": [fg]}])
+              _wj(r2, "fuzz.json", {"findings": [fq, fid]})
+              _wj(r2, "cors.json", [{"url": "https://x/api", "findings": []}])
+              _wj(r3, "fuzz.json", {"findings": [fq, fid]})
+              _wj(r3, "graphql.json", [{"url": "https://x/graphql", "findings": [fg]}])
+              found_dirs = [_os.path.basename(p) for p in bh.discover_run_dirs(root)]
+              assert found_dirs == ["run1", "run2", "run3"], found_dirs
+              hist = bh.compute_history(bh.discover_run_dirs(root))
+              tl = hist["timeline"]
+              assert (tl[0]["new"], tl[0]["new_high_medium"], tl[0]["open"]) == (3, 3, 3), tl[0]
+              assert (tl[1]["new"], tl[1]["resolved"], tl[1]["unchanged"], tl[1]["open"]) == (1, 1, 1, 3), tl[1]
+              assert tl[1]["skipped_modules"] == ["graphql"], tl[1]
+              assert (tl[2]["new"], tl[2]["resolved"], tl[2]["unchanged"], tl[2]["open"]) == (0, 0, 3, 3), tl[2]
+              assert tl[2]["skipped_modules"] == ["cors"], tl[2]
+              s = hist["summary"]
+              assert (s["runs"], s["total_new_events"], s["total_resolved_events"], s["open_high_medium"]) == (3, 4, 1, 2), s
+              opens = {(o["module"], o["type"]): o for o in hist["open_findings"]}
+              oq = opens[("fuzz", "xss-reflected-raw")]
+              assert (oq["first_seen"], oq["age_runs"], oq["runs_present"]) == ("run1", 2, 3), oq
+              og = opens[("graphql", "graphql-introspection")]
+              assert (og["first_seen"], og["runs_present"], og["last_seen"]) == ("run1", 2, "run3"), og
+              ho = bh.compute_history([r1, r2, r3], only="params")
+              assert ho["summary"]["latest_open"] == 0 and ho["timeline"][0]["modules"] == [], ho["summary"]
 
           print("offline logic tests passed")
           PY

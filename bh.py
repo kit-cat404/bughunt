@@ -16,6 +16,8 @@ Modules:
   cors     : CORS misconfiguration check (origin reflection, null origin, credentials)
   takeover : subdomain takeover detector (DoH CNAME chain + dangling fingerprints)
   graphql  : GraphQL endpoint discovery, introspection, IDE/suggestions/batch/query probes
+  params   : hidden query-parameter discovery (baseline vs random control, optional probes)
+  history  : multi-run trend/timeline of new/resolved findings + open findings first-seen
   diff     : retest mode — compare two output dirs, highlight new & resolved findings
   config   : show / init config file (defaults + profiles), secrets redacted
   all      : recon + urls + secrets in one shot -> report.md
@@ -31,7 +33,9 @@ Usage:
   python bh.py takeover -d example.com
   python bh.py graphql  -u https://example.com/graphql
   python bh.py graphql  -d example.com
+  python bh.py params   -u https://example.com/search --probe
   python bh.py diff     --old ./bh_out_before --new ./bh_out_after
+  python bh.py history  --root ./bh_runs
   python bh.py config   --init
   python bh.py takeover -d example.com --profile bugcrowd
   python bh.py all      -d example.com --json --quiet | jq
@@ -56,7 +60,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
-VERSION = "1.5"
+VERSION = "1.6"
 MAXBODY = 3 * 1024 * 1024
 
 # Runtime output mode (set from CLI before any command runs).
@@ -1329,6 +1333,11 @@ def load_previous(outdir):
             d["graphql"] = json.load(f)
     except Exception:
         pass
+    try:
+        with open(os.path.join(outdir, "params.json"), encoding="utf-8") as f:
+            d["params"] = json.load(f)
+    except Exception:
+        pass
     return d
 
 
@@ -1362,6 +1371,8 @@ def write_report(outdir, domain, data):
                                              if t.get("verdict") in ("confirmed", "dangling-dns", "potential")]))
     a("| GraphQL findings | %d |" % sum(len(g.get("findings") or []) for g in (data.get("graphql") or [])
                                         if isinstance(g, dict)))
+    a("| Hidden params accepted | %d |" % sum(len(p.get("accepted") or []) for p in (data.get("params") or [])
+                                               if isinstance(p, dict)))
     a("")
 
     if live:
@@ -1540,6 +1551,32 @@ def write_report(outdir, domain, data):
         if sus_all:
             a("**Sensitive-looking mutations to review manually:** "
               + ", ".join("`%s`" % m for m in sus_all[:40]))
+            a("")
+
+    params_res = [p for p in (data.get("params") or []) if isinstance(p, dict)]
+    if params_res:
+        a("## Hidden Parameter Discovery")
+        a("")
+        acc_rows = [(p.get("url", "?"), x) for p in params_res
+                    for x in (p.get("accepted") or []) if isinstance(x, dict)]
+        if acc_rows:
+            a("| URL | Param | Status | Evidence |")
+            a("|---|---|---|---|")
+            for url, x in acc_rows:
+                a("| %s | `%s` | %s | %s |" % (
+                    url, x.get("param", "-"), x.get("status", "-"),
+                    (x.get("evidence") or "-").replace("|", "\\|")[:120]))
+            a("")
+        param_findings = [(p.get("url", "?"), f) for p in params_res
+                          for f in (p.get("findings") or [])
+                          if isinstance(f, dict) and f.get("type") != "param-found"]
+        if param_findings:
+            a("| Severity | Type | Param | URL | Evidence |")
+            a("|---|---|---|---|---|")
+            for url, f in param_findings:
+                a("| %s | %s | `%s` | %s | %s |" % (
+                    f.get("severity", "-"), f.get("type", "-"), f.get("param", "-"), url,
+                    (f.get("evidence") or "-").replace("|", "\\|")[:120]))
             a("")
 
     a("## Next Steps")
@@ -2019,6 +2056,210 @@ def fuzz_form_body(url, data, timeout=12, delay=0.0, max_params=8):
         findings.extend(_body_probe_findings(url, name, "form", base_has_sql,
                                              send, delay, leaf=name))
     return findings
+
+
+# ---------------------------------------------------------- hidden params
+
+COMMON_PARAMS = """
+id uid user_id userid user username account account_id profile email name role
+admin is_admin debug test mode action cmd exec command shell code eval query
+search q s keyword filter sort order orderby order_by page limit offset start
+count per_page size cursor next prev prev_page redirect redirect_url redirect_uri
+redir url uri dest destination target callback cb return return_url return_to
+continue goto go to link forward out view file filename filepath file_path path
+folder dir document doc download upload load include require src source img image
+asset template theme layout lang locale format type output api_key apikey api-key
+key token access_token auth auth_token session sessionid session_id password pass
+passwd pwd secret client_id client_secret signature sig nonce hash otp code pin
+number phone mobile address city country zip postal ref referer referrer origin
+host domain site server proxy wsdl xml json data payload input value val msg
+message text content comment title description status state step tab section cat
+category product item order_id orderid invoice transaction txn amount price
+currency coupon promo discount cart checkout payment pay method gateway webhook
+notify notification
+""".split()
+
+
+def load_param_words(path=None, max_words=0):
+    """Return builtin or custom parameter wordlist (deduped, optionally capped)."""
+    if path:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            words = [ln.strip() for ln in f if ln.strip() and not ln.strip().startswith("#")]
+    else:
+        words = COMMON_PARAMS
+    out, seen = [], set()
+    for w in words:
+        w = w.strip()
+        if w and w not in seen:
+            seen.add(w)
+            out.append(w)
+    if max_words and max_words > 0:
+        out = out[:max_words]
+    return out
+
+
+def _probe_fetch_info(url, timeout=12, delay=0.0):
+    if delay:
+        time.sleep(delay)
+    st, _hdrs, body = http(url, timeout=timeout, follow_redirects=False,
+                           maxbody=400 * 1024)
+    body = body or ""
+    return {"status": st, "len": len(body),
+            "hash": hashlib.sha1(body.encode("utf-8", "replace")).hexdigest()[:12],
+            "body": body}
+
+
+def evaluate_param_probe(ctrl1, ctrl2, resp, marker):
+    """Compare one candidate-param response against two random-param controls.
+
+    Each dict needs status/len/hash (+ body for marker reflection). Returns
+    (accepted: bool, signals: list[str], reflected: bool).
+    """
+    signals = []
+    statuses = {ctrl1["status"], ctrl2["status"]}
+    if resp["status"] not in statuses:
+        signals.append("status %s->%s" % (ctrl1["status"], resp["status"]))
+    c_med = (ctrl1["len"] + ctrl2["len"]) // 2
+    c_spread = abs(ctrl1["len"] - ctrl2["len"])
+    threshold = max(40, c_spread * 2 + 10, int(c_med * 0.08))
+    delta = resp["len"] - c_med
+    len_changed = abs(delta) > threshold
+    if len_changed:
+        signals.append("len %+d" % delta)
+    ctrl_stable = (ctrl1["status"] == ctrl2["status"]
+                   and ctrl1["len"] == ctrl2["len"]
+                   and ctrl1["hash"] == ctrl2["hash"])
+    if ctrl_stable and resp["hash"] != ctrl1["hash"] and not len_changed:
+        signals.append("body differs from control")
+    ctrl_reflects = marker in (ctrl1.get("body") or "") or marker in (ctrl2.get("body") or "")
+    reflected = (marker in (resp.get("body") or "")) and not ctrl_reflects
+    if reflected:
+        signals.append("marker reflected")
+    return bool(signals), signals, reflected
+
+
+def discover_params(url, words, timeout=12, delay=0.0, threads=10, probe=False,
+                    max_fuzz=5):
+    """Discover hidden query params via baseline x2 + random-control x2 + candidates.
+
+    GET only. Accepted params get a raw-XSS reflection check; with probe=True,
+    up to max_fuzz accepted params also get the full marker/SQL/redirect/traversal
+    probe set. Never raises.
+    """
+    marker = "%s%06x" % (XSS_MARK, random.getrandbits(24))
+    ctl_url = with_param(url, "bhctl%06x" % random.getrandbits(24), marker)
+    existing = {k for k, _v in query_params(url)}
+    cands = [w for w in words if w not in existing]
+
+    base1 = _probe_fetch_info(url, timeout, delay)
+    base2 = _probe_fetch_info(url, timeout, delay)
+    ctl1 = _probe_fetch_info(ctl_url, timeout, delay)
+    ctl2 = _probe_fetch_info(ctl_url, timeout, delay)
+
+    def one(name):
+        return name, _probe_fetch_info(with_param(url, name, marker), timeout, delay)
+
+    responses = []
+    workers = max(1, min(int(threads or 1), 10))
+    if cands:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = [ex.submit(one, name) for name in cands]
+            for fut in as_completed(futs):
+                try:
+                    responses.append(fut.result())
+                except Exception:
+                    continue
+    order = {w: i for i, w in enumerate(cands)}
+    responses.sort(key=lambda pair: order.get(pair[0], 0))
+
+    accepted, findings, fkeys = [], [], set()
+
+    def add_finding(param, ftype, severity, evidence, payload=None):
+        key = (param, ftype)
+        if key in fkeys:
+            return
+        fkeys.add(key)
+        f = {"url": url, "param": param, "type": ftype, "severity": severity,
+             "evidence": evidence}
+        if payload is not None:
+            f["payload"] = payload
+        findings.append(f)
+
+    for name, r in responses:
+        ok, signals, reflected = evaluate_param_probe(ctl1, ctl2, r, marker)
+        if not ok:
+            continue
+        ev = ", ".join(signals)
+        accepted.append({"param": name, "status": r["status"], "len": r["len"],
+                         "signals": signals, "evidence": ev})
+        add_finding(name, "param-found", "info", "hidden param accepted (%s)" % ev)
+        if reflected:
+            raw_payload = '\"><%s>' % marker
+            raw_r = _probe_fetch_info(with_param(url, name, raw_payload), timeout, delay)
+            if ("<%s>" % marker) in raw_r["body"]:
+                add_finding(name, "xss-reflected-raw", "high",
+                            "raw <%s> reflected unescaped" % marker, raw_payload)
+            else:
+                add_finding(name, "reflection-encoded", "low",
+                            "marker reflected (encoded) in response", marker)
+
+    if probe and accepted:
+        base_has_sql = bool(SQL_ERROR_RE.search(base1["body"] or ""))
+        for item in accepted[:max(0, max_fuzz)]:
+            name = item["param"]
+
+            def send(value, name=name):
+                if delay:
+                    time.sleep(delay)
+                return http(with_param(url, name, value), timeout=timeout,
+                            follow_redirects=False, maxbody=400 * 1024)
+            res = _body_probe_findings(url, name, "discovered", base_has_sql,
+                                       send, delay, leaf=name)
+            for f in res:
+                add_finding(name, f["type"], f.get("severity", "info"),
+                            f.get("evidence", ""), f.get("payload"))
+
+    return {
+        "url": url, "tried": len(cands),
+        "baseline": {"status": base1["status"], "len": base1["len"],
+                     "stable": base1["hash"] == base2["hash"]},
+        "control": {"status": ctl1["status"], "len": ctl1["len"],
+                    "stable": ctl1["hash"] == ctl2["hash"]},
+        "accepted": accepted, "findings": findings,
+    }
+
+
+STATIC_ASSET_RE = re.compile(
+    r"\.(?:js|mjs|css|png|jpe?g|gif|svg|ico|webp|woff2?|ttf|eot|map|pdf|mp4|webm|"
+    r"zip|gz|tar|txt|xml)(?:$|\?)", re.I)
+
+
+def params_targets(domain, outdir, timeout=12, max_urls=3):
+    """Pick candidate URLs for hidden-param discovery from cache, else live HTML."""
+    targets = []
+
+    def add(u):
+        u = (u or "").strip()
+        if u and u not in targets and u.lower().startswith(("http://", "https://")) \
+                and not STATIC_ASSET_RE.search(u):
+            targets.append(u)
+            return len(targets) < max_urls * 3
+        return True
+
+    obj = _load_urls_obj(outdir)
+    for key in ("param_urls", "kw_urls", "urls"):
+        for u in obj.get(key) or []:
+            if not add(u):
+                break
+    if not targets:
+        try:
+            live, _ = live_discover(domain, timeout=timeout)
+            for u in sorted(live):
+                if not add(u):
+                    break
+        except Exception:
+            pass
+    return targets[:max_urls]
 
 
 def check_host_header(url, timeout=12):
@@ -3177,6 +3418,94 @@ def cmd_graphql(args):
     return data
 
 
+def cmd_params(args):
+    domain = norm_host(args.domain) if args.domain else None
+    if args.url:
+        host = urllib.parse.urlparse(args.url).hostname or "target"
+    else:
+        host = domain or "target"
+    outdir = args.out or os.path.join("bh_out", host)
+    banner("HIDDEN PARAM DISCOVERY: %s" % (args.url or domain))
+
+    words = load_param_words(getattr(args, "wordlist", None),
+                             getattr(args, "max_words", 0))
+    if args.url:
+        urls = [args.url]
+    elif domain:
+        urls = params_targets(domain, outdir, timeout=args.timeout,
+                              max_urls=args.max_urls)
+        log("  [*] %d candidate URL(s) from cache/live discovery" % len(urls))
+    else:
+        urls = []
+    if not urls:
+        log("  [!] no target URLs found (pass -u URL or run `bh.py urls -d %s` first)"
+            % (domain or "target"))
+    log("  [*] %d param name(s), max %d URL(s), probe=%s, delay %.2fs"
+        % (len(words), args.max_urls, "on" if args.probe else "off", args.delay))
+
+    results = []
+    for u in urls:
+        try:
+            r = discover_params(u, words, timeout=args.timeout, delay=args.delay,
+                                threads=min(args.threads, 10), probe=args.probe,
+                                max_fuzz=args.max_fuzz)
+        except Exception as e:
+            log("  [-] %s error: %s" % (u, e))
+            continue
+        results.append(r)
+        for x in r["accepted"]:
+            log("  [+] PARAM %-24s %s | %s" % (x["param"], u, x["evidence"]))
+            emit({"event": "param", "module": "params", "url": u,
+                  "param": x["param"], "status": x["status"], "len": x["len"],
+                  "signals": x["signals"], "evidence": x["evidence"]})
+        for f in r["findings"]:
+            if f["type"] == "param-found":
+                continue
+            sev = f.get("severity", "info")
+            log("  [%s] %-9s %-20s %s param=%s | %s" % (
+                "!" if sev in ("high", "medium") else "+", sev.upper(),
+                f["type"], u, f.get("param"), f.get("evidence", "")))
+            emit({"event": "finding", "module": "params", "url": u,
+                  "param": f.get("param"), "type": f["type"], "severity": sev,
+                  "payload": f.get("payload"), "evidence": f.get("evidence")})
+
+    data = load_previous(outdir)
+    data.setdefault("domain", host)
+    prev = {p["url"]: p for p in (data.get("params") or [])
+            if isinstance(p, dict) and p.get("url")}
+    merged = []
+    for r in results:
+        old = prev.pop(r["url"], None)
+        if old:
+            fmap = {}
+            for f in (old.get("findings") or []) + (r.get("findings") or []):
+                if isinstance(f, dict) and f.get("type"):
+                    fmap[(f.get("param"), f.get("type"))] = f
+            r["findings"] = list(fmap.values())
+            amap = {}
+            for a in (old.get("accepted") or []) + (r.get("accepted") or []):
+                if isinstance(a, dict) and a.get("param"):
+                    amap[a["param"]] = a
+            r["accepted"] = list(amap.values())
+            r["tried"] = max(old.get("tried") or 0, r.get("tried") or 0)
+        merged.append(r)
+    merged.extend(prev.values())
+    data["params"] = merged
+    save_json(outdir, "params.json", merged)
+    rp = write_report(outdir, host, data)
+    acc_n = sum(len(r["accepted"]) for r in merged)
+    all_f = [f for r in merged for f in (r.get("findings") or [])]
+    high = len([f for f in all_f if f.get("severity") in ("high", "medium")])
+    summary_box("HIDDEN PARAM DISCOVERY COMPLETE", [
+        ("urls", len(results)),
+        ("accepted params", acc_n, BRED if high else (YELLOW if acc_n else GREEN)),
+        ("findings", "%d (%d med/high)" % (len(all_f), high),
+         BRED if high else (YELLOW if all_f else GREEN)),
+        ("report", rp),
+    ])
+    return data
+
+
 def cmd_all(args):
     d = cmd_recon(args)
     u = cmd_urls(args)
@@ -3383,6 +3712,22 @@ def collect_outdir_findings(outdir):
                         records.append(_norm_record(
                             "graphql", f["type"], f.get("severity", "info"), u,
                             f.get("evidence", "")))
+
+    # params: hidden-param discovery findings (accepted params + probes)
+    p = os.path.join(outdir, "params.json")
+    if os.path.exists(p):
+        obj = _read_json_file(p)
+        present.add("params")
+        if isinstance(obj, list):
+            for row in obj:
+                if not isinstance(row, dict):
+                    continue
+                u = row.get("url") or ""
+                for f in (row.get("findings") or []):
+                    if isinstance(f, dict) and f.get("type"):
+                        records.append(_norm_record(
+                            "params", f["type"], f.get("severity", "info"), u,
+                            f.get("evidence", ""), param=f.get("param")))
     return records, present
 
 
@@ -3507,7 +3852,7 @@ def cmd_diff(args):
     if summary["modules_new_only"]:
         log("  [*] new module(s) without baseline: %s" % ", ".join(summary["modules_new_only"]))
     if not summary["modules_compared"]:
-        log("  [!] no comparable findings (run recon/urls/secrets/dirs/fuzz/cors/takeover/graphql first)")
+        log("  [!] no comparable findings (run recon/urls/secrets/dirs/fuzz/cors/takeover/graphql/params first)")
 
     for change, rows in (("new", diff["new_findings"]),
                          ("resolved", diff["resolved_findings"])):
@@ -3544,6 +3889,285 @@ def cmd_diff(args):
             "outdir": outdir, "report": md_path, "json": js_path}
 
 
+# ------------------------------------------------------------- run history
+
+RUN_MODULE_FILES = ("hosts.json", "secrets.json", "dirs.json", "fuzz.json",
+                    "cors.json", "takeover.json", "graphql.json", "params.json")
+
+
+def _natural_key(name):
+    """Sort key so run2 sorts before run10 (stable across mixed names)."""
+    parts = re.split(r"(\d+)", str(name or ""))
+    return [(0, int(p)) if p.isdigit() else (1, p.lower()) for p in parts if p != ""]
+
+
+def discover_run_dirs(root):
+    """Return immediate subdirs of `root` that contain bh.py module JSON files.
+
+    Sorted in natural chronological order (run2 before run10). If `root` itself
+    is a run dir (has module files, no run subdirs), returns [root].
+    """
+    if not root or not os.path.isdir(root):
+        return []
+    try:
+        names = os.listdir(root)
+    except Exception:
+        return []
+    found = []
+    for name in names:
+        p = os.path.join(root, name)
+        if os.path.isdir(p) and any(
+                os.path.exists(os.path.join(p, fn)) for fn in RUN_MODULE_FILES):
+            found.append(p)
+    if not found and any(os.path.exists(os.path.join(root, fn))
+                         for fn in RUN_MODULE_FILES):
+        return [root]
+    found.sort(key=lambda p: _natural_key(os.path.basename(os.path.normpath(p))))
+    return found
+
+
+def compute_history(run_dirs, only=None):
+    """Build timeline + open findings across ordered output dirs. Pure (reads disk).
+
+    Each module is compared against its latest known state, so a module that
+    was skipped in an intermediate run is neither falsely "new" nor "resolved".
+    """
+    wanted = None
+    if only:
+        wanted = {m.strip() for m in str(only).split(",") if m.strip()}
+    known = {}       # module -> {key: rec} (latest known state per module)
+    first_seen = {}  # key -> (run index, run name)
+    last_seen = {}
+    seen_count = {}
+    runs_meta, timeline = [], []
+    total_new = total_resolved = 0
+
+    for idx, d in enumerate(run_dirs):
+        recs, mods = collect_outdir_findings(d)
+        if wanted is not None:
+            recs = [r for r in recs if r["module"] in wanted]
+            mods = set(mods) & wanted
+        else:
+            mods = set(mods)
+        name = os.path.basename(os.path.normpath(d)) or d
+        cur_by_mod = {}
+        for r in recs:
+            cur_by_mod.setdefault(r["module"], {})[r["key"]] = r
+
+        new_items, resolved_items = [], []
+        unchanged = 0
+        for mod in sorted(mods):
+            cur = cur_by_mod.get(mod, {})
+            had_old = idx > 0 and mod in known
+            old = known.get(mod, {})
+            if had_old:
+                new_items.extend([r for k, r in cur.items() if k not in old])
+                resolved_items.extend([r for k, r in old.items() if k not in cur])
+                unchanged += len(set(cur) & set(old))
+            else:
+                new_items.extend(cur.values())
+            known[mod] = cur
+        skipped = sorted(m for m in known if m not in mods)
+
+        for r in resolved_items:
+            k = r["key"]
+            first_seen.pop(k, None)
+            last_seen.pop(k, None)
+            seen_count.pop(k, None)
+        for r in new_items:
+            k = r["key"]
+            if k not in first_seen:
+                first_seen[k] = (idx, name)
+            last_seen[k] = (idx, name)
+            seen_count[k] = seen_count.get(k, 0) + 1
+        new_keys = {r["key"] for r in new_items}
+        for mod in mods:
+            for k, _r in cur_by_mod.get(mod, {}).items():
+                if k in new_keys:
+                    continue
+                last_seen[k] = (idx, name)
+                seen_count[k] = seen_count.get(k, 0) + 1
+
+        open_n = sum(len(v) for v in known.values())
+        nhm = sum(1 for r in new_items if _sev_rank(r["severity"]) <= 2)
+        runs_meta.append({"name": name, "path": d, "modules": sorted(mods),
+                          "records": len(recs)})
+        timeline.append({
+            "index": idx, "run": name, "path": d, "modules": sorted(mods),
+            "new": len(new_items), "new_high_medium": nhm,
+            "resolved": len(resolved_items), "unchanged": unchanged,
+            "open": open_n, "skipped_modules": skipped,
+        })
+        total_new += len(new_items)
+        total_resolved += len(resolved_items)
+
+    latest_idx = len(run_dirs) - 1
+    open_items = []
+    for mod in sorted(known):
+        for k, r in known[mod].items():
+            fs = first_seen.get(k, (latest_idx, ""))
+            ls = last_seen.get(k, fs)
+            item = dict(r)
+            item["first_seen"] = fs[1]
+            item["first_seen_index"] = fs[0]
+            item["last_seen"] = ls[1]
+            item["age_runs"] = max(0, latest_idx - fs[0])
+            item["runs_present"] = seen_count.get(k, 1)
+            open_items.append(item)
+    open_items.sort(key=lambda r: (_sev_rank(r["severity"]), r["module"], r["type"],
+                                   r["url"], str(r.get("param") or "")))
+
+    summary = {
+        "runs": len(run_dirs),
+        "total_new_events": total_new,
+        "total_resolved_events": total_resolved,
+        "latest_open": timeline[-1]["open"] if timeline else 0,
+        "latest_new": timeline[-1]["new"] if timeline else 0,
+        "latest_resolved": timeline[-1]["resolved"] if timeline else 0,
+        "open_high_medium": sum(1 for r in open_items if _sev_rank(r["severity"]) <= 2),
+    }
+    return {"runs": runs_meta, "timeline": timeline, "open_findings": open_items,
+            "summary": summary}
+
+
+def write_history_report(outdir, data):
+    os.makedirs(outdir, exist_ok=True)
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    summary = data["summary"]
+    lines = []
+    a = lines.append
+    a("# bh.py Run History")
+    a("")
+    a("- Generated: %s" % ts)
+    a("- Tool: bh.py v%s" % VERSION)
+    a("- Runs: %d" % summary["runs"])
+    a("")
+    a("## Summary")
+    a("")
+    a("| Metric | Count |")
+    a("|---|---|")
+    a("| Runs analyzed | %d |" % summary["runs"])
+    a("| Total new finding events | %d |" % summary["total_new_events"])
+    a("| Total resolved events | %d |" % summary["total_resolved_events"])
+    a("| Latest run new | %d |" % summary["latest_new"])
+    a("| Latest run resolved | %d |" % summary["latest_resolved"])
+    a("| Open findings (latest) | %d |" % summary["latest_open"])
+    a("| Open medium/high/critical | %d |" % summary["open_high_medium"])
+    a("")
+    a("## Timeline")
+    a("")
+    a("| # | Run | Modules | New | New med/high | Resolved | Unchanged | Open |")
+    a("|---|---|---|---|---|---|---|---|")
+    for t in data["timeline"]:
+        a("| %d | `%s` | %s | %d | %d | %d | %d | %d |" % (
+            t["index"] + 1, t["run"], ", ".join(t["modules"]) or "-",
+            t["new"], t["new_high_medium"], t["resolved"], t["unchanged"], t["open"]))
+    a("")
+    skipped_any = [t for t in data["timeline"] if t.get("skipped_modules")]
+    if skipped_any:
+        a("**Modules not re-run (state carried over):**")
+        a("")
+        for t in skipped_any:
+            a("- `%s`: %s" % (t["run"], ", ".join(t["skipped_modules"])))
+        a("")
+    a("## Open Findings")
+    a("")
+    if not data["open_findings"]:
+        a("_none_")
+        a("")
+    else:
+        a("| Severity | Module | Type | URL | Param | First seen | Age (runs) | Seen in | Evidence |")
+        a("|---|---|---|---|---|---|---|---|---|")
+        for r in data["open_findings"]:
+            a("| %s | %s | %s | %s | %s | `%s` | %d | %d | %s |" % (
+                r["severity"], r["module"], r["type"], r["url"],
+                ("`%s`" % r["param"]) if r.get("param") else "-",
+                r.get("first_seen") or "-", r.get("age_runs", 0),
+                r.get("runs_present", 1),
+                (r.get("evidence") or "-").replace("|", "\\|")[:140]))
+        a("")
+    md_path = os.path.join(outdir, "history.md")
+    with open(md_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    js_path = save_json(outdir, "history.json", {
+        "generated": ts, "tool_version": VERSION, "summary": summary,
+        "runs": data["runs"], "timeline": data["timeline"],
+        "open_findings": data["open_findings"],
+    })
+    return md_path, js_path
+
+
+def cmd_history(args):
+    outdir = args.out or os.path.join("bh_out", "history")
+    banner("RUN HISTORY")
+    if getattr(args, "runs", None):
+        run_dirs = list(args.runs)
+        for d in run_dirs:
+            if not os.path.isdir(d):
+                log("  [!] run dir not found: %s" % d)
+    else:
+        root = args.root
+        run_dirs = discover_run_dirs(root)
+        if not os.path.isdir(root):
+            log("  [!] root directory not found: %s" % root)
+        elif not run_dirs:
+            log("  [!] no run directories with module JSON files under %s" % root)
+    log("  [*] %d run(s) in chronological order: %s" % (
+        len(run_dirs),
+        ", ".join(os.path.basename(os.path.normpath(d)) or d for d in run_dirs) or "-"))
+
+    data = compute_history(run_dirs, only=getattr(args, "only", None))
+    for t in data["timeline"]:
+        emit({"event": "history_timeline", "module": "history", "run": t["run"],
+              "index": t["index"], "path": t["path"], "modules": t["modules"],
+              "new": t["new"], "new_high_medium": t["new_high_medium"],
+              "resolved": t["resolved"], "unchanged": t["unchanged"],
+              "open": t["open"], "skipped_modules": t["skipped_modules"]})
+        log("  [%s] %-24s new=%-3d (med/high %d) resolved=%-3d open=%-3d%s" % (
+            "!" if t["new_high_medium"] else "+", t["run"], t["new"],
+            t["new_high_medium"], t["resolved"], t["open"],
+            ("  skipped: " + ", ".join(t["skipped_modules"])) if t["skipped_modules"] else ""))
+    open_items = data["open_findings"]
+    show_all = len(open_items) <= 30
+    for r in open_items:
+        rec = dict(r)
+        rec["event"] = "history_open"
+        emit(rec)
+        if show_all or _sev_rank(r["severity"]) <= 2:
+            log("  [%s] OPEN %-7s %-8s %-28s %s%s | first seen %s (%d run(s) ago)" % (
+                "!" if _sev_rank(r["severity"]) <= 2 else "+",
+                str(r["severity"]).upper(), r["module"], r["type"], r["url"],
+                (" param=%s" % r["param"]) if r.get("param") else "",
+                r.get("first_seen") or "-", r.get("age_runs", 0)))
+    if not show_all:
+        log("  [*] (%d info/low open finding(s) omitted from console; see JSON/report)"
+            % (len(open_items) - sum(1 for r in open_items
+                                     if _sev_rank(r["severity"]) <= 2)))
+    summary = data["summary"]
+    emit({"event": "history_summary", "module": "history", "runs": summary["runs"],
+          "total_new_events": summary["total_new_events"],
+          "total_resolved_events": summary["total_resolved_events"],
+          "latest_open": summary["latest_open"], "latest_new": summary["latest_new"],
+          "latest_resolved": summary["latest_resolved"],
+          "open_high_medium": summary["open_high_medium"]})
+    md_path, js_path = write_history_report(outdir, data)
+    summary_box("RUN HISTORY COMPLETE", [
+        ("runs", summary["runs"]),
+        ("new events", summary["total_new_events"]),
+        ("resolved events", summary["total_resolved_events"],
+         GREEN if summary["total_resolved_events"] else ""),
+        ("latest open", summary["latest_open"],
+         BRED if summary["open_high_medium"] else (YELLOW if summary["latest_open"] else GREEN)),
+        ("open med/high", summary["open_high_medium"],
+         BRED if summary["open_high_medium"] else GREEN),
+        ("json", js_path),
+        ("report", md_path),
+    ])
+    return {"summary": summary, "timeline": data["timeline"],
+            "open_findings": data["open_findings"], "outdir": outdir,
+            "report": md_path, "json": js_path}
+
+
 # --------------------------------------------------------------------- cli
 
 def build_parser():
@@ -3564,7 +4188,11 @@ examples:
   python bh.py takeover -d example.com
   python bh.py graphql  -u https://example.com/graphql
   python bh.py graphql  -d example.com --max-urls 12
+  python bh.py params   -u https://example.com/search --probe
+  python bh.py params   -d example.com --max-urls 3 -w params.txt
   python bh.py diff     --old ./out_before --new ./out_after --fail-on-new
+  python bh.py history  --root ./bh_runs
+  python bh.py history  --runs ./run1 ./run2 ./run3 --json --quiet
   python bh.py all      -d example.com -o ./out_example
   python bh.py all      -d example.com --active
   python bh.py fuzz     -d example.com --json --quiet | jq -c .
@@ -3582,7 +4210,7 @@ examples:
 
     def common(sp):
         sp.add_argument("-d", "--domain", help="target domain")
-        sp.add_argument("-u", "--url", help="single target URL (dirs/secrets/fuzz/cors/takeover/graphql)")
+        sp.add_argument("-u", "--url", help="single target URL (dirs/secrets/fuzz/cors/takeover/graphql/params)")
         sp.add_argument("-o", "--out", help="output directory")
         sp.add_argument("--proxy", help="http(s) proxy, e.g. http://127.0.0.1:8080")
         sp.add_argument("--timeout", type=int, default=None,
@@ -3651,6 +4279,18 @@ examples:
     sp.add_argument("--no-query-probe", action="store_true",
                     help="skip root query field probes after introspection")
 
+    sp = sub.add_parser("params", help="hidden query-parameter discovery (baseline vs random control)")
+    common(sp)
+    sp.add_argument("-w", "--wordlist", help="param-name wordlist (default builtin common names)")
+    sp.add_argument("--max-words", type=int, default=0,
+                    help="cap param names tried per URL (default 0 = all)")
+    sp.add_argument("--max-urls", type=int, default=3,
+                    help="max target URLs when using -d (default 3)")
+    sp.add_argument("--probe", action="store_true",
+                    help="run full reflection/SQL/redirect/traversal probes on accepted params")
+    sp.add_argument("--max-fuzz", type=int, default=5,
+                    help="max accepted params per URL to fully probe with --probe (default 5)")
+
     sp = sub.add_parser("diff", help="retest diff: compare two output dirs, highlight new/resolved findings")
     sp.add_argument("--old", required=True, help="baseline output directory (previous run)")
     sp.add_argument("--new", required=True, help="current output directory (new run)")
@@ -3664,6 +4304,22 @@ examples:
                     help="emit NDJSON diff records on stdout (logs go to stderr)")
     sp.add_argument("--quiet", action="store_true", default=None,
                     help="suppress banners/summary/info lines, keep diff lines")
+    sp.add_argument("--config", help="config JSON path (default ~/.bh/config.json or $BH_CONFIG)")
+    sp.add_argument("--profile", help="config profile name to apply")
+
+    sp = sub.add_parser("history", help="multi-run trend: timeline of new/resolved findings + open first-seen")
+    sp.add_argument("--runs", nargs="+", metavar="DIR",
+                    help="run output directories in chronological order")
+    sp.add_argument("--root", metavar="DIR",
+                    help="parent dir whose immediate subdirs are run output dirs (natural-sorted)")
+    sp.add_argument("-o", "--out", help="output dir for history.md/history.json (default: bh_out/history)")
+    sp.add_argument("--only", help="comma list of modules to include, e.g. fuzz,cors,graphql,params")
+    sp.add_argument("--color", choices=["auto", "always", "never"], default=None,
+                    help="ANSI color mode (default: auto, off when piped)")
+    sp.add_argument("--json", action="store_true", default=None,
+                    help="emit NDJSON timeline/open/summary records on stdout (logs go to stderr)")
+    sp.add_argument("--quiet", action="store_true", default=None,
+                    help="suppress banners/summary/info lines, keep finding lines")
     sp.add_argument("--config", help="config JSON path (default ~/.bh/config.json or $BH_CONFIG)")
     sp.add_argument("--profile", help="config profile name to apply")
 
@@ -3739,9 +4395,12 @@ def main():
                                          getattr(args, "cookie", None),
                                          getattr(args, "user_agent", None))
 
-    if args.cmd in ("recon", "urls", "secrets", "all", "fuzz", "cors", "takeover", "graphql") \
+    if args.cmd in ("recon", "urls", "secrets", "all", "fuzz", "cors", "takeover",
+                    "graphql", "params") \
             and not args.domain and not args.url:
         p.error("--domain or --url required")
+    if args.cmd == "history" and not (getattr(args, "runs", None) or getattr(args, "root", None)):
+        p.error("history requires --runs DIR [DIR...] or --root DIR")
     if args.cmd == "dirs" and not args.url:
         p.error("dirs requires --url")
     if args.cmd == "fuzz" and (getattr(args, "post_json", None) or getattr(args, "post_form", None)):
@@ -3773,7 +4432,8 @@ def main():
         result = {"recon": cmd_recon, "urls": cmd_urls, "secrets": cmd_secrets,
                   "dirs": cmd_dirs, "fuzz": cmd_fuzz, "cors": cmd_cors,
                   "takeover": cmd_takeover, "graphql": cmd_graphql,
-                  "diff": cmd_diff, "all": cmd_all}[args.cmd](args)
+                  "params": cmd_params, "diff": cmd_diff, "history": cmd_history,
+                  "all": cmd_all}[args.cmd](args)
     except KeyboardInterrupt:
         log("\n[!] interrupted")
         sys.exit(130)
