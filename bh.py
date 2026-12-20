@@ -9,6 +9,7 @@ Modules:
   recon    : passive subdomain enum -> DNS resolve -> live host -> tech fingerprint
   urls     : wayback + commoncrawl + live HTML URL harvest -> param/extension/keyword triage
   secrets  : fetch JS bundles -> regex hunt API keys, tokens, endpoints
+  jwt      : offline JWT audit (decode claims, alg=none, weak HMAC secret crack, risky headers/claims)
   dirs     : directory brute force with soft-404 + WAF challenge handling
   fuzz     : parameter fuzzer (XSS reflect, SQL error, open redirect, traversal)
              + Host / X-Forwarded-Host injection probes
@@ -29,6 +30,8 @@ Usage:
   python bh.py recon    -d example.com
   python bh.py urls     -d example.com
   python bh.py secrets  -d example.com
+  python bh.py jwt      -d example.com
+  python bh.py jwt      --token eyJhbGciOiJIUzI1NiJ9...
   python bh.py dirs     -u https://example.com
   python bh.py fuzz     -d example.com --max-urls 20
   python bh.py fuzz     -u https://example.com/api --post-json '{"q":"x"}'
@@ -51,8 +54,10 @@ Author: operator tooling. Use only on assets inside your scope.
 """
 
 import argparse
+import base64
 import csv
 import hashlib
+import hmac
 import html
 import json
 import os
@@ -70,7 +75,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
-VERSION = "1.9"
+VERSION = "1.10"
 MAXBODY = 3 * 1024 * 1024
 
 # Runtime output mode (set from CLI before any command runs).
@@ -1349,6 +1354,11 @@ def load_previous(outdir):
     except Exception:
         pass
     try:
+        with open(os.path.join(outdir, "jwt.json"), encoding="utf-8") as f:
+            d["jwt"] = json.load(f)
+    except Exception:
+        pass
+    try:
         with open(os.path.join(outdir, "params.json"), encoding="utf-8") as f:
             d["params"] = json.load(f)
     except Exception:
@@ -1390,6 +1400,9 @@ def write_report(outdir, domain, data):
                                               if isinstance(s, dict) and s.get("is_spec")]))
     a("| API spec findings | %d |" % sum(len(s.get("findings") or []) for s in (data.get("api") or [])
                                          if isinstance(s, dict)))
+    a("| JWTs analyzed | %d |" % len([j for j in (data.get("jwt") or []) if isinstance(j, dict)]))
+    a("| JWT findings | %d |" % sum(len(j.get("findings") or []) for j in (data.get("jwt") or [])
+                                     if isinstance(j, dict)))
     a("| Hidden params accepted | %d |" % sum(len(p.get("accepted") or []) for p in (data.get("params") or [])
                                                if isinstance(p, dict)))
     a("")
@@ -1456,7 +1469,10 @@ def write_report(outdir, domain, data):
                 a("")
                 a("```")
                 for name, val in secrets[:40]:
-                    a("[%s] %s" % (name, val))
+                    if str(name).upper() == "JWT" or str(val).strip().startswith("eyJ"):
+                        a("[%s] %s (redacted)" % (name, _jwt_hint(val)))
+                    else:
+                        a("[%s] %s" % (name, val))
                 a("```")
                 a("")
             if endpoints:
@@ -1619,6 +1635,40 @@ def write_report(outdir, domain, data):
                 a("_... and %d more sensitive operation(s) (see api.json)_" % (len(sens_eps) - 60))
             a("")
 
+    jwt_rows = [j for j in (data.get("jwt") or []) if isinstance(j, dict)]
+    if jwt_rows:
+        a("## JWT Analysis")
+        a("")
+        a("| Token | Alg | kid | Weak secret | Claims (keys) | Findings |")
+        a("|---|---|---|---|---|---|")
+        for j in jwt_rows:
+            weak = ("`%s`" % str(j["weak_secret"]).replace("`", "'")[:60]
+                    .replace("|", "\\|")) if j.get("weak_secret") else "-"
+            claim_keys = ", ".join(str(k).replace("|", "\\|") for k in
+                                   list((j.get("claims") or {}).keys())[:16])
+            a("| %s | %s | %s | %s | %s | %d |" % (
+                j.get("id") or "-", j.get("alg") or "-",
+                (str(j["kid"]).replace("|", "\\|")[:40]) if j.get("kid") else "-",
+                weak, claim_keys[:160] or "-", len(j.get("findings") or [])))
+        a("")
+        jwt_findings = [(j.get("id") or j.get("token_hint") or "?", f)
+                        for j in jwt_rows for f in (j.get("findings") or [])
+                        if isinstance(f, dict)]
+        if jwt_findings:
+            a("| Severity | Type | Token | Evidence |")
+            a("|---|---|---|---|")
+            for tid, f in jwt_findings:
+                a("| %s | %s | %s | %s |" % (
+                    f.get("severity", "-"), f.get("type", "-"), tid,
+                    (f.get("evidence") or "-").replace("|", "\\|")[:160]))
+            a("")
+        weak_rows = [j for j in jwt_rows if j.get("weak_secret")]
+        if weak_rows:
+            a("**Tokens signed with a cracked HMAC secret — treat as forgeable; rotate the signing "
+              "key and invalidate existing sessions:** "
+              + ", ".join("`%s`" % (j.get("id") or "?") for j in weak_rows[:30]))
+            a("")
+
     params_res = [p for p in (data.get("params") or []) if isinstance(p, dict)]
     if params_res:
         a("## Hidden Parameter Discovery")
@@ -1655,7 +1705,8 @@ def write_report(outdir, domain, data):
     a("6. For takeover candidates, verify the provider dashboard before claiming impact.")
     a("7. For GraphQL endpoints, test sensitive mutations/queries manually with an authorized account.")
     a("8. For exposed API specs, verify sensitive operations manually — the spec is documentation, not live proof.")
-    a("9. Re-run later into a new directory and use `bh.py diff --old <prev> --new <cur>`.")
+    a("9. For JWT findings, confirm server-side signature enforcement using an authorized test account only; rotate any cracked signing secret.")
+    a("10. Re-run later into a new directory and use `bh.py diff --old <prev> --new <cur>`.")
     a("")
 
     with open(path, "w", encoding="utf-8") as f:
@@ -3584,6 +3635,312 @@ def openapi_candidates(domain=None, outdir=None, url=None, timeout=12, max_urls=
     return targets[:max_urls]
 
 
+# ------------------------------------------------------------------- jwt
+
+JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*")
+JWT_HMAC_ALGS = {"hs256": hashlib.sha256, "hs384": hashlib.sha384, "hs512": hashlib.sha512}
+JWT_LONG_LIVED_SECONDS = 30 * 24 * 3600
+JWT_MAX_TOKENS = 100
+JWT_MAX_CLAIMS = 100
+
+JWT_WEAK_SECRETS = """
+secret secretkey secret_key secret-key jwtsecret jwt_secret jwt-secret jwt_secret_key
+jwtsecretkey jwtSecret jwtSecretKey myJwtSecret myjwtsecret
+supersecret super_secret super-secret superSecret superSecretKey super_secret_key supersecretkey
+password password123 password1234 passw0rd Passw0rd changeme changeit changethis
+letmein welcome admin admin123 administrator root toor test test123 testing tester
+dev development devsecret dev-secret dev_secret dev-secret-key local localhost
+stage staging prod production qwerty qwerty123 123456 1234567 12345678 123456789 1234567890
+0123456789 abc123 iloveyou monkey dragon master default guest demo sample example
+your-256-bit-secret your-256-bit-secret-key your-384-bit-secret your-512-bit-secret
+your-secret your-secret-key your_secret your_secret_key your-secret-key-here
+a-string-secret-at-least-256-bits-long
+mysecret my-secret my_secret mysecretkey my-secret-key my_secret_key my-key
+my-super-secret my-super-secret-key my-super-secret-key-123
+s3cr3t s3cret s3cr3tkey secret123 secret12 secret1234 secrets topsecret top-secret
+notsosecret not-so-secret notsosecretkey notsosecret123 private privatekey private_key
+private-key privatekey123 private-key-123 jwt jwtkey jwt_key jwt-key jwt123
+jwt-secret-key jwt_secret_key jwtSecretKey jwtSecretKey123 jwt-signing-key jwt_signing_key
+jwt-signing-secret jwt_signing_secret token token_secret token-secret tokensecret token123
+access_token access-token accesstoken access-token-secret auth authsecret auth_secret auth-secret
+authkey auth_key auth-key api apikey api_key api-key api_secret api-secret apisecret
+api-key-secret key key123 keysecret key-secret key_secret key_secret_key signingkey
+signing_key signing-key signingsecret signing_secret signing-secret signkey sign_key sign-secret
+hmacsecret hmac_secret hmac-secret hmacsecretkey hmac-secret-key
+keycloak keycloak-secret springboot spring-boot-secret spring-boot-jwt-secret
+insecure insecure-secret insecure_secret insecure-key secretkey123 secret-key secret-key-123
+secret_key_123 secret_key_here secretKey SECRET PASSWORD
+12345678901234567890123456789012 0123456789abcdef0123456789abcdef
+base64 base64secret c2VjcmV0 c2VjcmV0a2V5 c2VjcmV0MTIz Y2hhbmdlbWU=
+shhhhh shhh hidden hidden-secret security securitykey secure securekey secure-secret
+change-me please-change-me replace-me replaceme
+secret-token secrettoken secret_token supersecret123 secret123456
+jwt-secret-123 jwtsecret123 admin-secret test-secret test_secret testsecret
+dev-secret-123 development-secret development_secret prod-secret production-secret
+signing-key-123 jwt-key-123 my-signing-key my_signing_key
+""".split()
+JWT_WEAK_SECRETS = sorted(set(JWT_WEAK_SECRETS))
+
+JWT_PRIVILEGED_CLAIMS = frozenset((
+    "admin", "is_admin", "isadmin", "superuser", "is_superuser", "super_user", "is_staff",
+    "staff", "role", "roles", "permission", "permissions", "scope", "scopes", "groups",
+    "group", "authorities", "entitlements", "privilege", "privileges", "access_level",
+    "accesslevel", "plan", "tier", "tenant", "tenant_id", "org", "organization", "org_id",
+    "account_type", "user_type", "user_role", "features",
+))
+JWT_PII_CLAIMS = frozenset((
+    "email", "email_address", "mail", "phone", "phone_number", "mobile", "address",
+    "street", "ssn", "social_security_number", "national_id", "nik", "ktp", "dob",
+    "birthdate", "birth_date", "date_of_birth", "name", "first_name", "last_name",
+    "full_name", "ip_address",
+))
+JWT_SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+
+
+def _jwt_b64url_decode(part):
+    """Decode one base64url JWT segment -> bytes (None on failure)."""
+    s = str(part or "").strip()
+    if not s:
+        return b""
+    try:
+        pad = "=" * ((4 - len(s) % 4) % 4)
+        return base64.urlsafe_b64decode(s + pad)
+    except Exception:
+        return None
+
+
+def decode_jwt(token):
+    """Decode a compact JWT without verifying it -> dict or None if malformed."""
+    t = str(token or "").strip()
+    if t.lower().startswith("bearer "):
+        t = t[7:].strip()
+    if not t or t.count(".") != 2:
+        return None
+    parts = t.split(".")
+    if len(parts) != 3 or len(parts[0]) < 4 or len(parts[1]) < 4:
+        return None
+    raw_h = _jwt_b64url_decode(parts[0])
+    raw_p = _jwt_b64url_decode(parts[1])
+    if raw_h is None or raw_p is None:
+        return None
+    try:
+        header = json.loads(raw_h.decode("utf-8"))
+        payload = json.loads(raw_p.decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(header, dict) or not isinstance(payload, dict):
+        return None
+    return {
+        "token": t, "header": header, "payload": payload,
+        "signing_input": parts[0] + "." + parts[1],
+        "signature": parts[2] or "",
+    }
+
+
+def _jwt_shrink_payload(payload):
+    """Bound stored claims size (top-level key count, string lengths) -> dict."""
+    out = {}
+    for i, (k, v) in enumerate(payload.items()):
+        if i >= JWT_MAX_CLAIMS:
+            break
+        key = re.sub(r"\s+", " ", str(k)).strip()[:80] or "?"
+        if isinstance(v, str) and len(v) > 300:
+            out[key] = v[:300] + "..."
+        elif isinstance(v, (dict, list)):
+            try:
+                s = json.dumps(v, ensure_ascii=False)
+            except Exception:
+                s = str(v)
+            if len(s) > 600:
+                out[key] = s[:600] + "..."
+            else:
+                out[key] = v
+        elif isinstance(v, (int, float, bool)) or v is None:
+            out[key] = v
+        else:
+            out[key] = str(v)[:300]
+    return out
+
+
+def _jwt_claim_str(v, limit=40):
+    """Compact string for a claim value (boolean/list/dict safe, truncated)."""
+    if isinstance(v, bool):
+        s = "true" if v else "false"
+    elif v is None:
+        s = "null"
+    elif isinstance(v, (list, tuple)):
+        try:
+            s = ",".join(str(x) for x in v)
+        except Exception:
+            s = str(v)
+    elif isinstance(v, dict):
+        try:
+            s = json.dumps(v, ensure_ascii=False, sort_keys=True)
+        except Exception:
+            s = str(v)
+    else:
+        s = str(v)
+    s = re.sub(r"\s+", " ", s).strip()
+    return (s[:limit] + "...") if len(s) > limit else s
+
+
+def _jwt_ts(ts):
+    """Epoch seconds -> UTC ISO-8601 string (best effort)."""
+    try:
+        return datetime.utcfromtimestamp(float(ts)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except Exception:
+        return "?"
+
+
+def _jwt_crack_hs(parsed, wordlist=None):
+    """Offline dictionary check for HS256/HS384/HS512 -> (secret, origin) or (None, None)."""
+    alg = str((parsed.get("header") or {}).get("alg") or "").strip().lower()
+    fn = JWT_HMAC_ALGS.get(alg)
+    sig = parsed.get("signature") or ""
+    if not fn or not sig:
+        return None, None
+    sig_raw = _jwt_b64url_decode(sig)
+    if not sig_raw:
+        return None, None
+    msg = parsed["signing_input"].encode("utf-8")
+    for origin, words in (("built-in", JWT_WEAK_SECRETS), ("wordlist", wordlist or ())):
+        for secret in words:
+            if not secret:
+                continue
+            digest = hmac.new(secret.encode("utf-8"), msg, fn).digest()
+            if hmac.compare_digest(digest, sig_raw):
+                return secret, origin
+    return None, None
+
+
+def load_jwt_wordlist(path):
+    """Read a custom HMAC secret wordlist (one candidate per line, # comments ignored)."""
+    words = []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            w = line.strip()
+            if w and not w.startswith("#"):
+                words.append(w)
+    return words
+
+
+def analyze_jwt(token, now=None, wordlist=None, crack=True, source="token", source_url=""):
+    """Offline JWT audit -> result record (None if the token cannot be decoded).
+
+    Raw token is never stored: only a short hint, a sha256-derived id, decoded header
+    metadata and bounded claims. Findings are sorted by severity then type.
+    """
+    parsed = decode_jwt(token)
+    if not parsed:
+        return None
+    now = time.time() if now is None else now
+    header, payload = parsed["header"], parsed["payload"]
+    raw_token = parsed["token"]
+    fp = hashlib.sha256(raw_token.encode("utf-8", "replace")).hexdigest()[:12]
+    tid = "jwt-" + fp
+    hint = _jwt_hint(raw_token)
+    alg = re.sub(r"\s+", " ", str(header.get("alg") or "")).strip()[:40]
+    alg_low = alg.lower()
+    typ = re.sub(r"\s+", " ", str(header.get("typ") or "")).strip()[:40] or None
+    if header.get("kid") not in (None, ""):
+        kid = re.sub(r"\s+", " ", str(header["kid"])).strip()[:160] or None
+    else:
+        kid = None
+    sig = parsed.get("signature") or ""
+    has_sig = bool(sig.strip())
+    url = source_url or ("jwt:" + tid)
+    findings = []
+
+    def add(ftype, severity, evidence):
+        findings.append({"url": url, "type": ftype, "severity": severity,
+                         "evidence": "%s | %s" % (tid, evidence)})
+
+    if alg_low in ("", "none"):
+        add("jwt-alg-none", "high",
+            "alg=%s | signature %s" % (alg or "<missing>", "present" if has_sig else "empty"))
+    elif not has_sig:
+        add("jwt-unsigned", "medium", "alg=%s | empty signature" % alg)
+
+    weak_secret = None
+    weak_origin = None
+    if crack and alg_low in JWT_HMAC_ALGS and has_sig:
+        weak_secret, weak_origin = _jwt_crack_hs(parsed, wordlist)
+        if weak_secret is not None:
+            add("jwt-weak-secret", "critical",
+                "alg=%s | HMAC secret cracked offline (%s dictionary): '%s'"
+                % (alg, weak_origin, weak_secret[:80]))
+
+    exp = payload.get("exp")
+    exp_num = None
+    if isinstance(exp, (int, float)) and not isinstance(exp, bool):
+        exp_num = exp
+    if "exp" not in payload or exp is None:
+        add("jwt-missing-exp", "low", "no exp claim — token does not expire")
+    elif exp_num is not None:
+        if exp_num < now:
+            add("jwt-expired", "info", "expired at %s (exp is in the past)" % _jwt_ts(exp_num))
+        elif exp_num - now > JWT_LONG_LIVED_SECONDS:
+            add("jwt-long-lived", "low",
+                "expires at %s | lifetime over %d day(s) from now"
+                % (_jwt_ts(exp_num), int((exp_num - now) // 86400)))
+    nbf = payload.get("nbf")
+    if isinstance(nbf, (int, float)) and not isinstance(nbf, bool) and nbf > now + 60:
+        add("jwt-not-yet-valid", "info", "nbf is at %s (in the future)" % _jwt_ts(nbf))
+    if kid:
+        add("jwt-kid-header", "low",
+            "kid=%s — test kid path-traversal/SQLi/key-confusion in key lookup manually"
+            % kid[:100])
+    remote_hdrs = []
+    for hname in ("jku", "x5u", "jwk"):
+        hv = header.get(hname)
+        if hv not in (None, "", [], {}):
+            remote_hdrs.append("%s=%s" % (hname, _jwt_claim_str(hv, 80)))
+    if remote_hdrs:
+        add("jwt-remote-key-header", "low",
+            "header references a remote/embedded key (%s) — check server allowlist"
+            % ", ".join(remote_hdrs))
+
+    priv = []
+    for k in payload.keys():
+        if str(k).lower() in JWT_PRIVILEGED_CLAIMS:
+            priv.append("%s=%s" % (k, _jwt_claim_str(payload.get(k))))
+    if priv:
+        add("jwt-privileged-claims", "info",
+            "authorization claims readable: %s" % ", ".join(priv[:12]))
+    pii = sorted({re.sub(r"\s+", " ", str(k)).strip()[:60] for k in payload.keys()
+                  if str(k).lower() in JWT_PII_CLAIMS})
+    if pii:
+        add("jwt-pii-claims", "low",
+            "PII-like claims in client-readable payload: %s" % ", ".join(pii[:12]))
+
+    findings.sort(key=lambda f: (JWT_SEV_ORDER.get(f["severity"], 5), f["type"]))
+    return {
+        "id": tid, "token_hint": hint, "alg": alg or None, "typ": typ, "kid": kid,
+        "has_signature": has_sig, "weak_secret": weak_secret,
+        "source": source, "source_url": source_url or "", "url": url,
+        "exp": exp_num, "claims": _jwt_shrink_payload(payload), "findings": findings,
+    }
+
+
+def extract_jwt_tokens(text):
+    """Extract JWT-looking compact tokens from arbitrary text (deduped, order kept)."""
+    seen, out = set(), []
+    for m in JWT_RE.finditer(text or ""):
+        t = m.group(0).strip()
+        if t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out
+
+
+def _jwt_hint(raw_token):
+    """Short display hint for a token — never enough to reconstruct it."""
+    t = str(raw_token or "").strip()
+    if t.lower().startswith("bearer "):
+        t = t[7:].strip()
+    return (t[:14] + "...") if len(t) > 17 else "jwt-..."
+
+
 # ----------------------------------------------------------------- commands
 
 def cmd_recon(args):
@@ -4278,6 +4635,188 @@ def cmd_api(args):
     return data
 
 
+def cmd_jwt(args):
+    domain = norm_host(args.domain) if getattr(args, "domain", None) else None
+    if getattr(args, "url", None):
+        host = urllib.parse.urlparse(args.url).hostname or "jwt_scan"
+    else:
+        host = domain or "jwt_scan"
+    explicit_source = getattr(args, "dir", None)
+    out_opt = getattr(args, "out", None)
+    source = explicit_source or out_opt or os.path.join("bh_out", host)
+    outdir = out_opt or source
+    banner("JWT ANALYSIS: %s" % (explicit_source or getattr(args, "url", None)
+                                 or domain or "tokens"))
+
+    now = time.time()
+    max_tokens = getattr(args, "max_tokens", None) or JWT_MAX_TOKENS
+    wordlist = None
+    wl_path = getattr(args, "wordlist", None)
+    if wl_path:
+        try:
+            wordlist = load_jwt_wordlist(wl_path)
+        except Exception as e:
+            log("  [!] cannot read wordlist %s: %s" % (wl_path, e))
+            wordlist = None
+    crack = not getattr(args, "no_crack", False)
+    token_args = getattr(args, "token", None) or []
+    file_path = getattr(args, "file", None)
+
+    # (raw_token, source, source_url)
+    candidates = [(str(t), "token", "") for t in token_args]
+    if file_path:
+        try:
+            with open(file_path, encoding="utf-8", errors="replace") as f:
+                txt = f.read()
+            found = extract_jwt_tokens(txt)
+            if not found:
+                log("  [!] no JWT-looking token found in %s" % file_path)
+            for t in found:
+                candidates.append((t, "file", file_path))
+        except Exception as e:
+            log("  [!] cannot read file %s: %s" % (file_path, e))
+
+    secrets_path = os.path.join(source, "secrets.json")
+    scanned_secrets = False
+    if os.path.isfile(secrets_path):
+        scanned_secrets = True
+        rows = []
+        try:
+            with open(secrets_path, encoding="utf-8") as f:
+                rows = json.load(f)
+        except Exception as e:
+            log("  [!] cannot parse %s: %s" % (secrets_path, e))
+        if not isinstance(rows, list):
+            rows = []
+        n_sec_jwt = 0
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            u = row.get("url") or ""
+            for pair in (row.get("secrets") or []):
+                if not (isinstance(pair, (list, tuple)) and len(pair) >= 2):
+                    continue
+                name, val = str(pair[0]), str(pair[1]).strip()
+                if not val:
+                    continue
+                if name.upper() == "JWT" or val.startswith("eyJ"):
+                    if decode_jwt(val):
+                        candidates.append((val, "secrets.json", u))
+                        n_sec_jwt += 1
+                    else:
+                        for t in extract_jwt_tokens(val):
+                            candidates.append((t, "secrets.json", u))
+                            n_sec_jwt += 1
+        log("  [*] secrets.json: %d JWT token candidate(s)" % n_sec_jwt)
+    elif not candidates and not token_args and not file_path:
+        log("  [!] secrets.json not found in %s (run `bh.py secrets -d %s` first, "
+            "or pass --token/--file)" % (source, domain or host))
+
+    seen_ids = set()
+    results, skipped, over = [], 0, 0
+    for raw_tok, src, src_url in candidates:
+        rec = analyze_jwt(raw_tok, now=now, wordlist=wordlist, crack=crack,
+                          source=src, source_url=src_url)
+        if not rec:
+            skipped += 1
+            continue
+        if rec["id"] in seen_ids:
+            continue
+        if len(results) >= max_tokens:
+            over += 1
+            continue
+        seen_ids.add(rec["id"])
+        results.append(rec)
+    if skipped:
+        log("  [!] %d token candidate(s) skipped (not a decodable JWT)" % skipped)
+    if over:
+        log("  [!] %d token(s) over --max-tokens %d ignored" % (over, max_tokens))
+
+    total_findings = 0
+    medhigh = 0
+    weak_count = 0
+    alg_none = 0
+    for r in results:
+        claims_preview = ", ".join(list(r["claims"].keys())[:8])
+        log("  [+] %s alg=%s | source=%s | claims=%s | findings=%d" % (
+            r["id"], r.get("alg") or "-", r["source"],
+            claims_preview or "-", len(r["findings"])))
+        if r.get("weak_secret"):
+            weak_count += 1
+        emit({"event": "jwt_token", "module": "jwt", "id": r["id"],
+              "token_hint": r["token_hint"], "alg": r.get("alg"),
+              "typ": r.get("typ"), "kid": r.get("kid"),
+              "has_signature": r.get("has_signature"),
+              "weak_secret": r.get("weak_secret"), "source": r["source"],
+              "source_url": r.get("source_url") or "",
+              "claims": r.get("claims") or {}})
+        for f in (r.get("findings") or []):
+            sev = f.get("severity", "info")
+            total_findings += 1
+            if f.get("type") == "jwt-alg-none":
+                alg_none += 1
+            if sev in ("critical", "high", "medium"):
+                medhigh += 1
+            log("  [%s] %-8s %-26s %s | %s" % (
+                "!" if sev in ("critical", "high", "medium", "low") else "+",
+                sev.upper(), f["type"], f.get("url") or r["id"],
+                f.get("evidence", "")))
+            emit({"event": "finding", "module": "jwt",
+                  "url": f.get("url") or r.get("url"), "type": f["type"],
+                  "severity": sev, "evidence": f.get("evidence")})
+
+    data = load_previous(outdir)
+    had_prev = bool(data.get("jwt"))
+    prev = {a["id"]: a for a in (data.get("jwt") or [])
+            if isinstance(a, dict) and a.get("id")}
+    for r in results:
+        prev[r["id"]] = r
+    if scanned_secrets:
+        for tid in list(prev.keys()):
+            row = prev[tid]
+            if isinstance(row, dict) and row.get("source") == "secrets.json" \
+                    and tid not in seen_ids:
+                prev.pop(tid, None)
+    data["jwt"] = sorted(prev.values(), key=lambda x: str(x.get("id") or ""))
+    data.setdefault("domain", host)
+    # redact JWT values from the cumulative JS-secrets section (raw tokens stay in secrets.json only;
+    # the jwt module reports metadata + bounded claims, never the raw token)
+    if isinstance(data.get("js_hits"), list):
+        red = []
+        for row in data["js_hits"]:
+            if not isinstance(row, dict):
+                continue
+            row2 = dict(row)
+            pairs = []
+            for pair in (row.get("secrets") or []):
+                if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                    nm, vl = str(pair[0]), str(pair[1])
+                    if nm.upper() == "JWT" or vl.strip().startswith("eyJ"):
+                        pairs.append([nm, _jwt_hint(vl) + " (redacted)"])
+                        continue
+                    pairs.append([nm, vl])
+                else:
+                    pairs.append(pair)
+            row2["secrets"] = pairs
+            red.append(row2)
+        data["js_hits"] = red
+    if results or token_args or file_path or scanned_secrets or had_prev:
+        save_json(outdir, "jwt.json", data["jwt"])
+    else:
+        data.pop("jwt", None)
+        log("  [-] no JWT data to analyze and nothing written")
+    rp = write_report(outdir, host, data)
+    summary_box("JWT ANALYSIS COMPLETE", [
+        ("tokens", len(results)),
+        ("weak secrets", weak_count, BRED if weak_count else GREEN),
+        ("alg=none", alg_none, BRED if alg_none else GREEN),
+        ("findings", "%d (%d med/high)" % (total_findings, medhigh),
+         BRED if medhigh else (YELLOW if total_findings else GREEN)),
+        ("report", rp),
+    ])
+    return data
+
+
 def cmd_params(args):
     domain = norm_host(args.domain) if args.domain else None
     if args.url:
@@ -4373,6 +4912,9 @@ def cmd_all(args):
     s = cmd_secrets(args)
     d["js_hits"] = s.get("js_hits", [])
     d["js_files"] = s.get("js_files", d.get("js_files", []))
+    ns_jwt = argparse.Namespace(**vars(args))
+    j = cmd_jwt(ns_jwt)
+    d["jwt"] = j.get("jwt") or []
     outdir = args.out or os.path.join("bh_out", norm_host(args.domain))
     active = bool(getattr(args, "active", False))
     if active:
@@ -4393,11 +4935,17 @@ def cmd_all(args):
     rp = write_report(outdir, norm_host(args.domain), d)
     hosts_live = [h for h in (d.get("hosts") or []) if h.get("status")]
     secrethits = sum(len(r.get("secrets") or []) for r in (d.get("js_hits") or []) if isinstance(r, dict))
+    jwt_find = sum(len(j.get("findings") or []) for j in (d.get("jwt") or []) if isinstance(j, dict))
+    jwt_hi = sum(1 for j in (d.get("jwt") or []) if isinstance(j, dict)
+                 for f in (j.get("findings") or [])
+                 if f.get("severity") in ("critical", "high", "medium"))
     rows = [
         ("live hosts", len(hosts_live), GREEN if hosts_live else YELLOW),
         ("urls", len(d.get("urls") or [])),
         ("js files", len(d.get("js_files") or [])),
         ("secret hits", secrethits, BRED if secrethits else GREEN),
+        ("jwt findings", "%d (%d med/high)" % (jwt_find, jwt_hi),
+         BRED if jwt_hi else (YELLOW if jwt_find else GREEN)),
     ]
     if active:
         fuzz_hi = len([f for f in (d.get("fuzz") or [])
@@ -4593,6 +5141,24 @@ def collect_outdir_findings(outdir):
                             "api", f["type"], f.get("severity", "info"), u,
                             f.get("evidence", "")))
 
+    # jwt: offline token audit findings
+    p = os.path.join(outdir, "jwt.json")
+    if os.path.exists(p):
+        obj = _read_json_file(p)
+        present.add("jwt")
+        if isinstance(obj, list):
+            for row in obj:
+                if not isinstance(row, dict):
+                    continue
+                tid = row.get("id") or ""
+                u = row.get("url") or row.get("source_url") or ("jwt:" + str(tid))
+                for f in (row.get("findings") or []):
+                    if isinstance(f, dict) and f.get("type"):
+                        records.append(_norm_record(
+                            "jwt", f["type"], f.get("severity", "info"),
+                            f.get("url") or u, f.get("evidence", ""),
+                            key_extra=tid))
+
     # params: hidden-param discovery findings (accepted params + probes)
     p = os.path.join(outdir, "params.json")
     if os.path.exists(p):
@@ -4732,7 +5298,7 @@ def cmd_diff(args):
     if summary["modules_new_only"]:
         log("  [*] new module(s) without baseline: %s" % ", ".join(summary["modules_new_only"]))
     if not summary["modules_compared"]:
-        log("  [!] no comparable findings (run recon/urls/secrets/dirs/fuzz/cors/takeover/graphql/api/params first)")
+        log("  [!] no comparable findings (run recon/urls/secrets/dirs/fuzz/cors/takeover/graphql/api/jwt/params first)")
 
     for change, rows in (("new", diff["new_findings"]),
                          ("resolved", diff["resolved_findings"])):
@@ -4772,7 +5338,8 @@ def cmd_diff(args):
 # ------------------------------------------------------------- run history
 
 RUN_MODULE_FILES = ("hosts.json", "secrets.json", "dirs.json", "fuzz.json",
-                    "cors.json", "takeover.json", "graphql.json", "api.json", "params.json")
+                    "cors.json", "takeover.json", "graphql.json", "api.json",
+                    "jwt.json", "params.json")
 
 
 def _natural_key(name):
@@ -5050,7 +5617,7 @@ def cmd_history(args):
 
 # ------------------------------------------------------------------- watch
 
-WATCH_MODULES = ("recon", "urls", "secrets", "takeover", "cors", "fuzz", "graphql", "api", "params")
+WATCH_MODULES = ("recon", "urls", "secrets", "jwt", "takeover", "cors", "fuzz", "graphql", "api", "params")
 WATCH_URL_MODULES = ("cors", "fuzz", "graphql", "api", "params")
 WATCH_URL_DEFAULT = ("cors", "fuzz", "graphql", "params")
 
@@ -5060,8 +5627,8 @@ def normalize_watch_modules(spec, url_mode, include_params=False):
 
     URL mode (`watch -u URL`) only allows URL-capable modules (cors/fuzz/graphql/api/params)
     and defaults to cors,fuzz,graphql,params. Domain mode defaults to the full pipeline
-    (recon,urls,secrets,takeover,cors,fuzz,graphql,api), plus params when include_params is set.
-    Explicit `spec` is comma-separated module names.
+    (recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api), plus params when include_params
+    is set. Explicit `spec` is comma-separated module names.
     """
     if spec:
         raw = [m.strip().lower() for m in str(spec).split(",") if m.strip()]
@@ -5080,7 +5647,7 @@ def normalize_watch_modules(spec, url_mode, include_params=False):
         return sel, None
     if url_mode:
         return list(WATCH_URL_DEFAULT), None
-    base = ["recon", "urls", "secrets", "takeover", "cors", "fuzz", "graphql", "api"]
+    base = ["recon", "urls", "secrets", "jwt", "takeover", "cors", "fuzz", "graphql", "api"]
     if include_params:
         base.append("params")
     return base, None
@@ -5160,7 +5727,7 @@ def cmd_watch(args):
     log("  [*] root: %s | modules: %s | iterations: %s | interval: %.1fs"
         % (root, ",".join(mods), "infinite" if iterations == 0 else iterations, interval))
 
-    cmds = {"recon": cmd_recon, "urls": cmd_urls, "secrets": cmd_secrets,
+    cmds = {"recon": cmd_recon, "urls": cmd_urls, "secrets": cmd_secrets, "jwt": cmd_jwt,
             "takeover": cmd_takeover, "cors": cmd_cors, "fuzz": cmd_fuzz,
             "graphql": cmd_graphql, "api": cmd_api, "params": cmd_params}
     cycles = []
@@ -5180,7 +5747,8 @@ def cmd_watch(args):
 
         cycle_dir, cycle_name = _new_cycle_dir(root)
         seeded = []
-        for fname, writer in (("hosts.json", "recon"), ("urls.json", "urls")):
+        for fname, writer in (("hosts.json", "recon"), ("urls.json", "urls"),
+                              ("secrets.json", "secrets")):
             if writer in mods:
                 continue
             src = _watch_find_seed(fname, prev_runs, seed_dir)
@@ -5380,6 +5948,42 @@ FINDING_HINTS = (
     (r"^openapi-",
      "Validate the operation against the live API manually; the spec may be outdated, so capture "
      "request/response and confirm auth and ownership checks."),
+    (r"^jwt-alg-none$",
+     "alg=none is only exploitable if the server accepts unsigned tokens; verify with your own "
+     "authorized test account (re-sign/alter your own token, never another user's) before reporting."),
+    (r"^jwt-unsigned$",
+     "An empty signature suggests the server may not verify signatures; confirm with your own "
+     "authorized test account and document the exact request/response."),
+    (r"^jwt-weak-secret$",
+     "The HMAC signing secret was cracked offline from a weak dictionary. Confirm impact only by "
+     "verifying your own authorized test session; recommend immediate key rotation and session "
+     "invalidation, and redact the secret in reports."),
+    (r"^jwt-missing-exp$",
+     "Tokens without exp never expire; check whether logout/password change/account disable "
+     "actually revokes them using an authorized test account."),
+    (r"^jwt-long-lived$",
+     "Long-lived tokens widen the window for replay if leaked; note the lifetime and recommend "
+     "shorter expiry + refresh-token rotation."),
+    (r"^jwt-expired$",
+     "Expired token present in client code/local data is informational; check it is rejected "
+     "server-side and was not left behind by mistake."),
+    (r"^jwt-not-yet-valid$",
+     "nbf is in the future — check clock-skew handling server-side; usually informational."),
+    (r"^jwt-kid-header$",
+     "kid is attacker-influenced input in some implementations; test key-lookup handling "
+     "(path traversal/SQLi/key confusion) only against the authorized in-scope service."),
+    (r"^jwt-remote-key-header$",
+     "jku/x5u/jwk let the token point at an attacker-controlled key if the server fetches it "
+     "without an allowlist; test with your own authorized test account and confirm SSRF/key-trust impact."),
+    (r"^jwt-privileged-claims$",
+     "Client-readable authorization claims are not a vulnerability by themselves; check that the "
+     "server re-validates roles/ownership server-side and does not trust client-modified claims."),
+    (r"^jwt-pii-claims$",
+     "JWT payloads are only base64, not encrypted — note any PII exposed to anyone holding the "
+     "token and recommend minimizing claims or using encryption (JWE)."),
+    (r"^jwt-",
+     "Validate the JWT finding manually against the authorized service using your own test "
+     "account; capture request/response and never forge tokens for other users."),
     (r"^secret$",
      "Verify whether the key/token is live (read-only call within scope), do not abuse it, and "
      "recommend rotation; redact the value in reports."),
@@ -6094,6 +6698,32 @@ examples:
     sp.add_argument("--limit", type=int, default=5000)
     sp.add_argument("--max-js", type=int, default=150)
 
+    sp = sub.add_parser("jwt", help="offline JWT audit: decode claims, alg=none, weak HMAC secret crack")
+    sp.add_argument("-d", "--domain",
+                    help="target domain (reads bh_out/<domain>/secrets.json; offline, no requests)")
+    sp.add_argument("-u", "--url",
+                    help="target URL (resolves bh_out/<host>/secrets.json; no network requests)")
+    sp.add_argument("--dir", metavar="DIR",
+                    help="read secrets.json from DIR (and default output dir)")
+    sp.add_argument("--token", action="append", default=None, metavar="JWT",
+                    help="JWT string to analyze (repeatable; raw token is never written to output)")
+    sp.add_argument("--file", metavar="FILE",
+                    help="extract JWT-looking tokens from a text file")
+    sp.add_argument("-w", "--wordlist", help="custom candidate list for HMAC secret cracking")
+    sp.add_argument("--no-crack", action="store_true",
+                    help="skip offline HMAC weak-secret cracking")
+    sp.add_argument("--max-tokens", type=int, default=None,
+                    help="max tokens to analyze (default 100)")
+    sp.add_argument("-o", "--out", help="output dir for jwt.json/report.md (default: source dir)")
+    sp.add_argument("--color", choices=["auto", "always", "never"], default=None,
+                    help="ANSI color mode (default: auto, off when piped)")
+    sp.add_argument("--json", action="store_true", default=None,
+                    help="emit NDJSON jwt_token/finding records on stdout (logs go to stderr)")
+    sp.add_argument("--quiet", action="store_true", default=None,
+                    help="suppress banners/summary/info lines, keep findings")
+    sp.add_argument("--config", help="config JSON path (default ~/.bh/config.json or $BH_CONFIG)")
+    sp.add_argument("--profile", help="config profile name to apply")
+
     sp = sub.add_parser("dirs", help="directory brute force")
     common(sp)
     sp.add_argument("-w", "--wordlist", help="wordlist path (default builtin)")
@@ -6187,12 +6817,13 @@ examples:
     sp.add_argument("--interval", type=float, default=0.0,
                     help="seconds to wait between cycles (default 0)")
     sp.add_argument("--modules", metavar="LIST",
-                    help="comma list: recon,urls,secrets,takeover,cors,fuzz,graphql,api,params "
+                    help="comma list: recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,params "
                          "(default domain: full pipeline; -u: cors,fuzz,graphql,params)")
     sp.add_argument("--params", action="store_true",
                     help="include hidden-param discovery in the default domain pipeline")
     sp.add_argument("--seed", metavar="DIR",
-                    help="seed hosts.json/urls.json from DIR when a cycle skips recon/urls")
+                    help="seed hosts.json/urls.json/secrets.json from DIR when a cycle skips "
+                         "recon/urls/secrets")
     sp.add_argument("--max-urls", type=int, default=None,
                     help="max URLs per module (default/config 10)")
     sp.add_argument("--max-params", type=int, default=None,
@@ -6203,7 +6834,9 @@ examples:
                     help="skip GraphQL root query field probes")
     sp.add_argument("--no-host-header", action="store_true",
                     help="skip Host / X-Forwarded-Host probes in fuzz")
-    sp.add_argument("-w", "--wordlist", help="param-name wordlist for the params module")
+    sp.add_argument("-w", "--wordlist",
+                    help="candidate list for the params module (param names) and jwt module "
+                         "(HMAC secrets)")
     sp.add_argument("--max-words", type=int, default=0,
                     help="params module: cap param names per URL (default 0 = all)")
     sp.add_argument("--probe", action="store_true",
@@ -6320,6 +6953,10 @@ def main():
         p.error("history requires --runs DIR [DIR...] or --root DIR")
     if args.cmd == "export" and not (getattr(args, "dir", None) or args.domain or args.url):
         p.error("export requires --dir DIR (or -d/-u to resolve bh_out/<host>)")
+    if args.cmd == "jwt" and not (getattr(args, "dir", None) or getattr(args, "token", None)
+                                  or getattr(args, "file", None)
+                                  or getattr(args, "domain", None) or getattr(args, "url", None)):
+        p.error("jwt requires --token, --file, --dir, or -d/-u to read bh_out/<host>/secrets.json")
     if args.cmd == "watch":
         _wm, _werr = normalize_watch_modules(getattr(args, "modules", None),
                                              bool(getattr(args, "url", None)),
@@ -6355,7 +6992,7 @@ def main():
     t0 = time.time()
     try:
         result = {"recon": cmd_recon, "urls": cmd_urls, "secrets": cmd_secrets,
-                  "dirs": cmd_dirs, "fuzz": cmd_fuzz, "cors": cmd_cors,
+                  "jwt": cmd_jwt, "dirs": cmd_dirs, "fuzz": cmd_fuzz, "cors": cmd_cors,
                   "takeover": cmd_takeover, "graphql": cmd_graphql, "api": cmd_api,
                   "params": cmd_params, "diff": cmd_diff, "history": cmd_history,
                   "watch": cmd_watch, "export": cmd_export, "all": cmd_all}[args.cmd](args)

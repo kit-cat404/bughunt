@@ -36,6 +36,7 @@ jobs:
           python bh.py takeover -h
           python bh.py graphql -h
           python bh.py api -h
+          python bh.py jwt -h
           python bh.py params -h
           python bh.py diff -h
           python bh.py history -h
@@ -292,9 +293,9 @@ jobs:
 
           # v1.7: watch module selection + cycle args
           wm, werr = bh.normalize_watch_modules(None, False, False)
-          assert werr is None and wm == ["recon", "urls", "secrets", "takeover", "cors", "fuzz", "graphql", "api"], wm
+          assert werr is None and wm == ["recon", "urls", "secrets", "jwt", "takeover", "cors", "fuzz", "graphql", "api"], wm
           wm, werr = bh.normalize_watch_modules(None, False, True)
-          assert wm[-2:] == ["api", "params"] and len(wm) == 9, wm
+          assert wm[-2:] == ["api", "params"] and len(wm) == 10 and "jwt" in wm, wm
           wm, werr = bh.normalize_watch_modules(None, True, False)
           assert wm == ["cors", "fuzz", "graphql", "params"], wm
           wm, werr = bh.normalize_watch_modules("params, fuzz,cors", True, False)
@@ -631,12 +632,12 @@ jobs:
                   "openapi-sensitive-endpoint", "openapi-sensitive-unauth-endpoint"]
               h9 = bh.compute_history([new9, old9])
               assert h9["timeline"][1]["new_high_medium"] == 1 and "api" in h9["timeline"][0]["modules"]
-              assert bh.RUN_MODULE_FILES[-2] == "api.json"
+              assert bh.RUN_MODULE_FILES[-3] == "api.json" and bh.RUN_MODULE_FILES[-2] == "jwt.json"
 
           wm9, werr9 = bh.normalize_watch_modules(None, False, False)
           assert "api" in wm9 and wm9[-2:] == ["graphql", "api"], wm9
           wm9, werr9 = bh.normalize_watch_modules(None, False, True)
-          assert wm9[-2:] == ["api", "params"] and len(wm9) == 9, wm9
+          assert wm9[-2:] == ["api", "params"] and len(wm9) == 10, wm9
           wm9, werr9 = bh.normalize_watch_modules("api,fuzz", True, False)
           assert werr9 is None and wm9 == ["fuzz", "api"], (wm9, werr9)
           wm9, werr9 = bh.normalize_watch_modules("api", True, False)
@@ -649,6 +650,212 @@ jobs:
           assert _au.url.endswith("openapi.json") and _au.max_urls == 4
           _src_all = __import__("inspect").getsource(bh.cmd_all)
           assert "cmd_api(ns)" in _src_all and "api %d" in _src_all
+
+          # v1.10: offline JWT audit (decode, analyze, crack, extract, report/export/diff/history)
+          import base64 as _b64, hashlib as _hashlib, hmac as _hmac, time as _time
+          def _b64u(x):
+              if isinstance(x, str):
+                  x = x.encode("utf-8")
+              return _b64.urlsafe_b64encode(x).rstrip(b"=").decode("ascii")
+          def _mkjwt(payload, header=None, secret=None, alg="HS256"):
+              h = dict(header or {})
+              if "alg" not in h:
+                  h["alg"] = alg
+              si = _b64u(_json.dumps(h, separators=(",", ":"))) + "." + _b64u(
+                  _json.dumps(payload, separators=(",", ":")))
+              if secret is None:
+                  return si + "."
+              fn = {"HS256": _hashlib.sha256, "HS384": _hashlib.sha384,
+                    "HS512": _hashlib.sha512}[alg]
+              return si + "." + _b64u(
+                  _hmac.new(secret.encode("utf-8"), si.encode("utf-8"), fn).digest())
+          _now = 1700000000
+          _tok = _mkjwt({"sub": "u1", "role": "admin", "email": "u@example.com",
+                         "exp": _now + 3600}, header={"typ": "JWT"}, secret="secret")
+          _parsed = bh.decode_jwt("Bearer " + _tok)
+          assert _parsed and _parsed["header"]["alg"] == "HS256" and _parsed["payload"]["sub"] == "u1"
+          assert bh.decode_jwt("a.b") is None
+          _u = _mkjwt({"exp": _now + 60}, header={"alg": "none"})
+          assert bh.decode_jwt(_u)["signature"] == ""
+          _rec = bh.analyze_jwt(_tok, now=_now)
+          assert _rec["id"] == "jwt-" + _hashlib.sha256(_tok.encode("utf-8")).hexdigest()[:12]
+          assert _rec["token_hint"] == _tok[:14] + "..."
+          assert _rec["weak_secret"] == "secret" and _rec["has_signature"] is True
+          _types = [f["type"] for f in _rec["findings"]]
+          assert _types == ["jwt-weak-secret", "jwt-pii-claims", "jwt-privileged-claims"], _types
+          assert _rec["findings"][0]["severity"] == "critical"
+          assert "built-in dictionary" in _rec["findings"][0]["evidence"]
+          assert "u@example.com" not in _rec["findings"][1]["evidence"]
+          assert _tok not in _json.dumps(_rec)
+          for _alg, _sec in (("HS384", "changeme"), ("HS512", "password123")):
+              _r2 = bh.analyze_jwt(_mkjwt({"exp": _now + 60}, alg=_alg, secret=_sec), now=_now)
+              assert _r2["weak_secret"] == _sec, (_alg, _r2["weak_secret"])
+          _strong = bh.analyze_jwt(_mkjwt({"exp": _now + 60},
+                                          secret="Zq9!long-random-strong-key-0123456789"), now=_now)
+          assert _strong["weak_secret"] is None and _strong["findings"] == []
+          _nc = bh.analyze_jwt(_tok, now=_now, crack=False)
+          assert _nc["weak_secret"] is None and "jwt-weak-secret" not in [
+              f["type"] for f in _nc["findings"]]
+          _wl = bh.analyze_jwt(_mkjwt({"exp": _now + 60}, secret="custom-word-xyz"), now=_now,
+                               wordlist=["nope", "custom-word-xyz"])
+          assert _wl["weak_secret"] == "custom-word-xyz"
+          assert "wordlist dictionary" in [f["evidence"] for f in _wl["findings"]
+                                           if f["type"] == "jwt-weak-secret"][0]
+          _un = bh.analyze_jwt(_u, now=_now)
+          _ut = {f["type"]: f for f in _un["findings"]}
+          assert _ut["jwt-alg-none"]["severity"] == "high" and "jwt-unsigned" not in _ut
+          _hs = bh.analyze_jwt(_mkjwt({"exp": _now + 60}, header={"alg": "HS256"}), now=_now)
+          _ht = {f["type"]: f for f in _hs["findings"]}
+          assert _ht["jwt-unsigned"]["severity"] == "medium" and "jwt-alg-none" not in _ht
+          _tm = {f["type"]: f for f in bh.analyze_jwt(
+              _mkjwt({"sub": "u"}, header={"alg": "none"}), now=_now)["findings"]}
+          assert _tm["jwt-missing-exp"]["severity"] == "low"
+          _tm = {f["type"]: f for f in bh.analyze_jwt(
+              _mkjwt({"exp": _now - 10}, header={"alg": "none"}), now=_now)["findings"]}
+          assert _tm["jwt-expired"]["severity"] == "info"
+          _tm = {f["type"]: f for f in bh.analyze_jwt(
+              _mkjwt({"exp": _now + 40 * 86400}, header={"alg": "none"}), now=_now)["findings"]}
+          assert _tm["jwt-long-lived"]["severity"] == "low"
+          assert "40 day(s)" in _tm["jwt-long-lived"]["evidence"]
+          _tm = {f["type"]: f for f in bh.analyze_jwt(
+              _mkjwt({"exp": _now + 3600, "nbf": _now + 3600}, header={"alg": "none"}),
+              now=_now)["findings"]}
+          assert _tm["jwt-not-yet-valid"]["severity"] == "info"
+          _hdr_tok = _mkjwt({"admin": True, "roles": ["a", "b"], "exp": None},
+                            header={"alg": "none", "kid": "k1",
+                                    "jku": "https://evil.example/jwks.json"})
+          _hr = bh.analyze_jwt(_hdr_tok, now=_now, source="secrets.json",
+                               source_url="https://app.example/app.js")
+          assert _hr["kid"] == "k1" and _hr["url"] == "https://app.example/app.js"
+          _htypes = [f["type"] for f in _hr["findings"]]
+          assert _htypes == ["jwt-alg-none", "jwt-kid-header", "jwt-missing-exp",
+                             "jwt-remote-key-header", "jwt-privileged-claims"], _htypes
+          _ranks = [bh.JWT_SEV_ORDER[f["severity"]] for f in _hr["findings"]]
+          assert _ranks == sorted(_ranks)
+          assert "admin=true" in [f["evidence"] for f in _hr["findings"]
+                                  if f["type"] == "jwt-privileged-claims"][0]
+          _ex = bh.extract_jwt_tokens("a %s b %s c no" % (_tok, _tok))
+          assert _ex == [_tok], _ex
+          with _tempfile.TemporaryDirectory() as td:
+              _wlp = _os.path.join(td, "wl.txt")
+              with open(_wlp, "w", encoding="utf-8") as f:
+                  f.write("# c" + chr(10) + " alpha " + chr(10) + chr(10) + "beta" + chr(10))
+              assert bh.load_jwt_wordlist(_wlp) == ["alpha", "beta"]
+          assert len(bh.FINDING_HINTS) == 42
+          for _t in ("jwt-alg-none", "jwt-unsigned", "jwt-weak-secret", "jwt-missing-exp",
+                     "jwt-expired", "jwt-long-lived", "jwt-not-yet-valid", "jwt-kid-header",
+                     "jwt-remote-key-header", "jwt-privileged-claims", "jwt-pii-claims",
+                     "jwt-future"):
+              assert bh.finding_hint(_t) != bh.EXPORT_FALLBACK_HINT, _t
+
+          with _tempfile.TemporaryDirectory() as td:
+              _jd = _os.path.join(td, "jwt_out")
+              _os.makedirs(_jd)
+              _rec2 = bh.analyze_jwt(_mkjwt({"role": "admin", "exp": _now + 3600},
+                                            secret="secret"), now=_now)
+              _rec3 = bh.analyze_jwt(_mkjwt({"exp": _now + 3600}, header={"alg": "none"}),
+                                     now=_now)
+              with open(_os.path.join(_jd, "jwt.json"), "w", encoding="utf-8") as f:
+                  _json.dump([_rec2, _rec3], f)
+              _jr, _jm = bh.collect_outdir_findings(_jd)
+              assert _jm == {"jwt"} and {r["module"] for r in _jr} == {"jwt"}
+              assert [r["type"] for r in _jr].count("jwt-weak-secret") == 1
+              assert all(r["url"].startswith("jwt:")
+                         and r["key"].endswith(r["evidence"].split(" | ")[0]) for r in _jr)
+              _exj = bh.build_export_items(_jd, only="jwt")
+              assert _exj["summary"]["total"] == len(_jr)
+              assert _exj["summary"]["by_module"] == {"jwt": len(_jr)}
+              _wh = [it["hint"] for it in _exj["items"]
+                     if it["type"] == "jwt-weak-secret"][0]
+              assert "rotation" in _wh.lower() and "authorized test" in _wh.lower()
+              _rp = bh.write_report(_jd, "example.com", bh.load_previous(_jd))
+              _rt = open(_rp, encoding="utf-8").read()
+              assert "## JWT Analysis" in _rt and "| JWTs analyzed | 2 |" in _rt
+              assert "| JWT findings | %d |" % len(_jr) in _rt
+              assert "Tokens signed with a cracked HMAC secret" in _rt
+              assert "authorized test account" in _rt and "10. Re-run later" in _rt
+              _rdir = _os.path.join(td, "jwt_redact")
+              _os.makedirs(_rdir)
+              _rtok = _mkjwt({"sub": "r", "exp": _now + 3600}, secret="secret")
+              with open(_os.path.join(_rdir, "secrets.json"), "w", encoding="utf-8") as f:
+                  _json.dump([{"url": "https://r.example/app.js",
+                               "secrets": [["JWT", _rtok], ["API Key", "AIzaFAKE-not-a-jwt"]]}], f)
+              _rrp = bh.write_report(_rdir, "example.com", bh.load_previous(_rdir))
+              _rrt = open(_rrp, encoding="utf-8").read()
+              assert _rtok not in _rrt
+              assert (_rtok[:14] + "... (redacted)") in _rrt
+              assert "[API Key] AIzaFAKE-not-a-jwt" in _rrt
+              _old, _new = _os.path.join(td, "old"), _os.path.join(td, "new")
+              _os.makedirs(_old); _os.makedirs(_new)
+              def _wj10(d, o):
+                  with open(_os.path.join(d, "jwt.json"), "w", encoding="utf-8") as f:
+                      _json.dump(o, f)
+              _wj10(_old, [_rec2]); _wj10(_new, [_rec3])
+              _orr, _om = bh.collect_outdir_findings(_old)
+              _nrr, _nm = bh.collect_outdir_findings(_new)
+              _d10 = bh.compute_diff(_orr, _nrr, _om, _nm, only="jwt")
+              assert _d10["summary"]["new"] >= 1 and _d10["summary"]["new_high_medium"] >= 1, _d10["summary"]
+              assert _d10["summary"]["resolved"] >= 1, _d10["summary"]
+              assert any(r["type"] == "jwt-alg-none" for r in _d10["new_findings"])
+              assert any(r["type"] == "jwt-weak-secret" for r in _d10["resolved_findings"])
+              _h10 = bh.compute_history([_old, _new], only="jwt")
+              assert _h10["summary"]["runs"] == 2
+              assert all(o["module"] == "jwt" for o in _h10["open_findings"])
+              assert any(o["type"] == "jwt-alg-none" for o in _h10["open_findings"])
+              import subprocess as _sp
+              _ctok = _mkjwt({"sub": "cli", "exp": int(_time.time()) + 3600}, secret="secret")
+              _cout = _os.path.join(td, "cli_out")
+              _p = _sp.run([sys.executable, "bh.py", "jwt", "--token", _ctok, "--json",
+                            "-o", _cout], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace")
+              assert _p.returncode == 0, _p.stderr
+              assert _ctok not in _p.stdout and _ctok not in _p.stderr
+              _ev = [_json.loads(x) for x in _p.stdout.splitlines() if x.strip()]
+              assert any(x["event"] == "jwt_token" and x["weak_secret"] == "secret"
+                         for x in _ev), _ev
+              assert any(x["event"] == "finding" and x["type"] == "jwt-weak-secret" for x in _ev)
+              with open(_os.path.join(_cout, "jwt.json"), encoding="utf-8") as f:
+                  _cj = _json.load(f)
+              assert len(_cj) == 1 and _ctok not in _json.dumps(_cj)
+              _p2 = _sp.run([sys.executable, "bh.py", "jwt"], capture_output=True, text=True,
+                            encoding="utf-8", errors="replace")
+              assert _p2.returncode == 2, _p2.returncode
+              _seed = _os.path.join(td, "seed"); _os.makedirs(_seed)
+              with open(_os.path.join(_seed, "secrets.json"), "w", encoding="utf-8") as f:
+                  _json.dump([{"url": "https://a.example/app.js",
+                               "secrets": [["JWT", _ctok]]}], f)
+              _wroot = _os.path.join(td, "watch_root")
+              _p3 = _sp.run([sys.executable, "bh.py", "watch", "-d", "127.0.0.1",
+                             "--root", _wroot, "--seed", _seed, "--modules", "jwt",
+                             "--iterations", "1", "--json"], capture_output=True, text=True,
+                            encoding="utf-8", errors="replace")
+              assert _p3.returncode == 0, _p3.stderr
+              _crun = [x for x in _os.listdir(_wroot) if x.startswith("run-")]
+              assert len(_crun) == 1
+              assert _os.path.isfile(_os.path.join(_wroot, _crun[0], "jwt.json"))
+              assert _os.path.isfile(_os.path.join(_wroot, _crun[0], "secrets.json"))
+              with open(_os.path.join(_wroot, "history", "history.json"), encoding="utf-8") as f:
+                  _whj = _json.load(f)
+              assert any(x["module"] == "jwt" for x in _whj["open_findings"])
+
+          wm10, werr10 = bh.normalize_watch_modules(None, False, False)
+          assert wm10 == ["recon", "urls", "secrets", "jwt", "takeover", "cors", "fuzz",
+                          "graphql", "api"], wm10
+          wm10, werr10 = bh.normalize_watch_modules(None, False, True)
+          assert wm10[-2:] == ["api", "params"] and len(wm10) == 10 and "jwt" in wm10, wm10
+          wm10, werr10 = bh.normalize_watch_modules("jwt", True, False)
+          assert wm10 is None and "require --domain" in werr10, werr10
+          wm10, werr10 = bh.normalize_watch_modules("jwt,params", False, False)
+          assert werr10 is None and wm10 == ["jwt", "params"], (wm10, werr10)
+          wm10, werr10 = bh.normalize_watch_modules(None, True, False)
+          assert wm10 == ["cors", "fuzz", "graphql", "params"], wm10
+          _jp = bh.build_parser().parse_args(["jwt", "--token", "a.b.c", "--token", "d.e.f",
+                                              "--no-crack", "--max-tokens", "5", "--json"])
+          assert _jp.cmd == "jwt" and _jp.token == ["a.b.c", "d.e.f"] and _jp.no_crack is True
+          assert _jp.max_tokens == 5 and _jp.json is True and _jp.out is None
+          assert bh.RUN_MODULE_FILES[-3:] == ("api.json", "jwt.json", "params.json")
+          _src_all = __import__("inspect").getsource(bh.cmd_all)
+          assert "cmd_jwt(" in _src_all and "jwt findings" in _src_all
 
           print("offline logic tests passed")
           PY

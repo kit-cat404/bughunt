@@ -8,7 +8,7 @@
 ```
 passive subdomain enum → DNS resolve → live probe → tech fingerprint
       → security header audit → URL harvest (archive + live HTML)
-      → parameter/file triage → JS secret hunt
+      → parameter/file triage → JS secret hunt → offline JWT audit
       → param fuzz / hidden params / CORS / takeover / GraphQL / OpenAPI
       → report → diff vs baseline → multi-run history → scheduled watch
       → export (HTML/PDF report, checklist.md, findings.csv)
@@ -61,6 +61,11 @@ What it does differently:
   referenced by those pages, parses JSON or YAML specs, extracts endpoints, parameters and auth
   schemes, and flags sensitive-looking operations (`admin`, `internal`, `token`, `export`…) with
   no declared auth. Only GET requests to spec/docs pages — API operations are never called.
+- **Offline JWT audit** — `bh.py jwt` decodes JSON Web Tokens found in cached `secrets.json`,
+  `--token` or `--file` (no target requests), flags `alg=none`/unsigned tokens, missing, expired
+  or over-long lifetimes, `kid`/`jku`/`x5u`/`jwk` headers, readable privileged claims and PII
+  claim names, and dictionary-cracks weak HMAC (HS256/384/512) signing secrets offline. Raw
+  tokens are never written to outputs — only an id/hash, short hint, metadata and bounded claims.
 - **Retest diff mode** — `bh.py diff --old <prev> --new <cur>` compares two output directories
   and highlights **new** and **resolved** findings/modules, writes `diff.md` + `diff.json`, and
   `--fail-on-new` exits 2 when new medium/high/critical findings appear (CI-friendly).
@@ -109,7 +114,8 @@ python bh.py recon -d target.com
 |-----------|--------------|
 | `recon`   | 6 passive sources → DNS resolve → live probe → tech fingerprint → missing security-header audit |
 | `urls`    | Harvest from Wayback (retry/backoff), CommonCrawl, OTX url_list, urlscan **plus live HTML** (scripts/links/robots/sitemap) → triage params, sensitive files, keywords |
-| `secrets` | Fetch JS bundles (from `urls.json`, live HTML discovery, or archive fallback) → 28 secret patterns + internal endpoint extraction |
+| `secrets` | Fetch JS bundles (from `urls.json`, live HTML discovery, or archive fallback) → 26 secret patterns + internal endpoint extraction |
+| `jwt`     | Offline JWT audit (reads `secrets.json`, `--token`, `--file`; no requests): decode claims, `alg=none`/unsigned, weak HMAC secret crack, risky headers/claims, `jwt.json` + report |
 | `dirs`    | Directory brute force with soft-404 detection, WAF/challenge filtering, redirect reporting, adaptive retry and `--delay` throttling |
 | `fuzz`    | Parameter fuzzer: raw XSS reflection, SQL error strings, open redirect, path traversal + `Host` / `X-Forwarded-Host` injection probes; opt-in `--post-json` / `--post-form` body fuzzing |
 | `cors`    | CORS check: arbitrary-origin reflection, `null` origin, wildcard, credentialed preflight |
@@ -122,7 +128,7 @@ python bh.py recon -d target.com
 | `watch`   | Monitor cycles into `ROOT/run-<timestamp>`: full/selected modules per cycle, diff vs accumulated state, auto history, `--fail-on-new` exits 2 |
 | `export`  | Export a run dir to self-contained `report.html`, native `report.pdf`, `checklist.md`, formula-safe `findings.csv`, `export.json` (filters, hints, finding IDs) |
 | `config`  | Show resolved config/profile (secrets redacted), print path, or write an example `--init` |
-| `all`     | `recon` + `urls` + `secrets` in one pass; add `--active` to chain `takeover` + `cors` + `fuzz` + `graphql` + `api` |
+| `all`     | `recon` + `urls` + `secrets` + offline `jwt` in one pass; add `--active` to chain `takeover` + `cors` + `fuzz` + `graphql` + `api` |
 
 ## Usage
 
@@ -182,6 +188,12 @@ python bh.py api -u https://target.com/swagger-ui.html
 python bh.py api -d target.com --max-urls 16
 python bh.py api -u https://target.com/v3/api-docs --json --quiet | jq -c 'select(.event=="api_spec")'
 
+# 10e. Offline JWT audit (reads bh_out/<host>/secrets.json, --token or --file; no requests)
+python bh.py jwt -d target.com
+python bh.py jwt --token eyJhbGciOiJIUzI1NiJ9...
+python bh.py jwt --file tokens.txt -w secret-candidates.txt
+python bh.py jwt --token "$JWT" --json --quiet | jq -c 'select(.event=="finding")'
+
 # 11. NDJSON for jq / CI (logs stay on stderr)
 python bh.py fuzz -d target.com --json --quiet | jq -c 'select(.severity=="high")'
 
@@ -191,7 +203,7 @@ python bh.py cors  -u https://target.com/api/me -b "session=$SESSION"
 python bh.py dirs  -u https://target.com -H "Authorization: Bearer $TOKEN" \
   -H "X-Custom: value" --user-agent "MyAgent/1.0"
 
-# 13. One-shot pipeline including active checks (heavier: fuzz + cors + takeover + graphql + api)
+# 13. One-shot pipeline: recon + urls + secrets + offline jwt; --active adds active checks
 python bh.py all -d target.com --active --max-urls 15 --max-params 8
 
 # 13b. Opt-in POST body fuzzing (explicitly targets one endpoint with -u)
@@ -403,6 +415,70 @@ python bh.py api -u https://target.com/v3/api-docs -H "Authorization: Bearer $TO
   live API manually with an authorized account.
 - `api` defaults `--max-urls` to 16; config `max_urls` or an explicit `--max-urls` overrides it.
 
+## JWT analysis (`jwt`)
+
+```bash
+# analyze JWTs already found by `secrets` for a domain (reads bh_out/<domain>/secrets.json)
+python bh.py jwt -d target.com
+
+# single token / several tokens / tokens embedded in a text file
+python bh.py jwt --token "$JWT"
+python bh.py jwt --token "$JWT1" --token "$JWT2" --no-crack
+python bh.py jwt --file captured.txt
+
+# explicit source dir, custom HMAC candidate list, machine-readable output
+python bh.py jwt --dir ./bh_out/target.com -o ./jwt_report
+python bh.py jwt --dir ./bh_out/target.com -w secret-candidates.txt
+python bh.py jwt --token "$JWT" -o ./out --json --quiet | jq -c 'select(.event=="finding")'
+```
+
+`jwt` is a fully **offline** static audit — it never contacts the target. It reads cached tokens
+from `secrets.json` (entries named `JWT` or values starting with `eyJ`; the JS file URL is kept as
+`source_url`), repeatable `--token` flags, and/or JWT-shaped strings extracted from `--file` with
+`-d`/`-u` resolving `bh_out/<host>` (or `--dir DIR`).
+
+- **Decoding** — compact JWS only (three base64url parts; a leading `Bearer ` is stripped).
+  Header and payload must decode to JSON objects; JWE (five parts), non-JSON or malformed
+  candidates are skipped and counted. Claims are stored bounded: at most 100 top-level keys,
+  strings truncated at 300 chars, nested values serialized/truncated at 600 chars.
+- **Finding types** — sorted by severity, then type:
+  - `jwt-alg-none` (**high**) — `alg` is `none` or missing (signature empty or present);
+  - `jwt-unsigned` (**medium**) — non-`none` `alg` with an empty signature;
+  - `jwt-weak-secret` (**critical**) — HS256/HS384/HS512 signature matches a weak secret from the
+    built-in dictionary (~220 common values) or your `-w/--wordlist` (checked with
+    `hmac.compare_digest`; `--no-crack` disables it);
+  - `jwt-missing-exp` (**low**) — no `exp` claim (tokens never expire);
+  - `jwt-expired` (**info**) — `exp` is in the past;
+  - `jwt-long-lived` (**low**) — `exp` is more than 30 days from now;
+  - `jwt-not-yet-valid` (**info**) — `nbf` is more than 60 seconds in the future;
+  - `jwt-kid-header` (**low**) — `kid` header present (key-lookup injection lead);
+  - `jwt-remote-key-header` (**low**) — `jku`, `x5u` or `jwk` header present;
+  - `jwt-privileged-claims` (**info**) — readable authorization-style claims (`admin`, `role`,
+    `roles`, `scope`, `permissions`, `tenant`, `plan`, …) with compact value previews;
+  - `jwt-pii-claims` (**low**) — PII-like claim **key names** (`email`, `phone`, `address`,
+    `ssn`, `dob`, …) without echoing their values.
+- **No raw token leakage** — each token gets an id `jwt-<sha256(token)[:12]>` and a short hint
+  (first 14 chars + `...`); the raw token is never written to `jwt.json`, `report.md`, NDJSON or
+  logs. Cumulative reports written by `jwt` also redact JWT values in the JS-secrets section
+  (`<hint> (redacted)`); raw tokens remain only in `secrets.json` (needed as `jwt` input).
+  Decoded claims and a cracked secret in finding evidence are stored locally, so treat outputs
+  as sensitive.
+- **Output** — `jwt.json` holds one record per token (`id`, `token_hint`, `alg`, `typ`, `kid`,
+  `has_signature`, `weak_secret`, `source`, `source_url`, `url`, `exp`, `claims`, `findings`).
+  Re-runs into the same dir merge by token id; when `secrets.json` is scanned, previously
+  secrets-sourced records that are no longer found are dropped, while `--token`/`--file` records
+  survive. If there is no `secrets.json`, no direct token/file and no previous `jwt.json`, nothing
+  is written (the `jwt` module stays absent for `diff`/`history`/`watch`). `report.md` gets a
+  JWT Analysis section (token table + findings table) and summary rows; NDJSON emits
+  `event: "jwt_token"` per token and `event: "finding"` per finding. `export`, `diff`, `history`,
+  `watch` and `all` all understand the `jwt` module (`jwt.json`).
+- **Caps** — `--max-tokens` (default 100; extra decoded tokens are ignored with a warning);
+  duplicate tokens are analyzed once.
+- **Verification discipline** — findings are leads, not proof of server-side impact. Confirm
+  `alg=none`/unsigned/`kid`/remote-key behavior only with your own authorized test account, never
+  forge tokens for other users, and recommend immediate key rotation + session invalidation for
+  any cracked signing secret.
+
 ## Retest / diff mode
 
 ```bash
@@ -415,7 +491,8 @@ python bh.py diff --old ./out_before --new ./out_after
 `diff` reads the module JSON files from both directories (`hosts.json` → live hosts,
 `secrets.json` → secrets with a value digest so key rotation registers as new, `dirs.json` →
 paths with status, `fuzz.json` → fuzz findings + reflected host headers, `cors.json`,
-`takeover.json` → confirmed/dangling/potential, `graphql.json`, `api.json`, `params.json`) and compares
+`takeover.json` → confirmed/dangling/potential, `graphql.json`, `api.json`, `jwt.json` → offline
+token findings, `params.json`) and compares
 by stable keys, so wording/token changes in evidence don't create false "new" findings.
 
 - Outputs `diff.md` and `diff.json` into `-o DIR` (default `<new>/diff`).
@@ -480,7 +557,7 @@ across them.
 - **Run selection** — `--runs DIR [DIR...]` uses the directories in the order given. `--root DIR`
   takes every immediate subdirectory containing a known module JSON file (`hosts.json`,
   `secrets.json`, `dirs.json`, `fuzz.json`, `cors.json`, `takeover.json`, `graphql.json`,
-  `api.json`, `params.json`), sorted naturally (`run2` before `run10`); if the root itself is a run dir it is
+  `api.json`, `jwt.json`, `params.json`), sorted naturally (`run2` before `run10`); if the root itself is a run dir it is
   used directly.
 - **Per-module state** — each module is compared against its latest known state, so a module
   that was skipped in an intermediate run is carried over (listed under `skipped_modules`) and is
@@ -499,7 +576,7 @@ across them.
 ## Continuous monitoring (`watch`)
 
 ```bash
-# one full cycle (recon → urls → secrets → takeover → cors → fuzz → graphql → api)
+# one full cycle (recon → urls → secrets → jwt → takeover → cors → fuzz → graphql → api)
 python bh.py watch -d target.com --root ./bh_runs
 
 # include hidden-param discovery, then monitor hourly for 6 cycles
@@ -519,14 +596,16 @@ python bh.py watch -d target.com --root ./bh_runs --fail-on-new --color never
 
 - **Cycles** — each cycle writes `ROOT/run-<timestamp>/` and runs the selected modules into it.
   `--iterations N` (default 1, `0` = until Ctrl+C) and `--interval SECONDS` control the loop.
-- **Module selection** — `--modules recon,urls,secrets,takeover,cors,fuzz,graphql,api,params`
+- **Module selection** — `--modules recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,params`
   (canonical order is always used). Defaults: domain mode = full pipeline without `params`
-  (add `--params`), i.e. `recon,urls,secrets,takeover,cors,fuzz,graphql,api`; URL mode (`-u`)
+  (add `--params`), i.e. `recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api`; URL mode (`-u`)
   = `cors,fuzz,graphql,params` (`api` is URL-capable and allowed when selected explicitly).
-  Domain-only modules (`recon`, `urls`, `secrets`, `takeover`) are rejected with `-u`.
-- **Cache seeding** — when a cycle skips `recon`/`urls`, `hosts.json`/`urls.json` are copied from
-  `--seed DIR` or the newest previous run dir that has them, so active-only cycles work across
-  invocations. The seeded files also stay inside the cycle dir, so the next cycle can seed again.
+  Domain-only modules (`recon`, `urls`, `secrets`, `jwt`, `takeover`) are rejected with `-u`.
+  `-w/--wordlist` is passed to `params` (param names) and to `jwt` (HMAC secret candidates).
+- **Cache seeding** — when a cycle skips `recon`/`urls`/`secrets`, `hosts.json`/`urls.json`/
+  `secrets.json` are copied from `--seed DIR` or the newest previous run dir that has them, so
+  active-only cycles (including `jwt`-only cycles) work across invocations. The seeded files
+  also stay inside the cycle dir, so the next cycle can seed again.
 - **Per-cycle diff** — the cycle's findings are compared against the accumulated open state of all
   previous runs (module-aware, same keys as `diff`/`history`). New/resolved items are logged and
   emitted as `event: "diff"` with a `cycle` field, followed by `event: "watch_cycle"`.
@@ -631,7 +710,7 @@ box at the end of every command.
 
 ```
   ────────────────────────────────────────────────────────────────
-  ◆ bh.py v1.9  · Bug Hunter Lite  · zero-dep recon
+  ◆ bh.py v1.10  · Bug Hunter Lite  · zero-dep recon
   ────────────────────────────────────────────────────────────────
 
   ╭────────────────────────────────────────────────────────────────╮
@@ -675,6 +754,7 @@ bh_out/<domain>/
 ├── graphql.json   # per-endpoint GraphQL probe results + findings
 ├── graphql_schemas.json  # raw introspection schemas when enabled
 ├── api.json       # per-URL OpenAPI/Swagger specs: endpoints, auth schemes, sensitive ops, findings
+├── jwt.json       # offline JWT audit: token metadata, bounded claims, weak-secret crack, findings
 ├── params.json    # per-URL hidden-param discovery: baseline/control, accepted params, findings
 └── report.md      # cumulative report
 ```
@@ -690,8 +770,9 @@ to `-o DIR` (default `<source>/export/`).
 but-dead hosts, parameterized URLs, sensitive files, JS secrets/endpoints, directory brute
 results (with redirect targets), parameter fuzzing, host-header injection, CORS
 misconfiguration, takeover candidates, GraphQL endpoints/findings, OpenAPI/Swagger specs
-(sensitive operations + declared auth), hidden parameter discovery (accepted params +
-follow-up findings), and a next-steps checklist.
+(sensitive operations + declared auth), offline JWT analysis (token metadata, claims keys,
+findings), hidden parameter discovery (accepted params + follow-up findings), and a
+next-steps checklist.
 
 ## How detection works
 
@@ -722,7 +803,7 @@ concurrency and retries only the blocked paths once (with at least 0.25s spacing
 **Tech fingerprint** — 36 signatures over headers + first 60 KB of body (CDN, server,
 framework, CMS, analytics, captcha).
 
-**Secret patterns** — 28 regexes covering cloud keys, payment keys, VCS tokens, chat
+**Secret patterns** — 26 regexes covering cloud keys, payment keys, VCS tokens, chat
 webhooks, JWTs, private key blocks, DB URLs with inline credentials, and generic
 `api_key = "..."` assignments.
 
@@ -789,6 +870,16 @@ declared") and merged parameters, then flags sensitive-looking operations matchi
 declared auth become medium findings; declared-auth ones become info. Stored endpoints are
 capped at 500/spec, findings at 25/spec, params at 15/op. API operations are never called.
 
+**JWT** (`jwt`) — fully offline; never contacts the target. Compact tokens come from
+`secrets.json` (entries named `JWT` or values starting with `eyJ`), repeatable `--token`, or
+JWT-shaped strings extracted from `--file`. Header and payload are base64url-decoded (leading
+`Bearer ` stripped, JSON-object payload required; JWE/invalid compact strings skipped), then
+HS256/384/512 signatures are checked with `hmac.compare_digest` against ~220 built-in weak
+secrets plus an optional `-w` wordlist. `alg`, `exp`, `nbf`, `kid`, `jku`/`x5u`/`jwk` and
+privileged/PII claim names are evaluated into severity-sorted findings. Stored claims are
+bounded (100 top-level keys, strings ≤300 chars, nested values ≤600 chars); raw tokens are never
+written — only `jwt-<sha256[:12]>`, a 14-char hint and decoded metadata.
+
 **Diff** (`diff`) — loads module files from the baseline and current directories, normalizes
 each finding to a stable key (module, type, URL, param, location, plus status/digest where it
 matters: dirs status, secret value hash, host name), and compares. Modules absent from the new
@@ -810,7 +901,7 @@ modules keep their prior state. Currently open findings carry `first_seen`, `las
 `age_runs` and `runs_present`. No requests are made to the target.
 
 **Watch** (`watch`) — runs the selected module pipeline into a new timestamped run directory,
-seeds `hosts.json`/`urls.json` from `--seed` or the newest previous run when those modules are
+seeds `hosts.json`/`urls.json`/`secrets.json` from `--seed` or the newest previous run when those modules are
 skipped, then compares the cycle's findings against the accumulated open state with the same
 module-aware key logic as `diff`/`history`. The first cycle on an empty root seeds the baseline
 and is not counted as a regression. `--fail-on-new` stops the loop and exits 2 on new
@@ -819,7 +910,7 @@ dirs. No extra requests beyond the selected modules' normal behavior.
 
 **Export** (`export`) — collects the same normalized findings as `diff`/`history` from a local
 run directory (no network requests), deduplicates by key, clamps severities, sorts by severity
-and assigns `F-NNN` IDs. Each item gets a verification hint matched from its type (30 specific
+and assigns `F-NNN` IDs. Each item gets a verification hint matched from its type (42 specific
 patterns plus a generic fallback) and a fixed 5-step checklist. The HTML report is generated
 from escaped strings with inline CSS/JS only; the PDF is assembled directly (PDF 1.4 objects,
 Helvetica/Bold/Courier base-14 fonts, simple word wrapping using the standard AFM widths, xref
@@ -860,6 +951,18 @@ table and trailer); CSV cells are passed through formula-injection neutralizatio
   (no anchors/aliases or schema resolution); endpoints are capped at 500 per spec and findings
   at 25. Specs loaded at runtime from a separate config JS may not be discovered from a docs UI
   page — pass the spec URL directly with `-u`.
+- `jwt` is an offline static audit of local data (`secrets.json` / `--token` / `--file`); it sends
+  no requests and does not prove server-side enforcement by itself. Weak-secret cracking is
+  dictionary-only (~220 built-in candidates + optional `-w` list), so a miss does not mean the key
+  is strong. `alg=none`, unsigned, `kid` and remote-key findings are leads — verify them only with
+  your own authorized test account and never forge tokens for other users. Raw tokens are not
+  re-written to `jwt.json`/`report.md` (JWT values in the cumulative report's JS-secrets section
+  are redacted as `<hint> (redacted)` and stay only in `secrets.json`), but decoded claims and
+  any cracked secret in evidence are
+  stored locally, so treat those outputs as sensitive. When `secrets.json` is scanned, records
+  previously sourced from it are dropped if no longer found; `--token`/`--file` records merge by
+  id and survive re-runs. Without `secrets.json`, direct input or a previous `jwt.json`,
+  `jwt -d/-u/--dir` writes no `jwt.json` (the module stays absent for `diff`/`history`/`watch`).
 - `diff` compares only the files present in both output directories; modules missing in the
   new run are ignored rather than marked fixed. Evidence wording changes don't count as new
   findings (keys are structural), except secret values whose digest changed (rotation).
@@ -911,6 +1014,7 @@ table and trailer); CSV cells are passed through formula-injection neutralizatio
 - [x] Continuous `watch` monitor + scheduled regression workflow — v1.7
 - [x] Report export (self-contained HTML, native PDF, checklist.md, formula-safe CSV) + per-finding hints — v1.8
 - [x] OpenAPI/Swagger spec discovery + sensitive endpoint extraction (`api`) — v1.9
+- [x] Offline JWT audit + weak HMAC secret cracking (`jwt`) — v1.10
 
 ## Legal
 
