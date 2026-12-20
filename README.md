@@ -9,7 +9,7 @@
 passive subdomain enum → DNS resolve → live probe → tech fingerprint
       → security header audit → URL harvest (archive + live HTML)
       → parameter/file triage → JS secret hunt
-      → param fuzz / CORS / takeover → report
+      → param fuzz / CORS / takeover / GraphQL → report → diff vs baseline
 ```
 
 ## Why another recon tool?
@@ -48,6 +48,14 @@ What it does differently:
   defaults and named profiles (`--profile bugcrowd`); CLI flags always override.
 - **Opt-in body fuzzing** — `--post-json '{"q":"x"}'` (or `@file.json`) and `--post-form "a=1"`
   fuzz JSON/form bodies with the same marker/SQL/traversal/redirect probes; requires `-u`.
+- **GraphQL probing** — discovers candidate endpoints (`/graphql`, `/graphiql`, `/api/graphql`…),
+  confirms GraphQL via `{__typename}`, detects GraphiQL/Playground IDEs, field suggestions,
+  GET query execution, array batching, introspection (POST with GET fallback) and safe
+  no-required-arg root-query probes. Never sends mutations. Full schema saved to
+  `graphql_schemas.json`; suspicious mutation names surfaced in the report.
+- **Retest diff mode** — `bh.py diff --old <prev> --new <cur>` compares two output directories
+  and highlights **new** and **resolved** findings/modules, writes `diff.md` + `diff.json`, and
+  `--fail-on-new` exits 2 when new medium/high/critical findings appear (CI-friendly).
 - **Cumulative report** — run `recon`, then `urls`, then `dirs` into the same output dir and
   every section lands in one `report.md`.
 - **Readable terminal UI** — colored header, boxed section banners, TTY-only progress bar and
@@ -81,8 +89,10 @@ python bh.py recon -d target.com
 | `fuzz`    | Parameter fuzzer: raw XSS reflection, SQL error strings, open redirect, path traversal + `Host` / `X-Forwarded-Host` injection probes; opt-in `--post-json` / `--post-form` body fuzzing |
 | `cors`    | CORS check: arbitrary-origin reflection, `null` origin, wildcard, credentialed preflight |
 | `takeover`| Subdomain takeover: DoH CNAME chain + provider fingerprint + dangling-DNS detection |
+| `graphql` | GraphQL endpoint discovery + `{__typename}` confirm + IDE/suggestions/batch/GET probes + introspection + safe root-query probes (no mutations) |
+| `diff`    | Retest mode: compare two output dirs, list new/resolved findings, write `diff.md` + `diff.json`; `--fail-on-new` exits 2 |
 | `config`  | Show resolved config/profile (secrets redacted), print path, or write an example `--init` |
-| `all`     | `recon` + `urls` + `secrets` in one pass; add `--active` to chain `takeover` + `cors` + `fuzz` |
+| `all`     | `recon` + `urls` + `secrets` in one pass; add `--active` to chain `takeover` + `cors` + `fuzz` + `graphql` |
 
 ## Usage
 
@@ -125,6 +135,11 @@ python bh.py cors -u https://target.com/api/profile
 # 10. Subdomain takeover check (all hosts from hosts.json)
 python bh.py takeover -d target.com
 
+# 10b. GraphQL endpoint check (single endpoint or discovered candidates)
+python bh.py graphql -u https://target.com/graphql
+python bh.py graphql -d target.com --max-urls 12 --max-probes 5
+python bh.py graphql -u https://target.com/graphql -H "Authorization: Bearer $TOKEN"
+
 # 11. NDJSON for jq / CI (logs stay on stderr)
 python bh.py fuzz -d target.com --json --quiet | jq -c 'select(.severity=="high")'
 
@@ -134,7 +149,7 @@ python bh.py cors  -u https://target.com/api/me -b "session=$SESSION"
 python bh.py dirs  -u https://target.com -H "Authorization: Bearer $TOKEN" \
   -H "X-Custom: value" --user-agent "MyAgent/1.0"
 
-# 13. One-shot pipeline including active checks (heavier: fuzz + cors + takeover)
+# 13. One-shot pipeline including active checks (heavier: fuzz + cors + takeover + graphql)
 python bh.py all -d target.com --active --max-urls 15 --max-params 8
 
 # 13b. Opt-in POST body fuzzing (explicitly targets one endpoint with -u)
@@ -147,6 +162,13 @@ python bh.py config --init                       # write ~/.bh/config.json examp
 python bh.py config --show --profile bugcrowd    # preview with secrets redacted
 python bh.py recon -d target.com --profile bugcrowd
 python bh.py fuzz -d target.com --config ./my.json --profile authorized
+
+# 13d. Retest diff: compare a re-run against the baseline
+python bh.py all -d target.com -o ./out_before
+python bh.py all -d target.com -o ./out_after
+python bh.py diff --old ./out_before --new ./out_after
+python bh.py diff --old ./out_before --new ./out_after --only fuzz,cors,graphql --fail-on-new
+python bh.py diff --old ./out_before --new ./out_after --json --quiet | jq -c 'select(.change=="new")'
 
 # 14. Through Burp / mitmproxy
 python bh.py recon -d target.com --proxy http://127.0.0.1:8080
@@ -226,6 +248,69 @@ headers display as `Authorization: <redacted>`, non-secret headers as `Name: <va
 proxy credentials as `http://<redacted>@host:port`. Note that the config **file itself**
 stores tokens in plain text — keep its permissions private.
 
+## GraphQL probing
+
+```bash
+python bh.py graphql -u https://target.com/graphql
+python bh.py graphql -d target.com --max-urls 12 --max-probes 5
+python bh.py graphql -u https://target.com/graphql -H "Authorization: Bearer $TOKEN"
+```
+
+- **Endpoint discovery** (`-d`): cached `urls.json` entries containing `graphql`/`graphiql`/`/gql`
+  first, then common paths (`/graphql`, `/graphiql`, `/api/graphql`, `/v1/graphql`, `/query`,
+  `/gql`, `/graphql/`, `/api/graphiql`) on `https://domain`, `https://www.domain` and live-discovered
+  host bases, capped by `--max-urls` (default 10).
+- **Confirm** — `POST {"query":"{__typename}"}`; a JSON `data`/`errors` envelope marks the
+  endpoint as GraphQL.
+- **IDE exposure** — `GET` with `Accept: text/html` is scanned for GraphiQL, GraphQL Playground,
+  Apollo Sandbox and GraphQL Voyager markers.
+- **Field suggestions** — invalid field probe; if the error contains `Did you mean`, the
+  schema-shape leak is reported (`graphql-field-suggestions`, info).
+- **GET execution** — `GET ?query={__typename}` (low; relevant for CSRF/cache issues).
+- **Array batching** — sends two queries in one JSON array (info).
+- **Introspection** — full `__schema` query via POST, with a GET fallback; when enabled the schema
+  is saved to `graphql_schemas.json` and summarized into type/query/mutation/subscription counts.
+  Mutations with sensitive-looking names (`delete*`, `*role*`, `transfer`, `reset*`, `*password*`,
+  `export`, `dump`…) are flagged for manual review; mutations exposed without auth headers are
+  reported as `graphql-mutations-exposed` (low).
+- **Safe query probes** — when introspection works *and* no custom `-H`/`-b` headers are set,
+  up to `--max-probes` root Query fields with **no required arguments** are called with a minimal
+  read-only selection (`{ field }` or `{ field { __typename } }`); readable fields are reported as
+  `graphql-query-unauthenticated` (info). `--no-query-probe` disables this step.
+- **Never sends mutations.** Only the queries above are transmitted; the schema is read-only
+  reconnaissance data for manual testing in Burp/GraphiQL.
+
+Finding types: `graphql-endpoint` (info), `graphql-ide-exposed` (low),
+`graphql-field-suggestions` (info), `graphql-get-query-enabled` (low),
+`graphql-batch-enabled` (info), `graphql-introspection-enabled` (info),
+`graphql-mutations-exposed` (low when unauthenticated), `graphql-query-unauthenticated` (info),
+`graphql-verbose-errors` (info).
+
+## Retest / diff mode
+
+```bash
+python bh.py all -d target.com -o ./out_before
+# ... time passes / target changes / you re-run ...
+python bh.py all -d target.com -o ./out_after
+python bh.py diff --old ./out_before --new ./out_after
+```
+
+`diff` reads the module JSON files from both directories (`hosts.json` → live hosts,
+`secrets.json` → secrets with a value digest so key rotation registers as new, `dirs.json` →
+paths with status, `fuzz.json` → fuzz findings + reflected host headers, `cors.json`,
+`takeover.json` → confirmed/dangling/potential, `graphql.json`) and compares by stable keys,
+so wording/token changes in evidence don't create false "new" findings.
+
+- Outputs `diff.md` and `diff.json` into `-o DIR` (default `<new>/diff`).
+- Each new/resolved item is printed and emitted as NDJSON (`event: "diff"`, `change: "new" |
+  "resolved"`), followed by one `event: "diff_summary"` record.
+- **Module awareness** — modules missing from the new run are ignored (not marked resolved);
+  modules present only in the new run are treated as new (no baseline).
+- `--only fuzz,cors,graphql` restricts comparison to selected modules.
+- `--fail-on-new` exits with code **2** if any new medium/high/critical finding appears (useful
+  for scheduled retest jobs); info/low-only additions still exit 0.
+- Missing directories warn but don't crash; run against an empty baseline to seed.
+
 ## Terminal output
 
 `bh.py` renders a colored header, boxed section banners, a live progress bar and a summary
@@ -248,7 +333,7 @@ box at the end of every command.
 
 ```
   ────────────────────────────────────────────────────────────────
-  ◆ bh.py v1.4  · Bug Hunter Lite  · zero-dep recon
+  ◆ bh.py v1.5  · Bug Hunter Lite  · zero-dep recon
   ────────────────────────────────────────────────────────────────
 
   ╭────────────────────────────────────────────────────────────────╮
@@ -289,13 +374,17 @@ bh_out/<domain>/
 ├── fuzz.json      # param-fuzz findings + host-header probes
 ├── cors.json      # per-URL CORS probes and findings
 ├── takeover.json  # per-host CNAME chain, provider, verdict, evidence
+├── graphql.json   # per-endpoint GraphQL probe results + findings
+├── graphql_schemas.json  # raw introspection schemas when enabled
 └── report.md      # cumulative report
 ```
+
+`diff` writes `diff.md` and `diff.json` to `-o DIR` (default `<new>/diff/`).
 
 `report.md` contains: summary table, live hosts table, missing security headers, resolving-
 but-dead hosts, parameterized URLs, sensitive files, JS secrets/endpoints, directory brute
 results (with redirect targets), parameter fuzzing, host-header injection, CORS
-misconfiguration, takeover candidates, and a next-steps checklist.
+misconfiguration, takeover candidates, GraphQL endpoints/findings, and a next-steps checklist.
 
 ## How detection works
 
@@ -373,6 +462,21 @@ fingerprint in the response body. Verdicts: `confirmed` (fingerprint match), `da
 (CNAME target has no A/AAAA), `potential` (provider CNAME still responding), `safe`,
 `no-cname`.
 
+**GraphQL** (`graphql`) — confirms endpoints with `POST {__typename}` (JSON `data` or `errors`
+envelope), then separately checks the HTML landing page for GraphiQL/Playground/Apollo Sandbox
+markers, invalid-field errors for `Did you mean` suggestions and stack traces, `GET ?query=`
+execution, array batching, and full introspection (POST, GET fallback). Introspection is
+summarized into types/queries/mutations/subscriptions; mutation names matching a sensitive
+pattern are listed for review. Root query fields without required arguments are probed with
+minimal read-only selections (bounded by `--max-probes`, only when no custom auth headers are
+set). Mutations are never executed. Raw schema is saved to `graphql_schemas.json`.
+
+**Diff** (`diff`) — loads module files from the baseline and current directories, normalizes
+each finding to a stable key (module, type, URL, param, location, plus status/digest where it
+matters: dirs status, secret value hash, host name), and compares. Modules absent from the new
+run are ignored; new-only modules count as new. Outputs new/resolved/unchanged counts,
+severity-sorted tables and NDJSON events.
+
 ## Notes and limits
 
 - TLS verification is disabled on purpose (recon targets often have broken certs). Never
@@ -392,8 +496,17 @@ fingerprint in the response body. Verdicts: `confirmed` (fingerprint match), `da
   credentialed cross-origin read to be high impact.
 - `takeover` only checks CNAME-based candidates; NS/MX delegation and wildcard DNS
   takeovers are out of scope.
-- `--active` on `all` chains `takeover` → `cors` → `fuzz` after `recon`/`urls`/`secrets`; it
-  sends active probes, so use it only on assets inside your written scope.
+- `--active` on `all` chains `takeover` → `cors` → `fuzz` → `graphql` after
+  `recon`/`urls`/`secrets`; it sends active probes, so use it only on assets inside your
+  written scope.
+- `graphql` sends POST queries (introspection + minimal root-query probes) but never mutations;
+  treat exposed schema/mutation names as recon leads and verify each manually. Domain mode
+  probes up to `--max-urls` candidates (default 10) — keep `--delay` sane on production targets.
+- `graphql-introspection-enabled` is informational by itself; `graphql-mutations-exposed` only
+  proves the names are visible without auth headers, not that they can be executed.
+- `diff` compares only the files present in both output directories; modules missing in the
+  new run are ignored rather than marked fixed. Evidence wording changes don't count as new
+  findings (keys are structural), except secret values whose digest changed (rotation).
 - Body fuzzing (`--post-json` / `--post-form`) sends state-changing `POST` requests. It is
   opt-in and requires an explicit `-u` endpoint — only use it on endpoints within scope and
   never against production write paths (e.g. create/delete/transfer) unless authorized.
@@ -414,8 +527,10 @@ fingerprint in the response body. Verdicts: `confirmed` (fingerprint match), `da
 - [x] Custom headers / cookies / user-agent + `all --active` — v1.3
 - [x] Persistent config file / profiles — v1.4
 - [x] POST/JSON body fuzzing with explicit opt-in — v1.4
-- [ ] GraphQL endpoint fuzzing (introspection + query/mutation probes)
-- [ ] Retest/diff mode (compare two runs and highlight new findings)
+- [x] GraphQL endpoint fuzzing (introspection + safe query probes, no mutations) — v1.5
+- [x] Retest/diff mode (compare two runs and highlight new/resolved findings) — v1.5
+- [ ] Scheduled baseline/regression hooks in CI (roadmap)
+- [ ] Multi-run trend tracking / history (roadmap)
 
 ## Legal
 

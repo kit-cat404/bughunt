@@ -15,6 +15,8 @@ Modules:
              + opt-in POST JSON / form body fuzzing (--post-json / --post-form)
   cors     : CORS misconfiguration check (origin reflection, null origin, credentials)
   takeover : subdomain takeover detector (DoH CNAME chain + dangling fingerprints)
+  graphql  : GraphQL endpoint discovery, introspection, IDE/suggestions/batch/query probes
+  diff     : retest mode — compare two output dirs, highlight new & resolved findings
   config   : show / init config file (defaults + profiles), secrets redacted
   all      : recon + urls + secrets in one shot -> report.md
 
@@ -27,6 +29,9 @@ Usage:
   python bh.py fuzz     -u https://example.com/api --post-json '{"q":"x"}'
   python bh.py cors     -u https://example.com/api/me
   python bh.py takeover -d example.com
+  python bh.py graphql  -u https://example.com/graphql
+  python bh.py graphql  -d example.com
+  python bh.py diff     --old ./bh_out_before --new ./bh_out_after
   python bh.py config   --init
   python bh.py takeover -d example.com --profile bugcrowd
   python bh.py all      -d example.com --json --quiet | jq
@@ -35,6 +40,7 @@ Author: operator tooling. Use only on assets inside your scope.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import random
@@ -50,7 +56,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
-VERSION = "1.4"
+VERSION = "1.5"
 MAXBODY = 3 * 1024 * 1024
 
 # Runtime output mode (set from CLI before any command runs).
@@ -1318,6 +1324,11 @@ def load_previous(outdir):
             d["takeover"] = json.load(f)
     except Exception:
         pass
+    try:
+        with open(os.path.join(outdir, "graphql.json"), encoding="utf-8") as f:
+            d["graphql"] = json.load(f)
+    except Exception:
+        pass
     return d
 
 
@@ -1349,6 +1360,8 @@ def write_report(outdir, domain, data):
     a("| CORS findings | %d |" % sum(len(r.get("findings") or []) for r in (data.get("cors") or []) if isinstance(r, dict)))
     a("| Takeover candidates | %d |" % len([t for t in (data.get("takeover") or [])
                                              if t.get("verdict") in ("confirmed", "dangling-dns", "potential")]))
+    a("| GraphQL findings | %d |" % sum(len(g.get("findings") or []) for g in (data.get("graphql") or [])
+                                        if isinstance(g, dict)))
     a("")
 
     if live:
@@ -1493,6 +1506,42 @@ def write_report(outdir, domain, data):
                 (t.get("evidence") or "-").replace("|", "\\|")[:120]))
         a("")
 
+    gql = data.get("graphql") or []
+    gql_eps = [g for g in gql if isinstance(g, dict) and g.get("is_graphql")]
+    gql_rows = [(g.get("url", "?"), f) for g in gql if isinstance(g, dict)
+                for f in (g.get("findings") or [])]
+    if gql_eps or gql_rows:
+        a("## GraphQL")
+        a("")
+        if gql_eps:
+            a("| Endpoint | Introspection | Queries | Mutations | Suspicious mutations | Accessible queries |")
+            a("|---|---|---|---|---|---|")
+            for g in gql_eps:
+                intr = g.get("introspection") or {}
+                enabled = bool(intr.get("enabled"))
+                a("| `%s` | %s | %s | %s | %s | %s |" % (
+                    g.get("url"),
+                    "enabled" if enabled else "disabled",
+                    intr.get("queries", "-") if enabled else "-",
+                    intr.get("mutations", "-") if enabled else "-",
+                    ", ".join((intr.get("suspicious_mutations") or [])[:8]) or "-",
+                    ", ".join(g.get("accessible_queries") or []) or "-"))
+            a("")
+        if gql_rows:
+            a("| Severity | Type | URL | Evidence |")
+            a("|---|---|---|---|")
+            for url, f in gql_rows:
+                a("| %s | %s | %s | %s |" % (
+                    f.get("severity", "-"), f.get("type", "-"), url,
+                    (f.get("evidence") or "-").replace("|", "\\|")[:140]))
+            a("")
+        sus_all = sorted({m for g in gql_eps
+                          for m in ((g.get("introspection") or {}).get("suspicious_mutations") or [])})
+        if sus_all:
+            a("**Sensitive-looking mutations to review manually:** "
+              + ", ".join("`%s`" % m for m in sus_all[:40]))
+            a("")
+
     a("## Next Steps")
     a("")
     a("1. Confirm fuzz hits manually (Burp Repeater) before reporting — rule out reflection-only noise.")
@@ -1501,6 +1550,8 @@ def write_report(outdir, domain, data):
     a("4. Run `bh.py dirs` on each live host with a bigger wordlist.")
     a("5. Fingerprint outdated versions -> map to CVE (nuclei, searchsploit).")
     a("6. For takeover candidates, verify the provider dashboard before claiming impact.")
+    a("7. For GraphQL endpoints, test sensitive mutations/queries manually with an authorized account.")
+    a("8. Re-run later into a new directory and use `bh.py diff --old <prev> --new <cur>`.")
     a("")
 
     with open(path, "w", encoding="utf-8") as f:
@@ -2197,6 +2248,338 @@ def check_takeover(host, timeout=12):
     return res
 
 
+# ------------------------------------------------------------------ graphql
+
+GRAPHQL_PATHS = [
+    "/graphql", "/graphiql", "/api/graphql", "/v1/graphql", "/query",
+    "/gql", "/graphql/", "/api/graphiql",
+]
+
+GRAPHQL_INTROSPECTION = (
+    "query IntrospectionQuery { __schema { queryType { name } "
+    "mutationType { name } subscriptionType { name } types { kind name "
+    "description fields(includeDeprecated: true) { name description "
+    "args { name description type { kind name ofType { kind name ofType "
+    "{ kind name ofType { kind name } } } } defaultValue } type { kind "
+    "name ofType { kind name ofType { kind name ofType { kind name } } } } "
+    "isDeprecated deprecationReason } inputFields { name description type "
+    "{ kind name ofType { kind name ofType { kind name } } } defaultValue } "
+    "interfaces { kind name } enumValues(includeDeprecated: true) { name "
+    "description isDeprecated deprecationReason } possibleTypes { kind name } } "
+    "directives { name description locations args { name description type "
+    "{ kind name ofType { kind name ofType { kind name } } } defaultValue } } } }"
+)
+
+GRAPHQL_IDE_RE = re.compile(
+    r"(?i)(graphiql|graphql-playground|graphql playground|apollo sandbox|"
+    r"apollo-server-landing-page|graphql voyager)")
+
+GRAPHQL_SENSITIVE_RE = re.compile(
+    r"(?i)(delete|remove|drop|destroy|purge|admin|role|permission|impersonate|"
+    r"transfer|withdraw|payout|refund|grant|revoke|reset|password|mfa|2fa|"
+    r"token|secret|api[-_]?key|export|dump|backup|restore|invite|promote|ban|"
+    r"unban|disable|enable|set[-_]?(role|price|plan|balance)|"
+    r"update[-_]?(role|price|plan|balance))")
+
+
+def _gql_unwrap_type(t):
+    """Walk a GraphQL type ref (NON_NULL/LIST/ofType) -> (named_kind, named_name)."""
+    cur = t if isinstance(t, dict) else {}
+    for _ in range(8):
+        if cur.get("kind") in ("SCALAR", "OBJECT", "ENUM", "INPUT_OBJECT",
+                               "INTERFACE", "UNION"):
+            return cur.get("kind") or "", cur.get("name") or ""
+        nxt = cur.get("ofType")
+        if not isinstance(nxt, dict):
+            return cur.get("kind") or "", cur.get("name") or ""
+        cur = nxt
+    return cur.get("kind") or "", cur.get("name") or ""
+
+
+def _gql_required_args(field):
+    """Count required (non-null, no default) arguments on a schema field."""
+    n = 0
+    for a in (field.get("args") or []):
+        if not isinstance(a, dict):
+            continue
+        t = a.get("type") or {}
+        if isinstance(t, dict) and t.get("kind") == "NON_NULL" \
+                and a.get("defaultValue") in (None, ""):
+            n += 1
+    return n
+
+
+def gql_schema_summary(schema, max_probes=5):
+    """Summarize an introspection __schema and build safe root-query probes."""
+    if not isinstance(schema, dict):
+        return {}
+    types = [t for t in (schema.get("types") or []) if isinstance(t, dict)]
+    by_name = {t.get("name"): t for t in types if t.get("name")}
+
+    def fields_of(root):
+        name = root.get("name") if isinstance(root, dict) else root
+        t = by_name.get(name) or {}
+        return [f for f in (t.get("fields") or [])
+                if isinstance(f, dict) and f.get("name")]
+
+    qfields = fields_of(schema.get("queryType"))
+    mfields = fields_of(schema.get("mutationType"))
+    sfields = fields_of(schema.get("subscriptionType"))
+    qnames = [f["name"] for f in qfields]
+    mnames = [f["name"] for f in mfields]
+    suspicious = sorted(n for n in mnames if GRAPHQL_SENSITIVE_RE.search(n))
+
+    probes = []
+    for f in qfields:
+        if len(probes) >= max_probes:
+            break
+        if f["name"].startswith("__") or _gql_required_args(f) > 0:
+            continue
+        kind, _name = _gql_unwrap_type(f.get("type"))
+        if not kind:
+            continue
+        sel = "" if kind in ("SCALAR", "ENUM") else " { __typename }"
+        probes.append({"field": f["name"], "query": "{ %s%s }" % (f["name"], sel)})
+
+    return {
+        "types": len(types),
+        "queries": len(qnames),
+        "mutations": len(mnames),
+        "subscriptions": len(sfields),
+        "query_names": qnames,
+        "mutation_names": mnames,
+        "suspicious_mutations": suspicious,
+        "probes": probes,
+    }
+
+
+def gql_request(url, payload, timeout=12, delay=0.0):
+    """POST a JSON GraphQL payload (dict or raw list/bytes). Never raises."""
+    if delay:
+        time.sleep(delay)
+    if isinstance(payload, (bytes, bytearray)):
+        data = bytes(payload)
+    else:
+        data = json.dumps(payload).encode("utf-8")
+    hdr = {"Content-Type": "application/json", "Accept": "application/json"}
+    return http(url, method="POST", data=data, headers=hdr, timeout=timeout,
+                follow_redirects=False, maxbody=400 * 1024)
+
+
+def _gql_parse(body):
+    try:
+        return json.loads(body or "")
+    except Exception:
+        return None
+
+
+def probe_graphql(url, timeout=12, delay=0.0, max_probes=5, probe_queries=True):
+    """Read-only GraphQL probes: endpoint, IDE, suggestions, GET/batch, introspection.
+
+    Never sends mutations. Root-query field probes only call no-required-arg
+    query fields from the introspected schema (max `max_probes` requests).
+    """
+    res = {"url": url, "status": 0, "is_graphql": False, "ide": None,
+           "introspection": {"enabled": False}, "get_query": False,
+           "batch": False, "field_suggestions": False,
+           "accessible_queries": [], "findings": [], "schema": None}
+    findings = res["findings"]
+    unauthenticated = not DEFAULT_HEADERS
+
+    # 1) endpoint confirmation: POST {__typename}
+    st, hdrs, body = gql_request(url, {"query": "{__typename}"}, timeout, delay)
+    res["status"] = st
+    j = _gql_parse(body) if st in (200, 400, 401, 403, 405, 422, 500) else None
+    errors = j.get("errors") if isinstance(j, dict) and isinstance(j.get("errors"), list) else None
+    data = j.get("data") if isinstance(j, dict) and isinstance(j.get("data"), dict) else None
+    if data is not None or errors is not None:
+        res["is_graphql"] = True
+
+    # 2) IDE page (GraphiQL / Playground / Apollo Sandbox) via GET
+    if res["is_graphql"] or st != 404:
+        ist, ihdrs, ibody = http(url, headers={"Accept": "text/html,application/xhtml+xml"},
+                                 timeout=timeout, follow_redirects=False,
+                                 maxbody=400 * 1024)
+        ictype = (ihdrs.get("content-type") or "").lower()
+        if ist == 200 and ("html" in ictype or "<html" in (ibody or "")[:2000].lower()):
+            m = GRAPHQL_IDE_RE.search(ibody or "")
+            if m:
+                res["ide"] = m.group(1)
+                findings.append({
+                    "url": url, "type": "graphql-ide-exposed", "severity": "low",
+                    "evidence": "IDE '%s' served at endpoint (HTTP %d)" % (m.group(1), ist),
+                })
+
+    if not res["is_graphql"]:
+        return res
+
+    findings.append({
+        "url": url, "type": "graphql-endpoint", "severity": "info",
+        "evidence": "POST {__typename} accepted (HTTP %d, %s)" % (
+            st, "no auth headers" if unauthenticated else "custom headers set"),
+    })
+
+    # 3) field suggestions + verbose errors on an invalid field
+    bogus = "__bhNoSuchField_%06x" % random.getrandbits(24)
+    _st_f, _hf, body_f = gql_request(url, {"query": "{ %s }" % bogus}, timeout, delay)
+    jf = _gql_parse(body_f)
+    msgs = " | ".join(str(e.get("message") or "") for e in (jf.get("errors") or [])
+                      if isinstance(e, dict)) if isinstance(jf, dict) else ""
+    if re.search(r"(?i)did you mean", msgs):
+        res["field_suggestions"] = True
+        findings.append({
+            "url": url, "type": "graphql-field-suggestions", "severity": "info",
+            "evidence": re.sub(r"\s+", " ", msgs)[:200],
+        })
+    if re.search(r"(stacktrace|traceback|\"exception\"\s*:)", body_f or "", re.I):
+        findings.append({
+            "url": url, "type": "graphql-verbose-errors", "severity": "info",
+            "evidence": "error response exposes debug/stack-trace data",
+        })
+
+    # 4) GET query execution
+    gurl = with_param(url, "query", "{__typename}")
+    gst, _gh, gbody = http(gurl, headers={"Accept": "application/json"},
+                           timeout=timeout, follow_redirects=False, maxbody=200 * 1024)
+    gj = _gql_parse(gbody) if gst == 200 else None
+    if isinstance(gj, dict) and isinstance(gj.get("data"), dict) \
+            and "__typename" in gj["data"]:
+        res["get_query"] = True
+        findings.append({
+            "url": url, "type": "graphql-get-query-enabled", "severity": "low",
+            "evidence": "GET ?query={__typename} executed (HTTP %d)" % gst,
+        })
+
+    # 5) array batching
+    _bst, _bh, bbody = gql_request(url, [{"query": "{__typename}"},
+                                         {"query": "{__typename}"}], timeout, delay)
+    bj = _gql_parse(bbody)
+    if isinstance(bj, list) and len(bj) == 2 and all(
+            isinstance(x, dict) and ("data" in x or "errors" in x) for x in bj):
+        res["batch"] = True
+        findings.append({
+            "url": url, "type": "graphql-batch-enabled", "severity": "info",
+            "evidence": "array batching accepted (2 queries in 1 request)",
+        })
+
+    # 6) introspection: POST first, then GET fallback
+    _st_i, _hi, body_i = gql_request(url, {"query": GRAPHQL_INTROSPECTION}, timeout, delay)
+    ji = _gql_parse(body_i)
+    schema, via = None, "POST"
+    if isinstance(ji, dict) and isinstance(ji.get("data"), dict) \
+            and isinstance(ji["data"].get("__schema"), dict):
+        schema = ji["data"]["__schema"]
+    else:
+        giurl = with_param(url, "query", GRAPHQL_INTROSPECTION)
+        gst_i, _ghi, gbody_i = http(giurl, headers={"Accept": "application/json"},
+                                    timeout=timeout, follow_redirects=False,
+                                    maxbody=800 * 1024)
+        gji = _gql_parse(gbody_i) if gst_i == 200 else None
+        if isinstance(gji, dict) and isinstance(gji.get("data"), dict) \
+                and isinstance(gji["data"].get("__schema"), dict):
+            schema = gji["data"]["__schema"]
+            via = "GET"
+
+    if schema is not None:
+        summary = gql_schema_summary(schema, max_probes=max_probes)
+        res["schema"] = schema
+        res["introspection"] = {
+            "enabled": True, "via": via,
+            "types": summary.get("types", 0),
+            "queries": summary.get("queries", 0),
+            "mutations": summary.get("mutations", 0),
+            "subscriptions": summary.get("subscriptions", 0),
+            "query_names": summary.get("query_names", []),
+            "mutation_names": summary.get("mutation_names", []),
+            "suspicious_mutations": summary.get("suspicious_mutations", []),
+        }
+        findings.append({
+            "url": url, "type": "graphql-introspection-enabled", "severity": "info",
+            "evidence": "schema via %s: %d types, %d queries, %d mutations, %d subscriptions" % (
+                via, summary.get("types", 0), summary.get("queries", 0),
+                summary.get("mutations", 0), summary.get("subscriptions", 0)),
+        })
+        mnames = summary.get("mutation_names") or []
+        if mnames:
+            sus = summary.get("suspicious_mutations") or []
+            ev = "%d mutation(s): %s" % (len(mnames), ", ".join(mnames[:12]))
+            if sus:
+                ev += " | review: %s" % ", ".join(sus[:8])
+            findings.append({
+                "url": url, "type": "graphql-mutations-exposed",
+                "severity": "low" if unauthenticated else "info",
+                "evidence": ev[:240],
+            })
+        if probe_queries and unauthenticated:
+            accessible = []
+            for p in (summary.get("probes") or [])[:max(0, max_probes)]:
+                pst, _ph, pbody = gql_request(url, {"query": p["query"]}, timeout, delay)
+                pj = _gql_parse(pbody) if pst == 200 else None
+                if not isinstance(pj, dict):
+                    continue
+                pd = pj.get("data")
+                if isinstance(pd, dict) and p.get("field") in pd \
+                        and pd[p["field"]] is not None:
+                    accessible.append(p["field"])
+            res["accessible_queries"] = accessible
+            if accessible:
+                findings.append({
+                    "url": url, "type": "graphql-query-unauthenticated", "severity": "info",
+                    "evidence": "root query field(s) readable without auth: %s"
+                                % ", ".join(accessible),
+                })
+    else:
+        msg = ""
+        if isinstance(ji, dict):
+            msg = " | ".join(str(e.get("message") or "") for e in (ji.get("errors") or [])
+                             if isinstance(e, dict))
+        res["introspection"] = {"enabled": False,
+                                "note": re.sub(r"\s+", " ", msg)[:160]}
+    return res
+
+
+def graphql_candidates(domain, outdir, timeout=12, max_urls=10):
+    """Build bounded GraphQL endpoint candidates for a domain."""
+    targets = []
+
+    def add(u):
+        u = (u or "").strip()
+        if u and u not in targets and u.lower().startswith(("http://", "https://")):
+            targets.append(u)
+
+    obj = _load_urls_obj(outdir)
+    for key in ("param_urls", "kw_urls", "urls"):
+        for u in obj.get(key) or []:
+            low = u.lower()
+            if "graphql" in low or "graphiql" in low or "/gql" in low:
+                add(u)
+
+    bases = []
+
+    def add_base(b):
+        if b and b not in bases:
+            bases.append(b)
+
+    add_base("https://%s" % domain)
+    add_base("https://www.%s" % domain)
+    try:
+        live, _ = live_discover(domain, timeout=timeout)
+        for u in sorted(live):
+            p = urllib.parse.urlparse(u)
+            if p.scheme and p.netloc and len(bases) < 5:
+                add_base("%s://%s" % (p.scheme, p.netloc))
+    except Exception:
+        pass
+
+    for path in ("/graphql", "/graphiql"):
+        for base in bases:
+            add(base.rstrip("/") + path)
+    for base in bases:
+        for path in GRAPHQL_PATHS:
+            add(base.rstrip("/") + path)
+    return targets[:max_urls]
+
+
 # ----------------------------------------------------------------- commands
 
 def cmd_recon(args):
@@ -2707,6 +3090,93 @@ def cmd_takeover(args):
     return data
 
 
+def cmd_graphql(args):
+    domain = norm_host(args.domain) if args.domain else None
+    if args.url:
+        host = urllib.parse.urlparse(args.url).hostname or "target"
+    else:
+        host = domain or "target"
+    outdir = args.out or os.path.join("bh_out", host)
+    banner("GRAPHQL CHECK: %s" % (args.url or domain))
+
+    if args.url:
+        targets = [args.url]
+    elif domain:
+        targets = graphql_candidates(domain, outdir, timeout=args.timeout,
+                                     max_urls=args.max_urls)
+        log("  [*] %d candidate endpoint(s) from cache/live discovery" % len(targets))
+    else:
+        targets = []
+
+    results, hits, schemas = [], 0, {}
+    for u in targets:
+        try:
+            r = probe_graphql(u, timeout=args.timeout, delay=args.delay,
+                              max_probes=args.max_probes,
+                              probe_queries=not args.no_query_probe)
+        except Exception as e:
+            log("  [-] %s error: %s" % (u, e))
+            continue
+        schema = r.pop("schema", None)
+        if schema is not None:
+            schemas[u] = schema
+        results.append(r)
+        intro = r.get("introspection") or {}
+        ide_txt = " | IDE: %s" % r["ide"] if r.get("ide") else ""
+        if r["is_graphql"]:
+            if intro.get("enabled"):
+                log("  [+] GraphQL %s | introspection: on (%d types, %d queries, %d mutations)%s"
+                    % (u, intro.get("types", 0), intro.get("queries", 0),
+                       intro.get("mutations", 0), ide_txt))
+            else:
+                log("  [+] GraphQL %s | introspection: off%s" % (u, ide_txt))
+        elif r.get("ide"):
+            log("  [+] Graph IDE %s | %s" % (u, r["ide"]))
+        for f in r["findings"]:
+            hits += 1
+            sev = f.get("severity", "info")
+            log("  [%s] %-5s %-32s %s | %s" % (
+                "!" if sev in ("high", "medium", "low") else "+", sev.upper(),
+                f["type"], u, f.get("evidence", "")))
+            emit({"event": "finding", "module": "graphql", "url": u,
+                  "type": f["type"], "severity": sev, "evidence": f.get("evidence")})
+
+    data = load_previous(outdir)
+    data.setdefault("domain", host)
+    prev = {g["url"]: g for g in (data.get("graphql") or [])
+            if isinstance(g, dict) and g.get("url")}
+    for r in results:
+        prev[r["url"]] = r
+    data["graphql"] = list(prev.values())
+    save_json(outdir, "graphql.json", data["graphql"])
+    if schemas:
+        sp = os.path.join(outdir, "graphql_schemas.json")
+        merged = {}
+        if os.path.exists(sp):
+            try:
+                with open(sp, encoding="utf-8") as f:
+                    old = json.load(f)
+                if isinstance(old, dict):
+                    merged.update(old)
+            except Exception:
+                pass
+        merged.update(schemas)
+        save_json(outdir, "graphql_schemas.json", merged)
+    rp = write_report(outdir, host, data)
+    found = [r for r in results if r["is_graphql"]]
+    high = sum(1 for r in results for f in r["findings"]
+               if f.get("severity") in ("high", "medium"))
+    ide_n = sum(1 for r in results if r.get("ide"))
+    summary_box("GRAPHQL CHECK COMPLETE", [
+        ("endpoints", len(results)),
+        ("graphql", len(found), YELLOW if found else ""),
+        ("IDE exposed", ide_n, YELLOW if ide_n else ""),
+        ("findings", hits, BRED if high else (YELLOW if hits else GREEN)),
+        ("report", rp),
+    ])
+    return data
+
+
 def cmd_all(args):
     d = cmd_recon(args)
     u = cmd_urls(args)
@@ -2722,9 +3192,12 @@ def cmd_all(args):
         ns.max_urls = getattr(args, "max_urls", 10)
         ns.max_params = getattr(args, "max_params", 8)
         ns.no_host_header = getattr(args, "no_host_header", False)
+        ns.max_probes = getattr(args, "max_probes", 5)
+        ns.no_query_probe = getattr(args, "no_query_probe", False)
         cmd_takeover(ns)
         cmd_cors(ns)
         cmd_fuzz(ns)
+        cmd_graphql(ns)
         d = load_previous(outdir)
         d["domain"] = norm_host(args.domain)
     rp = write_report(outdir, norm_host(args.domain), d)
@@ -2744,12 +3217,331 @@ def cmd_all(args):
                       if f.get("severity") in ("high", "medium"))
         take_hi = len([t for t in (d.get("takeover") or [])
                        if t.get("verdict") in ("confirmed", "dangling-dns")])
-        rows.append(("active hits", "fuzz %d | cors %d | takeover %d"
-                     % (fuzz_hi, cors_hi, take_hi),
-                     BRED if (fuzz_hi or cors_hi or take_hi) else GREEN))
+        gql_hi = sum(1 for g in (d.get("graphql") or []) if isinstance(g, dict)
+                     for f in (g.get("findings") or [])
+                     if f.get("severity") in ("high", "medium"))
+        rows.append(("active hits", "fuzz %d | cors %d | takeover %d | graphql %d"
+                     % (fuzz_hi, cors_hi, take_hi, gql_hi),
+                     BRED if (fuzz_hi or cors_hi or take_hi or gql_hi) else GREEN))
     rows.append(("report", rp))
     summary_box("FULL PIPELINE COMPLETE", rows)
     return d
+
+
+# ---------------------------------------------------------- diff / retest
+
+SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+DIFF_FIELD_KEYS = ("module", "type", "severity", "url", "param", "location", "evidence")
+
+
+def _sev_rank(sev):
+    return SEV_ORDER.get(str(sev or "info").lower(), 5)
+
+
+def _read_json_file(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _norm_record(module, ftype, severity, url, evidence, param=None, location=None,
+                 key_extra=None):
+    ev = re.sub(r"\s+", " ", str(evidence or "")).strip()
+    key = "|".join([module, str(ftype), str(url or ""), str(param or ""),
+                    str(location or ""), str(key_extra or "")])
+    return {
+        "module": module, "key": key, "type": ftype,
+        "severity": str(severity or "info").lower(),
+        "url": str(url or ""), "param": param, "location": location,
+        "evidence": ev[:300],
+    }
+
+
+def collect_outdir_findings(outdir):
+    """Read module JSON files from a bh.py output dir -> (records, modules present)."""
+    records, present = [], set()
+    if not outdir or not os.path.isdir(outdir):
+        return records, present
+
+    # recon: live hosts only (dead subdomains are not findings)
+    p = os.path.join(outdir, "hosts.json")
+    if os.path.exists(p):
+        obj = _read_json_file(p)
+        present.add("recon")
+        if isinstance(obj, list):
+            for h in obj:
+                if isinstance(h, dict) and h.get("host") and h.get("status"):
+                    records.append(_norm_record(
+                        "recon", "live-host", "info", "https://%s" % h["host"],
+                        "status %s | %s" % (h.get("status"),
+                                            ", ".join(h.get("tech") or []) or "no tech"),
+                        key_extra=h.get("host")))
+
+    # secrets: one record per secret with value digest so rotation shows up
+    p = os.path.join(outdir, "secrets.json")
+    if os.path.exists(p):
+        obj = _read_json_file(p)
+        present.add("secrets")
+        if isinstance(obj, list):
+            for row in obj:
+                if not isinstance(row, dict):
+                    continue
+                u = row.get("url") or ""
+                for pair in (row.get("secrets") or []):
+                    if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                        name, val = str(pair[0]), str(pair[1])
+                        digest = hashlib.sha1(val.encode("utf-8", "replace")).hexdigest()[:12]
+                        records.append(_norm_record(
+                            "secrets", "secret", "high", u,
+                            "%s = %s" % (name, val[:120]), param=name,
+                            key_extra="%s:%s" % (name, digest)))
+
+    # dirs: exposed paths; status is part of the key so status flips flag as new
+    p = os.path.join(outdir, "dirs.json")
+    if os.path.exists(p):
+        obj = _read_json_file(p)
+        present.add("dirs")
+        if isinstance(obj, list):
+            for d in obj:
+                if not isinstance(d, dict) or not d.get("url"):
+                    continue
+                st = d.get("status")
+                ev = "status %s | len %s%s | %s" % (
+                    st, d.get("len"),
+                    (" | -> " + str(d.get("redirect"))) if d.get("redirect") else "",
+                    (d.get("ctype") or "")[:40])
+                records.append(_norm_record("dirs", "path", "info", d["url"], ev,
+                                            key_extra=str(st)))
+
+    # fuzz: query/json/form findings + reflected host headers
+    p = os.path.join(outdir, "fuzz.json")
+    if os.path.exists(p):
+        obj = _read_json_file(p)
+        present.add("fuzz")
+        items = obj.get("findings") if isinstance(obj, dict) else obj
+        for f in items or []:
+            if isinstance(f, dict) and f.get("type"):
+                records.append(_norm_record(
+                    "fuzz", f.get("type"), f.get("severity", "info"), f.get("url", ""),
+                    f.get("evidence", ""), param=f.get("param"),
+                    location=f.get("location") or "query"))
+        hh = (obj.get("host_header") if isinstance(obj, dict) else None) or []
+        for h in hh:
+            if isinstance(h, dict) and h.get("reflected"):
+                records.append(_norm_record(
+                    "fuzz", "host-header", "medium", h.get("url") or "-",
+                    "header %s reflected: %s" % (h.get("header"), h.get("evidence") or ""),
+                    param=h.get("header")))
+
+    # cors: per-URL findings
+    p = os.path.join(outdir, "cors.json")
+    if os.path.exists(p):
+        obj = _read_json_file(p)
+        present.add("cors")
+        if isinstance(obj, list):
+            for row in obj:
+                if not isinstance(row, dict):
+                    continue
+                u = row.get("url") or ""
+                for f in (row.get("findings") or []):
+                    if isinstance(f, dict) and f.get("type"):
+                        records.append(_norm_record(
+                            "cors", f["type"], f.get("severity", "info"), u,
+                            f.get("evidence", "")))
+
+    # takeover: confirmed / dangling / potential only
+    p = os.path.join(outdir, "takeover.json")
+    if os.path.exists(p):
+        obj = _read_json_file(p)
+        present.add("takeover")
+        if isinstance(obj, list):
+            for t in obj:
+                if not isinstance(t, dict) or not t.get("host"):
+                    continue
+                v = t.get("verdict")
+                if v not in ("confirmed", "dangling-dns", "potential"):
+                    continue
+                records.append(_norm_record(
+                    "takeover", "takeover-" + v,
+                    "high" if v == "confirmed" else "medium", t["host"],
+                    t.get("evidence") or (" -> ".join(t.get("cname") or []))))
+
+    # graphql: per-endpoint findings
+    p = os.path.join(outdir, "graphql.json")
+    if os.path.exists(p):
+        obj = _read_json_file(p)
+        present.add("graphql")
+        if isinstance(obj, list):
+            for row in obj:
+                if not isinstance(row, dict):
+                    continue
+                u = row.get("url") or ""
+                for f in (row.get("findings") or []):
+                    if isinstance(f, dict) and f.get("type"):
+                        records.append(_norm_record(
+                            "graphql", f["type"], f.get("severity", "info"), u,
+                            f.get("evidence", "")))
+    return records, present
+
+
+def compute_diff(old_recs, new_recs, old_modules=None, new_modules=None, only=None):
+    """Compare normalized finding records from two runs. Pure function."""
+    old_modules = set(old_modules if old_modules is not None
+                      else {r["module"] for r in old_recs})
+    new_modules = set(new_modules if new_modules is not None
+                      else {r["module"] for r in new_recs})
+    if only:
+        wanted = {m.strip() for m in str(only).split(",") if m.strip()}
+        old_recs = [r for r in old_recs if r["module"] in wanted]
+        new_recs = [r for r in new_recs if r["module"] in wanted]
+        old_modules &= wanted
+        new_modules &= wanted
+
+    common = old_modules & new_modules
+    new_only = sorted(new_modules - old_modules)
+    skipped_old = sorted(old_modules - new_modules)
+    compared = sorted(common | set(new_only))
+
+    old_map = {r["key"]: r for r in old_recs if r["module"] in common}
+    new_map = {r["key"]: r for r in new_recs if r["module"] in (common | set(new_only))}
+
+    def sort_key(r):
+        return (_sev_rank(r["severity"]), r["module"], r["type"], r["url"],
+                str(r.get("param") or ""))
+
+    new_items = sorted([r for k, r in new_map.items() if k not in old_map], key=sort_key)
+    resolved_items = sorted([r for k, r in old_map.items() if k not in new_map], key=sort_key)
+    unchanged = len(set(old_map) & set(new_map))
+    by_sev = {}
+    for r in new_items:
+        by_sev[r["severity"]] = by_sev.get(r["severity"], 0) + 1
+    summary = {
+        "new": len(new_items),
+        "new_high_medium": sum(1 for r in new_items if _sev_rank(r["severity"]) <= 2),
+        "resolved": len(resolved_items),
+        "unchanged": unchanged,
+        "by_severity": by_sev,
+        "modules_compared": compared,
+        "modules_new_only": new_only,
+        "modules_skipped_old_only": skipped_old,
+    }
+    return {"summary": summary, "new_findings": new_items,
+            "resolved_findings": resolved_items}
+
+
+def write_diff_report(outdir, old_dir, new_dir, diff):
+    os.makedirs(outdir, exist_ok=True)
+    summary = diff["summary"]
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    lines = []
+    a = lines.append
+    a("# bh.py Retest Diff")
+    a("")
+    a("- Generated: %s" % ts)
+    a("- Tool: bh.py v%s" % VERSION)
+    a("- Baseline: `%s`" % old_dir)
+    a("- Current: `%s`" % new_dir)
+    a("- Modules compared: %s" % (", ".join(summary["modules_compared"]) or "-"))
+    if summary["modules_skipped_old_only"]:
+        a("- Ignored (not in current run): %s" % ", ".join(summary["modules_skipped_old_only"]))
+    if summary["modules_new_only"]:
+        a("- New modules (no baseline): %s" % ", ".join(summary["modules_new_only"]))
+    a("")
+    a("## Summary")
+    a("")
+    a("| Metric | Count |")
+    a("|---|---|")
+    a("| New findings | %d |" % summary["new"])
+    a("| New (medium/high/critical) | %d |" % summary["new_high_medium"])
+    a("| Resolved / no longer present | %d |" % summary["resolved"])
+    a("| Unchanged | %d |" % summary["unchanged"])
+    a("")
+    for title, rows in (("New Findings", diff["new_findings"]),
+                        ("Resolved Findings", diff["resolved_findings"])):
+        a("## %s" % title)
+        a("")
+        if not rows:
+            a("_none_")
+            a("")
+            continue
+        a("| Severity | Module | Type | URL | Param | Evidence |")
+        a("|---|---|---|---|---|---|")
+        for r in rows:
+            a("| %s | %s | %s | %s | %s | %s |" % (
+                r["severity"], r["module"], r["type"], r["url"],
+                ("`%s`" % r["param"]) if r.get("param") else "-",
+                (r.get("evidence") or "-").replace("|", "\\|")[:140]))
+        a("")
+    md_path = os.path.join(outdir, "diff.md")
+    with open(md_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    js_path = save_json(outdir, "diff.json", {
+        "generated": ts, "tool_version": VERSION,
+        "old": old_dir, "new": new_dir, "summary": summary,
+        "new_findings": diff["new_findings"],
+        "resolved_findings": diff["resolved_findings"],
+    })
+    return md_path, js_path
+
+
+def cmd_diff(args):
+    old_dir, new_dir = args.old, args.new
+    outdir = args.out or os.path.join(new_dir, "diff")
+    banner("RETEST DIFF")
+    if not os.path.isdir(old_dir):
+        log("  [!] baseline directory not found: %s" % old_dir)
+    if not os.path.isdir(new_dir):
+        log("  [!] current directory not found: %s" % new_dir)
+
+    old_recs, old_mods = collect_outdir_findings(old_dir)
+    new_recs, new_mods = collect_outdir_findings(new_dir)
+    diff = compute_diff(old_recs, new_recs, old_mods, new_mods,
+                        only=getattr(args, "only", None))
+    summary = diff["summary"]
+    log("  [*] baseline: %s (%d module(s), %d record(s))" % (old_dir, len(old_mods), len(old_recs)))
+    log("  [*] current : %s (%d module(s), %d record(s))" % (new_dir, len(new_mods), len(new_recs)))
+    if summary["modules_skipped_old_only"]:
+        log("  [!] ignored (not in current run): %s" % ", ".join(summary["modules_skipped_old_only"]))
+    if summary["modules_new_only"]:
+        log("  [*] new module(s) without baseline: %s" % ", ".join(summary["modules_new_only"]))
+    if not summary["modules_compared"]:
+        log("  [!] no comparable findings (run recon/urls/secrets/dirs/fuzz/cors/takeover/graphql first)")
+
+    for change, rows in (("new", diff["new_findings"]),
+                         ("resolved", diff["resolved_findings"])):
+        for r in rows:
+            rec = {"event": "diff", "change": change}
+            for k in DIFF_FIELD_KEYS:
+                rec[k] = r.get(k)
+            emit(rec)
+            log("  [%s] %-7s %-6s %-8s %-30s %s%s | %s" % (
+                "!" if (change == "new" and _sev_rank(r["severity"]) <= 2) else "+",
+                "NEW" if change == "new" else "FIXED",
+                str(r["severity"]).upper(), r["module"], r["type"], r["url"],
+                (" param=%s" % r["param"]) if r.get("param") else "",
+                r["evidence"][:100]))
+    log("  [*] unchanged: %d" % summary["unchanged"])
+    emit({"event": "diff_summary", "module": "diff",
+          "new": summary["new"], "new_high_medium": summary["new_high_medium"],
+          "resolved": summary["resolved"], "unchanged": summary["unchanged"],
+          "by_severity": summary["by_severity"],
+          "modules_compared": summary["modules_compared"]})
+
+    md_path, js_path = write_diff_report(outdir, old_dir, new_dir, diff)
+    summary_box("RETEST DIFF COMPLETE", [
+        ("new", summary["new"],
+         BRED if summary["new_high_medium"] else (YELLOW if summary["new"] else GREEN)),
+        ("new med/high", summary["new_high_medium"], BRED if summary["new_high_medium"] else GREEN),
+        ("resolved", summary["resolved"], GREEN if summary["resolved"] else ""),
+        ("unchanged", summary["unchanged"]),
+        ("json", js_path),
+        ("report", md_path),
+    ])
+    return {"summary": summary, "new_findings": diff["new_findings"],
+            "resolved_findings": diff["resolved_findings"],
+            "outdir": outdir, "report": md_path, "json": js_path}
 
 
 # --------------------------------------------------------------------- cli
@@ -2770,6 +3562,9 @@ examples:
   python bh.py fuzz     -u "https://example.com/search?q=1&redirect=/home"
   python bh.py cors     -u https://example.com/api/profile
   python bh.py takeover -d example.com
+  python bh.py graphql  -u https://example.com/graphql
+  python bh.py graphql  -d example.com --max-urls 12
+  python bh.py diff     --old ./out_before --new ./out_after --fail-on-new
   python bh.py all      -d example.com -o ./out_example
   python bh.py all      -d example.com --active
   python bh.py fuzz     -d example.com --json --quiet | jq -c .
@@ -2787,7 +3582,7 @@ examples:
 
     def common(sp):
         sp.add_argument("-d", "--domain", help="target domain")
-        sp.add_argument("-u", "--url", help="single target URL (dirs/secrets/fuzz/cors)")
+        sp.add_argument("-u", "--url", help="single target URL (dirs/secrets/fuzz/cors/takeover/graphql)")
         sp.add_argument("-o", "--out", help="output directory")
         sp.add_argument("--proxy", help="http(s) proxy, e.g. http://127.0.0.1:8080")
         sp.add_argument("--timeout", type=int, default=None,
@@ -2847,12 +3642,37 @@ examples:
     sp = sub.add_parser("takeover", help="subdomain takeover detector (CNAME + fingerprints)")
     common(sp)
 
+    sp = sub.add_parser("graphql", help="GraphQL endpoint discovery + introspection + field probes")
+    common(sp)
+    sp.add_argument("--max-urls", type=int, default=None,
+                    help="max candidate endpoints to probe (default 10)")
+    sp.add_argument("--max-probes", type=int, default=5,
+                    help="max root query fields to probe without required args (default 5)")
+    sp.add_argument("--no-query-probe", action="store_true",
+                    help="skip root query field probes after introspection")
+
+    sp = sub.add_parser("diff", help="retest diff: compare two output dirs, highlight new/resolved findings")
+    sp.add_argument("--old", required=True, help="baseline output directory (previous run)")
+    sp.add_argument("--new", required=True, help="current output directory (new run)")
+    sp.add_argument("-o", "--out", help="output dir for diff.md/diff.json (default: <new>/diff)")
+    sp.add_argument("--only", help="comma list of modules to compare, e.g. fuzz,cors,graphql")
+    sp.add_argument("--fail-on-new", action="store_true",
+                    help="exit with code 2 if new medium/high/critical findings appear")
+    sp.add_argument("--color", choices=["auto", "always", "never"], default=None,
+                    help="ANSI color mode (default: auto, off when piped)")
+    sp.add_argument("--json", action="store_true", default=None,
+                    help="emit NDJSON diff records on stdout (logs go to stderr)")
+    sp.add_argument("--quiet", action="store_true", default=None,
+                    help="suppress banners/summary/info lines, keep diff lines")
+    sp.add_argument("--config", help="config JSON path (default ~/.bh/config.json or $BH_CONFIG)")
+    sp.add_argument("--profile", help="config profile name to apply")
+
     sp = sub.add_parser("all", help="recon + urls + secrets (+ active checks with --active)")
     common(sp)
     sp.add_argument("--limit", type=int, default=5000)
     sp.add_argument("--max-js", type=int, default=150)
     sp.add_argument("--active", action="store_true",
-                    help="also run takeover + cors + fuzz after recon/urls/secrets")
+                    help="also run takeover + cors + fuzz + graphql after recon/urls/secrets")
     sp.add_argument("--max-urls", type=int, default=None,
                     help="max URLs for cors/fuzz when --active (default 10)")
     sp.add_argument("--max-params", type=int, default=None,
@@ -2919,7 +3739,7 @@ def main():
                                          getattr(args, "cookie", None),
                                          getattr(args, "user_agent", None))
 
-    if args.cmd in ("recon", "urls", "secrets", "all", "fuzz", "cors", "takeover") \
+    if args.cmd in ("recon", "urls", "secrets", "all", "fuzz", "cors", "takeover", "graphql") \
             and not args.domain and not args.url:
         p.error("--domain or --url required")
     if args.cmd == "dirs" and not args.url:
@@ -2950,13 +3770,19 @@ def main():
 
     t0 = time.time()
     try:
-        {"recon": cmd_recon, "urls": cmd_urls, "secrets": cmd_secrets,
-         "dirs": cmd_dirs, "fuzz": cmd_fuzz, "cors": cmd_cors,
-         "takeover": cmd_takeover, "all": cmd_all}[args.cmd](args)
+        result = {"recon": cmd_recon, "urls": cmd_urls, "secrets": cmd_secrets,
+                  "dirs": cmd_dirs, "fuzz": cmd_fuzz, "cors": cmd_cors,
+                  "takeover": cmd_takeover, "graphql": cmd_graphql,
+                  "diff": cmd_diff, "all": cmd_all}[args.cmd](args)
     except KeyboardInterrupt:
         log("\n[!] interrupted")
         sys.exit(130)
     log("\n[*] elapsed: %.1fs" % (time.time() - t0))
+    if args.cmd == "diff" and getattr(args, "fail_on_new", False) and result:
+        if (result.get("summary") or {}).get("new_high_medium", 0) > 0:
+            log("  [!] %d new medium/high finding(s) since baseline (--fail-on-new)"
+                % result["summary"]["new_high_medium"])
+            sys.exit(2)
 
 
 if __name__ == "__main__":

@@ -34,6 +34,8 @@ jobs:
           python bh.py fuzz -h
           python bh.py cors -h
           python bh.py takeover -h
+          python bh.py graphql -h
+          python bh.py diff -h
           python bh.py config -h
 
       - name: Offline logic test
@@ -161,6 +163,59 @@ jobs:
               ("user", "name"), ("items", "0"), ("items", "1", "q")]
           bh._json_set(tpl, ("items", "1", "q"), "Z")
           assert tpl["items"][1]["q"] == "Z"
+
+          # v1.5: GraphQL schema summary + safe probe generation
+          schema = {
+              "queryType": {"name": "Query"},
+              "mutationType": {"name": "Mutation"},
+              "types": [
+                  {"kind": "OBJECT", "name": "Query", "fields": [
+                      {"name": "me", "args": [], "type": {"kind": "SCALAR", "name": "String"}},
+                      {"name": "user", "args": [{"name": "id", "defaultValue": None,
+                       "type": {"kind": "NON_NULL", "name": None,
+                                "ofType": {"kind": "SCALAR", "name": "ID"}}}],
+                       "type": {"kind": "OBJECT", "name": "User"}},
+                  ]},
+                  {"kind": "OBJECT", "name": "Mutation", "fields": [
+                      {"name": "deleteUser", "args": [], "type": {"kind": "SCALAR", "name": "Boolean"}},
+                      {"name": "login", "args": [], "type": {"kind": "SCALAR", "name": "String"}},
+                  ]},
+              ],
+          }
+          summ = bh.gql_schema_summary(schema, max_probes=5)
+          assert summ["queries"] == 2 and summ["mutations"] == 2, summ
+          assert summ["suspicious_mutations"] == ["deleteUser"], summ
+          assert [p["field"] for p in summ["probes"]] == ["me"], summ["probes"]
+          assert summ["probes"][0]["query"] == "{ me }", summ["probes"]
+          assert bh._gql_unwrap_type({"kind": "LIST", "ofType": {"kind": "SCALAR", "name": "String"}}) == ("SCALAR", "String")
+
+          # v1.5: diff normalization + comparison (offline, temp dirs)
+          import json as _json, os as _os, tempfile as _tempfile
+          with _tempfile.TemporaryDirectory() as td:
+              old_d, new_d = _os.path.join(td, "old"), _os.path.join(td, "new")
+              _os.makedirs(old_d); _os.makedirs(new_d)
+              def _w(d, n, o):
+                  with open(_os.path.join(d, n), "w", encoding="utf-8") as f:
+                      _json.dump(o, f)
+              _w(old_d, "fuzz.json", {"findings": [
+                  {"url": "https://x/a?q=1", "param": "q", "type": "xss-reflected-raw",
+                   "severity": "high", "evidence": "old"},
+                  {"url": "https://x/b?n=1", "param": "n", "type": "open-redirect",
+                   "severity": "medium", "evidence": "old"}]})
+              _w(new_d, "fuzz.json", {"findings": [
+                  {"url": "https://x/a?q=1", "param": "q", "type": "xss-reflected-raw",
+                   "severity": "high", "evidence": "new evidence"}]})
+              _w(old_d, "dirs.json", [{"url": "https://x/admin", "status": 200, "len": 5}])
+              old_r, old_m = bh.collect_outdir_findings(old_d)
+              new_r, new_m = bh.collect_outdir_findings(new_d)
+              assert old_m == {"fuzz", "dirs"} and new_m == {"fuzz"}, (old_m, new_m)
+              dd = bh.compute_diff(old_r, new_r, old_m, new_m)
+              assert dd["summary"]["new"] == 0 and dd["summary"]["resolved"] == 1, dd["summary"]
+              assert dd["summary"]["unchanged"] == 1, dd["summary"]
+              assert dd["summary"]["modules_skipped_old_only"] == ["dirs"], dd["summary"]
+              assert dd["resolved_findings"][0]["type"] == "open-redirect"
+              dd2 = bh.compute_diff(old_r, new_r, old_m, new_m, only="fuzz")
+              assert dd2["summary"]["modules_compared"] == ["fuzz"], dd2["summary"]
 
           print("offline logic tests passed")
           PY
