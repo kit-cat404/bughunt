@@ -30,6 +30,7 @@ jobs:
           python bh.py fuzz -h
           python bh.py cors -h
           python bh.py takeover -h
+          python bh.py config -h
 
       - name: Offline logic test
         run: |
@@ -132,6 +133,30 @@ jobs:
           assert not bh._headers_apply("https://dns.google/resolve")
           bh.set_scope(None, None)
           bh.set_custom_headers([], None, None)
+
+          # v1.4: config resolution, redaction, json body helpers
+          merged, warns = bh.resolve_config({
+              "defaults": {"threads": 7, "delay": 0.1, "unknown": 1},
+              "profiles": {"p": {"threads": 2, "headers": ["Authorization: Bearer S"]}},
+          })
+          assert merged["threads"] == 7 and merged["delay"] == 0.1, merged
+          assert any("unknown" in w for w in warns), warns
+          merged, warns = bh.resolve_config({"profiles": {"p": {"threads": 2}}}, "p")
+          assert merged["threads"] == 2 and warns == [], (merged, warns)
+          merged, warns = bh.resolve_config({"defaults": {"threads": "x"}})
+          assert "threads" not in merged and any("number" in w for w in warns), (merged, warns)
+
+          assert bh.redact_header_line("Authorization: Bearer SECRET") == "Authorization: <redacted>"
+          assert bh.redact_header_line("X-Api-Key: SECRET") == "X-Api-Key: <redacted>"
+          assert bh.redact_header_line("X-Trace: abc") == "X-Trace: <value>"
+          assert bh.redact_proxy("http://u:p@host:8080") == "http://<redacted>@host:8080"
+          assert bh.redact_proxy("http://host:8080") == "http://host:8080"
+
+          tpl = {"user": {"name": "a"}, "items": [1, {"q": "x"}]}
+          assert [p for p, _ in bh._json_leaves(tpl)] == [
+              ("user", "name"), ("items", "0"), ("items", "1", "q")]
+          bh._json_set(tpl, ("items", "1", "q"), "Z")
+          assert tpl["items"][1]["q"] == "Z"
 
           print("offline logic tests passed")
           PY

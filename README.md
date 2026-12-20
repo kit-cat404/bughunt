@@ -44,6 +44,10 @@ What it does differently:
 - **Authenticated testing** — `-H 'Name: value'` (repeatable), `-b 'cookie=value'` and
   `--user-agent` attach per-session credentials. They are sent **only to the target host(s)**
   and never to archive/DoH third parties, and values are never written to logs or output files.
+- **Config file + profiles** — `~/.bh/config.json` (or `--config PATH` / `$BH_CONFIG`) holds
+  defaults and named profiles (`--profile bugcrowd`); CLI flags always override.
+- **Opt-in body fuzzing** — `--post-json '{"q":"x"}'` (or `@file.json`) and `--post-form "a=1"`
+  fuzz JSON/form bodies with the same marker/SQL/traversal/redirect probes; requires `-u`.
 - **Cumulative report** — run `recon`, then `urls`, then `dirs` into the same output dir and
   every section lands in one `report.md`.
 - **Readable terminal UI** — colored header, boxed section banners, TTY-only progress bar and
@@ -74,9 +78,10 @@ python bh.py recon -d target.com
 | `urls`    | Harvest from Wayback (retry/backoff), CommonCrawl, OTX url_list, urlscan **plus live HTML** (scripts/links/robots/sitemap) → triage params, sensitive files, keywords |
 | `secrets` | Fetch JS bundles (from `urls.json`, live HTML discovery, or archive fallback) → 28 secret patterns + internal endpoint extraction |
 | `dirs`    | Directory brute force with soft-404 detection, WAF/challenge filtering, redirect reporting, adaptive retry and `--delay` throttling |
-| `fuzz`    | Parameter fuzzer: raw XSS reflection, SQL error strings, open redirect, path traversal + `Host` / `X-Forwarded-Host` injection probes |
+| `fuzz`    | Parameter fuzzer: raw XSS reflection, SQL error strings, open redirect, path traversal + `Host` / `X-Forwarded-Host` injection probes; opt-in `--post-json` / `--post-form` body fuzzing |
 | `cors`    | CORS check: arbitrary-origin reflection, `null` origin, wildcard, credentialed preflight |
 | `takeover`| Subdomain takeover: DoH CNAME chain + provider fingerprint + dangling-DNS detection |
+| `config`  | Show resolved config/profile (secrets redacted), print path, or write an example `--init` |
 | `all`     | `recon` + `urls` + `secrets` in one pass; add `--active` to chain `takeover` + `cors` + `fuzz` |
 
 ## Usage
@@ -132,6 +137,17 @@ python bh.py dirs  -u https://target.com -H "Authorization: Bearer $TOKEN" \
 # 13. One-shot pipeline including active checks (heavier: fuzz + cors + takeover)
 python bh.py all -d target.com --active --max-urls 15 --max-params 8
 
+# 13b. Opt-in POST body fuzzing (explicitly targets one endpoint with -u)
+python bh.py fuzz -u https://target.com/api/search --post-json '{"q":"test","id":1}'
+python bh.py fuzz -u https://target.com/api/search --post-json @body.json
+python bh.py fuzz -u https://target.com/login --post-form "user=a&pass=b"
+
+# 13c. Config file + profiles
+python bh.py config --init                       # write ~/.bh/config.json example
+python bh.py config --show --profile bugcrowd    # preview with secrets redacted
+python bh.py recon -d target.com --profile bugcrowd
+python bh.py fuzz -d target.com --config ./my.json --profile authorized
+
 # 14. Through Burp / mitmproxy
 python bh.py recon -d target.com --proxy http://127.0.0.1:8080
 
@@ -163,6 +179,53 @@ Safety properties:
 - Explicit per-request headers used internally (e.g. CORS `Origin`, host-header probes) still
   override defaults where needed.
 
+## Config and profiles
+
+Config lives at `~/.bh/config.json` (Windows: `C:\Users\<you>\.bh\config.json`). Override
+with `--config PATH` or `BH_CONFIG=/path/to/file.json`.
+
+```json
+{
+  "defaults": {
+    "threads": 10,
+    "delay": 0.2,
+    "color": "auto"
+  },
+  "profiles": {
+    "bugcrowd": {
+      "headers": ["Authorization: Bearer YOUR_TOKEN"],
+      "cookie": "session=YOUR_SESSION",
+      "threads": 5,
+      "delay": 0.5,
+      "max_urls": 15,
+      "max_params": 8
+    }
+  }
+}
+```
+
+```bash
+python bh.py config --init                     # write example config
+python bh.py config --show                     # resolved defaults (secrets redacted)
+python bh.py config --show --profile bugcrowd  # preview a profile
+python bh.py config --path                     # print active config path
+python bh.py recon -d target.com --profile bugcrowd
+```
+
+Resolution order: **CLI flags → selected profile → `defaults` → built-in fallback**
+(threads 25, timeout 12, delay 0, color auto, max_urls 10, max_params 8). Headers from the
+config and `-H` are concatenated (CLI later, so it wins on the same header name); `-b`,
+`--user-agent`, `--proxy` from CLI override config values.
+
+Supported keys: `threads`, `timeout`, `delay`, `color`, `proxy`, `headers`, `cookie`,
+`user_agent`, `json`, `quiet`, `max_urls`, `max_params`. Unknown keys / wrong types produce a
+warning and are ignored.
+
+`config --show` and the startup log never print header/cookie/proxy secrets: sensitive
+headers display as `Authorization: <redacted>`, non-secret headers as `Name: <value>`, and
+proxy credentials as `http://<redacted>@host:port`. Note that the config **file itself**
+stores tokens in plain text — keep its permissions private.
+
 ## Terminal output
 
 `bh.py` renders a colored header, boxed section banners, a live progress bar and a summary
@@ -185,7 +248,7 @@ box at the end of every command.
 
 ```
   ────────────────────────────────────────────────────────────────
-  ◆ bh.py v1.3  · Bug Hunter Lite  · zero-dep recon
+  ◆ bh.py v1.4  · Bug Hunter Lite  · zero-dep recon
   ────────────────────────────────────────────────────────────────
 
   ╭────────────────────────────────────────────────────────────────╮
@@ -287,6 +350,14 @@ candidates.
 - Requests are capped by `--max-urls` (default 10) and `--max-params` (default 8) and honor
   `--delay`.
 
+**Body fuzzing (opt-in)** — `--post-json TEMPLATE` (raw JSON or `@file.json`) and
+`--post-form "a=1&b=2"` require `-u URL` and only run when the flag is given. For JSON, every
+scalar leaf (including array items, reported as dotted paths like `user.name` or `items.1.q`)
+is replaced with the same probes — marker / raw-XSS, `'` SQL error, redirect payload on
+redirect-ish keys, `/etc/passwd` payload on file-ish keys — and the endpoint is called with
+`POST` + matching `Content-Type` for each probe. Findings are tagged `location: json` or
+`location: form` in `fuzz.json`, the NDJSON stream and the report table.
+
 **CORS** (`cors`) — sends GET with two arbitrary origins plus `Origin: null`, then an OPTIONS
 preflight with `Access-Control-Request-Method: GET`. Reports:
 - `origin-reflect` — high when `Allow-Credentials: true` and at least two arbitrary origins
@@ -323,6 +394,10 @@ fingerprint in the response body. Verdicts: `confirmed` (fingerprint match), `da
   takeovers are out of scope.
 - `--active` on `all` chains `takeover` → `cors` → `fuzz` after `recon`/`urls`/`secrets`; it
   sends active probes, so use it only on assets inside your written scope.
+- Body fuzzing (`--post-json` / `--post-form`) sends state-changing `POST` requests. It is
+  opt-in and requires an explicit `-u` endpoint — only use it on endpoints within scope and
+  never against production write paths (e.g. create/delete/transfer) unless authorized.
+- Config profiles store headers/cookies in plain text on disk; protect `~/.bh/config.json`.
 - ANSI colors are opt-in via a TTY or `--color always`; piped output stays plain and safe
   to log.
 
@@ -337,8 +412,10 @@ fingerprint in the response body. Verdicts: `confirmed` (fingerprint match), `da
 - [x] `--json` NDJSON output for piping — v1.3
 - [x] `--quiet` mode — v1.3
 - [x] Custom headers / cookies / user-agent + `all --active` — v1.3
-- [ ] Persistent config file / profiles
-- [ ] POST/JSON body fuzzing with explicit opt-in
+- [x] Persistent config file / profiles — v1.4
+- [x] POST/JSON body fuzzing with explicit opt-in — v1.4
+- [ ] GraphQL endpoint fuzzing (introspection + query/mutation probes)
+- [ ] Retest/diff mode (compare two runs and highlight new findings)
 
 ## Legal
 

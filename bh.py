@@ -12,8 +12,10 @@ Modules:
   dirs     : directory brute force with soft-404 + WAF challenge handling
   fuzz     : parameter fuzzer (XSS reflect, SQL error, open redirect, traversal)
              + Host / X-Forwarded-Host injection probes
+             + opt-in POST JSON / form body fuzzing (--post-json / --post-form)
   cors     : CORS misconfiguration check (origin reflection, null origin, credentials)
   takeover : subdomain takeover detector (DoH CNAME chain + dangling fingerprints)
+  config   : show / init config file (defaults + profiles), secrets redacted
   all      : recon + urls + secrets in one shot -> report.md
 
 Usage:
@@ -22,8 +24,11 @@ Usage:
   python bh.py secrets  -d example.com
   python bh.py dirs     -u https://example.com
   python bh.py fuzz     -d example.com --max-urls 20
+  python bh.py fuzz     -u https://example.com/api --post-json '{"q":"x"}'
   python bh.py cors     -u https://example.com/api/me
   python bh.py takeover -d example.com
+  python bh.py config   --init
+  python bh.py takeover -d example.com --profile bugcrowd
   python bh.py all      -d example.com --json --quiet | jq
 
 Author: operator tooling. Use only on assets inside your scope.
@@ -45,7 +50,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
-VERSION = "1.3"
+VERSION = "1.4"
 MAXBODY = 3 * 1024 * 1024
 
 # Runtime output mode (set from CLI before any command runs).
@@ -1437,8 +1442,12 @@ def write_report(outdir, domain, data):
         a("| Severity | Type | Param | URL | Evidence |")
         a("|---|---|---|---|---|")
         for f in fuzz:
+            pname = str(f.get("param", "-"))
+            loc = f.get("location")
+            if loc and loc != "query":
+                pname = "%s (%s)" % (pname, loc)
             a("| %s | %s | `%s` | %s | %s |" % (
-                f.get("severity", "-"), f.get("type", "-"), f.get("param", "-"),
+                f.get("severity", "-"), f.get("type", "-"), pname,
                 f.get("url", "-"), (f.get("evidence") or "-").replace("|", "\\|")[:120]))
         a("")
 
@@ -1507,6 +1516,207 @@ def save_json(outdir, name, obj):
     return p
 
 
+# -------------------------------------------------------- config / profiles
+
+CONFIG_KEYS = {
+    "threads": int, "timeout": int, "delay": float, "color": str,
+    "proxy": str, "headers": list, "cookie": str, "user_agent": str,
+    "json": bool, "quiet": bool, "max_urls": int, "max_params": int,
+}
+
+CONFIG_TEMPLATE = {
+    "defaults": {
+        "threads": 10,
+        "delay": 0.2,
+        "color": "auto",
+    },
+    "profiles": {
+        "example": {
+            "headers": ["Authorization: Bearer REPLACE_ME"],
+            "threads": 5,
+            "delay": 0.5,
+        },
+    },
+}
+
+SECRET_HEADER_RE = re.compile(
+    r"(?:authorization|cookie|token|secret|api[-_]?key|session|password|auth)", re.I)
+
+
+def default_config_path():
+    env = os.environ.get("BH_CONFIG")
+    if env:
+        return env
+    return os.path.join(os.path.expanduser("~"), ".bh", "config.json")
+
+
+def load_config(path=None):
+    """Load config JSON. Returns (dict, resolved_path, error_or_None)."""
+    path = path or default_config_path()
+    if not os.path.exists(path):
+        return {}, path, None
+    try:
+        with open(path, encoding="utf-8") as f:
+            obj = json.load(f)
+    except Exception as e:
+        return {}, path, "config parse error: %s" % e
+    if not isinstance(obj, dict):
+        return {}, path, "config root must be a JSON object"
+    return obj, path, None
+
+
+def resolve_config(cfg, profile=None):
+    """Merge defaults + selected profile into known keys. Returns (merged, warnings)."""
+    merged, warnings = {}, []
+
+    def add_layer(layer):
+        if not isinstance(layer, dict):
+            return
+        for k, v in layer.items():
+            if k not in CONFIG_KEYS:
+                warnings.append("unknown config key: %s" % k)
+                continue
+            typ = CONFIG_KEYS[k]
+            if typ is bool:
+                if isinstance(v, bool):
+                    merged[k] = v
+                else:
+                    warnings.append("config key %s must be boolean" % k)
+            elif typ is int:
+                if isinstance(v, bool) or not isinstance(v, (int, float)):
+                    warnings.append("config key %s must be a number" % k)
+                else:
+                    merged[k] = int(v)
+            elif typ is float:
+                if isinstance(v, bool) or not isinstance(v, (int, float)):
+                    warnings.append("config key %s must be a number" % k)
+                else:
+                    merged[k] = float(v)
+            elif typ is list:
+                if isinstance(v, list):
+                    merged[k] = [str(x) for x in v]
+                elif isinstance(v, str):
+                    merged[k] = [v]
+                else:
+                    warnings.append("config key %s must be a list of strings" % k)
+            else:
+                if isinstance(v, str):
+                    merged[k] = v
+                else:
+                    warnings.append("config key %s must be a string" % k)
+
+    add_layer(cfg.get("defaults"))
+    if profile:
+        profs = cfg.get("profiles")
+        if isinstance(profs, dict) and isinstance(profs.get(profile), dict):
+            add_layer(profs[profile])
+        elif not isinstance(profs, dict) or profile not in profs:
+            warnings.append("profile not found: %s" % profile)
+    return merged, warnings
+
+
+def redact_header_line(raw):
+    """Return 'Name: <redacted>' for sensitive headers, else the header name."""
+    parsed = parse_header_arg(raw)
+    if not parsed:
+        return "<invalid>"
+    name, _value = parsed
+    if SECRET_HEADER_RE.search(name):
+        return name + ": <redacted>"
+    return "%s: <value>" % name
+
+
+def redact_proxy(proxy):
+    if not proxy:
+        return ""
+    try:
+        p = urllib.parse.urlsplit(proxy)
+        if p.username or p.password:
+            host = p.hostname or ""
+            if p.port:
+                host += ":%s" % p.port
+            return "%s://<redacted>@%s" % (p.scheme, host)
+    except Exception:
+        pass
+    return proxy
+
+
+def apply_config_to_args(args, cfg, profile=None):
+    """Fill unset CLI args from config defaults/profile; CLI always wins."""
+    merged, warnings = resolve_config(cfg, profile)
+    for key in ("threads", "timeout", "delay", "color", "proxy",
+                "json", "quiet", "max_urls", "max_params"):
+        if hasattr(args, key) and getattr(args, key) is None and key in merged:
+            setattr(args, key, merged[key])
+    cfg_headers = list(merged.get("headers") or [])
+    cli_headers = list(getattr(args, "header", None) or [])
+    args.header = cfg_headers + cli_headers
+    if getattr(args, "cookie", None) is None and merged.get("cookie"):
+        args.cookie = merged["cookie"]
+    if getattr(args, "user_agent", None) is None and merged.get("user_agent"):
+        args.user_agent = merged["user_agent"]
+    return merged, warnings
+
+
+def cmd_config(args):
+    path = getattr(args, "config", None) or default_config_path()
+    if getattr(args, "path_only", False):
+        log(path)
+        return {"path": path}
+    if getattr(args, "init", False):
+        if os.path.exists(path) and not getattr(args, "force", False):
+            log("  [!] config exists: %s (use --force to overwrite)" % path)
+            return {"path": path, "written": False}
+        parent = os.path.dirname(os.path.abspath(path))
+        os.makedirs(parent, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(CONFIG_TEMPLATE, f, indent=2)
+            f.write("\n")
+        log("  [+] config written: %s" % path)
+        log("  [*] edit it, then use --profile <name> on any command")
+        return {"path": path, "written": True}
+
+    cfg, path, err = load_config(path)
+    if err:
+        log("  [!] %s (%s)" % (err, path))
+        return {"path": path, "error": err}
+    profile = getattr(args, "profile", None)
+    merged, warnings = resolve_config(cfg, profile)
+    log("  [*] config: %s" % path)
+    log("  [*] profile: %s" % (profile or "(none)"))
+    profs = cfg.get("profiles")
+    if isinstance(profs, dict) and profs:
+        log("  [*] available profiles: %s" % ", ".join(sorted(profs)))
+    https = merged.get("headers") or []
+    log("  [*] resolved settings%s:" % (" (secrets redacted)" if (https or merged.get("cookie") or merged.get("proxy")) else ""))
+    for k in sorted(merged):
+        if k == "headers":
+            if not https:
+                continue
+            log("      headers: %d" % len(https))
+            for h in https:
+                log("        - %s" % redact_header_line(h))
+        elif k == "cookie":
+            log("      cookie: <redacted>")
+        elif k == "proxy":
+            log("      proxy: %s" % redact_proxy(merged["proxy"]))
+        else:
+            log("      %s: %s" % (k, merged[k]))
+    for w in warnings:
+        log("  [!] %s" % w)
+    out = {}
+    for k, v in merged.items():
+        if k == "headers":
+            out[k] = [redact_header_line(h) for h in v]
+        elif k in ("cookie",):
+            out[k] = "<redacted>" if v else ""
+        elif k == "proxy":
+            out[k] = redact_proxy(v)
+        else:
+            out[k] = v
+    return {"path": path, "profile": profile, "settings": out, "warnings": warnings}
+
+
 # ------------------------------------------------------------ param fuzzing
 
 XSS_MARK = "bhxss"
@@ -1558,91 +1768,205 @@ def snippet(text, needle, width=90):
     return text[start:start + width].strip()
 
 
-def fuzz_url(url, timeout=12, delay=0.0, max_params=8):
-    """Active-but-read-only GET fuzzing of one URL's parameters.
+def _body_probe_findings(url, param, location, base_has_sql, send, delay, leaf=None):
+    """Run marker/SQL/redirect/traversal probes for one param via `send(value)`.
 
-    Checks: reflection (XSS), SQL error strings, open redirect, path traversal.
-    Returns a list of finding dicts; never raises.
+    `send(value)` must return the (status, headers, body) tuple for that value.
+    `param` is the reported name (may be dotted for JSON); `leaf` is the key used
+    for redirect/file heuristics.
     """
+    findings = []
+    leaf = leaf if leaf is not None else param.split(".")[-1]
+    token = "%s%06x" % (XSS_MARK, random.getrandbits(24))
+
+    def call(value):
+        if delay:
+            time.sleep(delay)
+        return send(value)
+
+    # 1) reflection probe -> raw XSS if angle brackets survive
+    st, _h, body = call(token)
+    body = body or ""
+    if token in body:
+        raw_payload = '"><%s>' % token
+        st2, _h2, body2 = call(raw_payload)
+        body2 = body2 or ""
+        if ("<%s>" % token) in body2:
+            findings.append({
+                "url": url, "param": param, "location": location,
+                "type": "xss-reflected-raw", "severity": "high",
+                "payload": raw_payload, "status": st2,
+                "evidence": snippet(body2, "<%s>" % token),
+            })
+        else:
+            findings.append({
+                "url": url, "param": param, "location": location,
+                "type": "reflection-encoded", "severity": "info",
+                "payload": token, "status": st, "evidence": snippet(body, token),
+            })
+
+    # 2) SQL error probe (skip when the baseline already errors)
+    st3, _h3, body3 = call("'")
+    body3 = body3 or ""
+    m = SQL_ERROR_RE.search(body3)
+    if m and not base_has_sql:
+        findings.append({
+            "url": url, "param": param, "location": location, "type": "sql-error",
+            "severity": "medium", "payload": "'", "status": st3,
+            "evidence": snippet(body3, m.group(0)),
+        })
+
+    # 3) open redirect on redirect-ish params
+    if REDIRECT_PARAM_RE.match(leaf):
+        target = "https://example.com/bh-%s" % token
+        st4, hdrs4, body4 = call(target)
+        loc = hdrs4.get("location") or ""
+        marker = "example.com/bh-%s" % token
+        ev = ""
+        if marker in loc:
+            ev = "Location: " + loc
+        elif marker in (body4 or ""):
+            ev = "payload reflected in body"
+        if ev:
+            findings.append({
+                "url": url, "param": param, "location": location,
+                "type": "open-redirect", "severity": "medium",
+                "payload": target, "status": st4, "evidence": ev[:200],
+            })
+
+    # 4) path traversal on file-ish params
+    if FILE_PARAM_RE.search(leaf):
+        payload = "../../../../../../etc/passwd"
+        st5, _h5, body5 = call(payload)
+        if TRAVERSAL_SIG in (body5 or ""):
+            findings.append({
+                "url": url, "param": param, "location": location,
+                "type": "path-traversal", "severity": "high", "payload": payload,
+                "status": st5,
+                "evidence": "signature %s found in response" % TRAVERSAL_SIG,
+            })
+    return findings
+
+
+def fuzz_url(url, timeout=12, delay=0.0, max_params=8):
+    """Active-but-read-only GET fuzzing of one URL's query parameters."""
     findings = []
     params = query_params(url)[:max_params]
     if not params:
         return findings
 
-    base_st, _base_hdrs, base_body = http(url, timeout=timeout,
-                                          follow_redirects=False, maxbody=400 * 1024)
-    base_body = base_body or ""
-    base_has_sql = bool(SQL_ERROR_RE.search(base_body))
-
-    def fetch(u):
-        if delay:
-            time.sleep(delay)
-        return http(u, timeout=timeout, follow_redirects=False, maxbody=400 * 1024)
+    _base_st, _base_hdrs, base_body = http(url, timeout=timeout,
+                                           follow_redirects=False, maxbody=400 * 1024)
+    base_has_sql = bool(SQL_ERROR_RE.search(base_body or ""))
 
     for name, _old in params:
-        token = "%s%06x" % (XSS_MARK, random.getrandbits(24))
+        def send(value, name=name):
+            return http(with_param(url, name, value), timeout=timeout,
+                        follow_redirects=False, maxbody=400 * 1024)
+        findings.extend(_body_probe_findings(url, name, "query", base_has_sql,
+                                             send, delay, leaf=name))
+    return findings
 
-        # 1) reflection probe -> raw XSS if angle brackets survive
-        st, _h, body = fetch(with_param(url, name, token))
-        if st == 0:
-            continue
-        body = body or ""
-        if token in body:
-            raw_payload = '"><%s>' % token
-            st2, _h2, body2 = fetch(with_param(url, name, raw_payload))
-            body2 = body2 or ""
-            if ("<%s>" % token) in body2:
-                findings.append({
-                    "url": url, "param": name, "type": "xss-reflected-raw",
-                    "severity": "high", "payload": raw_payload, "status": st2,
-                    "evidence": snippet(body2, "<%s>" % token),
-                })
-            else:
-                findings.append({
-                    "url": url, "param": name, "type": "reflection-encoded",
-                    "severity": "info", "payload": token, "status": st,
-                    "evidence": snippet(body, token),
-                })
 
-        # 2) SQL error probe (skip when the baseline already errors)
-        st3, _h3, body3 = fetch(with_param(url, name, "'"))
-        body3 = body3 or ""
-        m = SQL_ERROR_RE.search(body3)
-        if m and not base_has_sql:
-            findings.append({
-                "url": url, "param": name, "type": "sql-error",
-                "severity": "medium", "payload": "'", "status": st3,
-                "evidence": snippet(body3, m.group(0)),
-            })
+def _json_leaves(obj, prefix=()):
+    """Yield (path_tuple, value) for every scalar leaf in a JSON structure."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            yield from _json_leaves(v, prefix + (str(k),))
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            yield from _json_leaves(v, prefix + (str(i),))
+    else:
+        yield prefix, obj
 
-        # 3) open redirect on redirect-ish params
-        if REDIRECT_PARAM_RE.match(name):
-            target = "https://example.com/bh-%s" % token
-            st4, hdrs4, body4 = fetch(with_param(url, name, target))
-            loc = hdrs4.get("location") or ""
-            marker = "example.com/bh-%s" % token
-            ev = ""
-            if marker in loc:
-                ev = "Location: " + loc
-            elif marker in (body4 or ""):
-                ev = "payload reflected in body"
-            if ev:
-                findings.append({
-                    "url": url, "param": name, "type": "open-redirect",
-                    "severity": "medium", "payload": target, "status": st4,
-                    "evidence": ev[:200],
-                })
 
-        # 4) path traversal on file-ish params
-        if FILE_PARAM_RE.search(name):
-            payload = "../../../../../../etc/passwd"
-            st5, _h5, body5 = fetch(with_param(url, name, payload))
-            if TRAVERSAL_SIG in (body5 or ""):
-                findings.append({
-                    "url": url, "param": name, "type": "path-traversal",
-                    "severity": "high", "payload": payload, "status": st5,
-                    "evidence": "signature %s found in response" % TRAVERSAL_SIG,
-                })
+def _json_set(obj, path, value):
+    cur = obj
+    for key in path[:-1]:
+        cur = cur[int(key)] if isinstance(cur, list) else cur[key]
+    last = path[-1]
+    if isinstance(cur, list):
+        cur[int(last)] = value
+    else:
+        cur[last] = value
+
+
+def fuzz_json_body(url, template, timeout=12, delay=0.0, max_params=8):
+    """Opt-in POST JSON body fuzzing. `template` is a dict/list or JSON string.
+
+    The endpoint is called once per probe per leaf field. Returns finding dicts
+    with location='json' and dotted param paths.
+    """
+    findings = []
+    if isinstance(template, str):
+        try:
+            template = json.loads(template)
+        except Exception as e:
+            return [{"url": url, "param": "-", "location": "json",
+                     "type": "json-error", "severity": "info", "status": 0,
+                     "evidence": "template is not valid JSON: %s" % e}]
+    if not isinstance(template, (dict, list)):
+        template = {"value": template}
+    leaves = list(_json_leaves(template))[:max_params]
+    if not leaves:
+        return findings
+
+    hdr = {"Content-Type": "application/json", "Accept": "application/json, */*"}
+    _st, _h, base_body = http(url, method="POST",
+                              data=json.dumps(template).encode("utf-8"),
+                              headers=hdr, timeout=timeout,
+                              follow_redirects=False, maxbody=400 * 1024)
+    base_has_sql = bool(SQL_ERROR_RE.search(base_body or ""))
+
+    for path, _old in leaves:
+        pname = ".".join(path)
+        leaf = next((p for p in reversed(path) if not p.isdigit()), pname)
+
+        def send(value, path=path):
+            obj = json.loads(json.dumps(template))
+            _json_set(obj, path, value)
+            return http(url, method="POST",
+                        data=json.dumps(obj).encode("utf-8"), headers=hdr,
+                        timeout=timeout, follow_redirects=False,
+                        maxbody=400 * 1024)
+        findings.extend(_body_probe_findings(url, pname, "json", base_has_sql,
+                                             send, delay, leaf=leaf))
+    return findings
+
+
+def fuzz_form_body(url, data, timeout=12, delay=0.0, max_params=8):
+    """Opt-in POST form-urlencoded body fuzzing. `data` is 'a=1&b=2' or a dict."""
+    findings = []
+    if isinstance(data, dict):
+        pairs = [(str(k), str(v)) for k, v in data.items()]
+    else:
+        pairs = urllib.parse.parse_qsl(data or "", keep_blank_values=True)
+    pairs = pairs[:max_params]
+    if not pairs:
+        return findings
+
+    hdr = {"Content-Type": "application/x-www-form-urlencoded"}
+    _st, _h, base_body = http(url, method="POST",
+                              data=urllib.parse.urlencode(pairs).encode("utf-8"),
+                              headers=hdr, timeout=timeout,
+                              follow_redirects=False, maxbody=400 * 1024)
+    base_has_sql = bool(SQL_ERROR_RE.search(base_body or ""))
+
+    for name, _old in pairs:
+        def send(value, name=name):
+            out, replaced = [], False
+            for k, v in pairs:
+                if k == name and not replaced:
+                    out.append((k, value))
+                    replaced = True
+                else:
+                    out.append((k, v))
+            return http(url, method="POST",
+                        data=urllib.parse.urlencode(out).encode("utf-8"),
+                        headers=hdr, timeout=timeout,
+                        follow_redirects=False, maxbody=400 * 1024)
+        findings.extend(_body_probe_findings(url, name, "form", base_has_sql,
+                                             send, delay, leaf=name))
     return findings
 
 
@@ -2128,42 +2452,92 @@ def cmd_fuzz(args):
     outdir = args.out or os.path.join("bh_out", host)
     banner("PARAM FUZZ: %s" % (args.url or domain))
 
-    urls = []
-    if args.url:
-        urls = [args.url]
-    else:
-        obj = _load_urls_obj(outdir)
-        for key in ("param_urls", "kw_urls", "urls"):
-            for u in obj.get(key) or []:
-                if "?" in u and u not in urls:
-                    urls.append(u)
-        if not urls and domain:
-            live, _ = live_discover(domain, timeout=args.timeout)
-            urls = [u for u in sorted(live) if "?" in u]
-    urls = urls[: args.max_urls]
-    if not urls:
-        log("  [!] no parameterized URLs found (run `bh.py urls -d %s` first, or pass -u 'URL?p=1')"
-            % (domain or "target"))
-
     findings = []
-    log("  [*] fuzzing %d URL(s), max %d params each, delay %.2fs"
-        % (len(urls), args.max_params, args.delay))
-    for u in urls:
-        try:
-            res = fuzz_url(u, timeout=args.timeout, delay=args.delay,
-                           max_params=args.max_params)
-        except Exception as e:
-            log("  [-] %s error: %s" % (u, e))
-            continue
-        for f in res:
-            findings.append(f)
-            sev = f.get("severity", "info")
-            log("  [%s] %-9s %-20s %s param=%s" % (
-                "!" if sev in ("high", "medium") else "+", sev.upper(),
-                f["type"], u, f["param"]))
-            emit({"event": "finding", "module": "fuzz", "url": u, "param": f["param"],
-                  "type": f["type"], "severity": sev, "payload": f.get("payload"),
-                  "evidence": f.get("evidence")})
+
+    def record(f, u):
+        findings.append(f)
+        sev = f.get("severity", "info")
+        loc = f.get("location")
+        extra = "" if (not loc or loc == "query") else " [%s]" % loc
+        log("  [%s] %-9s %-20s %s param=%s%s" % (
+            "!" if sev in ("high", "medium") else "+", sev.upper(),
+            f["type"], u, f["param"], extra))
+        emit({"event": "finding", "module": "fuzz", "url": u, "param": f["param"],
+              "location": loc, "type": f["type"], "severity": sev,
+              "payload": f.get("payload"), "evidence": f.get("evidence")})
+
+    post_json = getattr(args, "post_json", None)
+    post_form = getattr(args, "post_form", None)
+    body_mode = bool(post_json or post_form)
+
+    urls = []
+    if body_mode:
+        urls = [args.url] if args.url else []
+        if not urls:
+            log("  [!] --post-json / --post-form require -u URL")
+        else:
+            u = urls[0]
+            if post_json:
+                tpl = post_json
+                if tpl.startswith("@"):
+                    try:
+                        with open(tpl[1:], encoding="utf-8") as f:
+                            tpl = f.read()
+                    except Exception as e:
+                        log("  [-] cannot read JSON template: %s" % e)
+                        tpl = None
+                if tpl is not None:
+                    log("  [*] POST JSON body fuzzing (opt-in): %s | max %d fields | delay %.2fs"
+                        % (u, args.max_params, args.delay))
+                    try:
+                        res = fuzz_json_body(u, tpl, timeout=args.timeout,
+                                             delay=args.delay,
+                                             max_params=args.max_params)
+                    except Exception as e:
+                        log("  [-] %s error: %s" % (u, e))
+                        res = []
+                    for f in res:
+                        record(f, u)
+            else:
+                log("  [*] POST form body fuzzing (opt-in): %s | max %d fields | delay %.2fs"
+                    % (u, args.max_params, args.delay))
+                try:
+                    res = fuzz_form_body(u, post_form, timeout=args.timeout,
+                                         delay=args.delay,
+                                         max_params=args.max_params)
+                except Exception as e:
+                    log("  [-] %s error: %s" % (u, e))
+                    res = []
+                for f in res:
+                    record(f, u)
+    else:
+        if args.url:
+            urls = [args.url]
+        else:
+            obj = _load_urls_obj(outdir)
+            for key in ("param_urls", "kw_urls", "urls"):
+                for u in obj.get(key) or []:
+                    if "?" in u and u not in urls:
+                        urls.append(u)
+            if not urls and domain:
+                live, _ = live_discover(domain, timeout=args.timeout)
+                urls = [u for u in sorted(live) if "?" in u]
+        urls = urls[: args.max_urls]
+        if not urls:
+            log("  [!] no parameterized URLs found (run `bh.py urls -d %s` first, or pass -u 'URL?p=1')"
+                % (domain or "target"))
+
+        log("  [*] fuzzing %d URL(s), max %d params each, delay %.2fs"
+            % (len(urls), args.max_params, args.delay))
+        for u in urls:
+            try:
+                res = fuzz_url(u, timeout=args.timeout, delay=args.delay,
+                               max_params=args.max_params)
+            except Exception as e:
+                log("  [-] %s error: %s" % (u, e))
+                continue
+            for f in res:
+                record(f, u)
 
     probe_url = args.url or ("https://%s/" % domain if domain else None)
     host_header = []
@@ -2401,6 +2775,11 @@ examples:
   python bh.py fuzz     -d example.com --json --quiet | jq -c .
   python bh.py dirs     -u https://example.com -H "Authorization: Bearer TOKEN"
   python bh.py cors     -u https://example.com/api/me -b "session=abc"
+  python bh.py fuzz     -u https://example.com/api/search --post-json '{"q":"test"}'
+  python bh.py fuzz     -u https://example.com/login --post-form "user=a&pass=b"
+  python bh.py config --init
+  python bh.py config --profile bugcrowd
+  python bh.py recon    -d example.com --profile bugcrowd
         """,
     )
     p.add_argument("-v", "--version", action="version", version="bh.py " + VERSION)
@@ -2411,20 +2790,24 @@ examples:
         sp.add_argument("-u", "--url", help="single target URL (dirs/secrets/fuzz/cors)")
         sp.add_argument("-o", "--out", help="output directory")
         sp.add_argument("--proxy", help="http(s) proxy, e.g. http://127.0.0.1:8080")
-        sp.add_argument("--timeout", type=int, default=12, help="per-request timeout (s)")
-        sp.add_argument("--threads", type=int, default=25, help="concurrency")
-        sp.add_argument("--delay", type=float, default=0.0,
-                        help="min seconds between requests (dirs/fuzz, default 0)")
-        sp.add_argument("--color", choices=["auto", "always", "never"], default="auto",
+        sp.add_argument("--timeout", type=int, default=None,
+                        help="per-request timeout in seconds (default 12)")
+        sp.add_argument("--threads", type=int, default=None,
+                        help="concurrency (default 25)")
+        sp.add_argument("--delay", type=float, default=None,
+                        help="min seconds between requests for dirs/fuzz (default 0)")
+        sp.add_argument("--color", choices=["auto", "always", "never"], default=None,
                         help="ANSI color mode (default: auto, off when piped)")
-        sp.add_argument("--json", action="store_true",
+        sp.add_argument("--json", action="store_true", default=None,
                         help="emit NDJSON findings on stdout (logs go to stderr)")
-        sp.add_argument("--quiet", action="store_true",
+        sp.add_argument("--quiet", action="store_true", default=None,
                         help="suppress banners/summary/info lines, keep findings")
-        sp.add_argument("-H", "--header", action="append", default=[], metavar="'Name: value'",
+        sp.add_argument("-H", "--header", action="append", default=None, metavar="'Name: value'",
                         help="extra request header, repeatable; sent ONLY to target host(s)")
         sp.add_argument("-b", "--cookie", help="Cookie value for authenticated testing (target host only)")
         sp.add_argument("--user-agent", help="override User-Agent for target host only")
+        sp.add_argument("--config", help="config JSON path (default ~/.bh/config.json or $BH_CONFIG)")
+        sp.add_argument("--profile", help="config profile name to apply")
 
     sp = sub.add_parser("recon", help="subdomain enum + live probe + tech")
     common(sp)
@@ -2445,16 +2828,20 @@ examples:
 
     sp = sub.add_parser("fuzz", help="parameter fuzzer + host-header probes")
     common(sp)
-    sp.add_argument("--max-urls", type=int, default=10,
+    sp.add_argument("--max-urls", type=int, default=None,
                     help="max parameterized URLs to fuzz (default 10)")
-    sp.add_argument("--max-params", type=int, default=8,
-                    help="max params per URL (default 8)")
+    sp.add_argument("--max-params", type=int, default=None,
+                    help="max params/fields per URL (default 8)")
     sp.add_argument("--no-host-header", action="store_true",
                     help="skip Host / X-Forwarded-Host probes")
+    sp.add_argument("--post-json", metavar="JSON_OR_@FILE",
+                    help="opt-in: POST a JSON body template and fuzz its fields (requires -u)")
+    sp.add_argument("--post-form", metavar="DATA",
+                    help="opt-in: POST form-urlencoded data (a=1&b=2) and fuzz its fields (requires -u)")
 
     sp = sub.add_parser("cors", help="CORS misconfiguration check")
     common(sp)
-    sp.add_argument("--max-urls", type=int, default=10,
+    sp.add_argument("--max-urls", type=int, default=None,
                     help="max URLs to check (default 10)")
 
     sp = sub.add_parser("takeover", help="subdomain takeover detector (CNAME + fingerprints)")
@@ -2466,10 +2853,21 @@ examples:
     sp.add_argument("--max-js", type=int, default=150)
     sp.add_argument("--active", action="store_true",
                     help="also run takeover + cors + fuzz after recon/urls/secrets")
-    sp.add_argument("--max-urls", type=int, default=10,
+    sp.add_argument("--max-urls", type=int, default=None,
                     help="max URLs for cors/fuzz when --active (default 10)")
-    sp.add_argument("--max-params", type=int, default=8,
+    sp.add_argument("--max-params", type=int, default=None,
                     help="max params per URL for fuzz when --active (default 8)")
+
+    sp = sub.add_parser("config", help="show / init config file and profiles")
+    sp.add_argument("--config", help="config JSON path (default ~/.bh/config.json or $BH_CONFIG)")
+    sp.add_argument("--profile", help="profile name to preview")
+    sp.add_argument("--init", action="store_true", help="write an example config file")
+    sp.add_argument("--show", action="store_true",
+                    help="show resolved settings with secrets redacted (default)")
+    sp.add_argument("--path", dest="path_only", action="store_true",
+                    help="print the config path only")
+    sp.add_argument("--force", action="store_true",
+                    help="overwrite an existing config on --init")
 
     return p
 
@@ -2483,6 +2881,36 @@ def main():
             pass
     p = build_parser()
     args = p.parse_args()
+
+    if args.cmd == "config":
+        init_ui("auto")
+        print_header()
+        t0 = time.time()
+        try:
+            cmd_config(args)
+        except KeyboardInterrupt:
+            log("\n[!] interrupted")
+            sys.exit(130)
+        log("\n[*] elapsed: %.1fs" % (time.time() - t0))
+        return
+
+    cfg_msgs = []
+    cfg, cfg_path, cfg_err = load_config(getattr(args, "config", None))
+    if cfg_err:
+        cfg_msgs.append(("!", "%s (%s)" % (cfg_err, cfg_path)))
+    merged, cfg_warns = apply_config_to_args(args, cfg, getattr(args, "profile", None))
+    for w in cfg_warns:
+        cfg_msgs.append(("!", "config: %s" % w))
+    if merged:
+        used = getattr(args, "profile", None)
+        cfg_msgs.append(("*", "config: %s%s" % (cfg_path, (" profile=" + used) if used else "")))
+
+    for key, val in (("threads", 25), ("timeout", 12), ("delay", 0.0),
+                     ("color", "auto"), ("json", False), ("quiet", False),
+                     ("max_urls", 10), ("max_params", 8)):
+        if hasattr(args, key) and getattr(args, key) is None:
+            setattr(args, key, val)
+
     QUIET = bool(getattr(args, "quiet", False))
     JSON_MODE = bool(getattr(args, "json", False))
     init_ui("never" if (QUIET or JSON_MODE) else getattr(args, "color", "auto"))
@@ -2496,8 +2924,15 @@ def main():
         p.error("--domain or --url required")
     if args.cmd == "dirs" and not args.url:
         p.error("dirs requires --url")
+    if args.cmd == "fuzz" and (getattr(args, "post_json", None) or getattr(args, "post_form", None)):
+        if not args.url:
+            p.error("--post-json / --post-form require -u URL")
+        if getattr(args, "post_json", None) and getattr(args, "post_form", None):
+            p.error("use either --post-json or --post-form, not both")
 
     print_header()
+    for tag, msg in cfg_msgs:
+        log("  [%s] %s" % (tag, msg))
 
     if getattr(args, "proxy", None):
         set_proxy(args.proxy)
