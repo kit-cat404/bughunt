@@ -41,6 +41,9 @@ What it does differently:
   and matches dangling-provider fingerprints.
 - **Pipe-friendly output** — `--json` streams NDJSON findings on stdout (logs go to stderr)
   and `--quiet` drops banners/summary so `bh.py ... --json --quiet | jq` is clean.
+- **Authenticated testing** — `-H 'Name: value'` (repeatable), `-b 'cookie=value'` and
+  `--user-agent` attach per-session credentials. They are sent **only to the target host(s)**
+  and never to archive/DoH third parties, and values are never written to logs or output files.
 - **Cumulative report** — run `recon`, then `urls`, then `dirs` into the same output dir and
   every section lands in one `report.md`.
 - **Readable terminal UI** — colored header, boxed section banners, TTY-only progress bar and
@@ -74,7 +77,7 @@ python bh.py recon -d target.com
 | `fuzz`    | Parameter fuzzer: raw XSS reflection, SQL error strings, open redirect, path traversal + `Host` / `X-Forwarded-Host` injection probes |
 | `cors`    | CORS check: arbitrary-origin reflection, `null` origin, wildcard, credentialed preflight |
 | `takeover`| Subdomain takeover: DoH CNAME chain + provider fingerprint + dangling-DNS detection |
-| `all`     | `recon` + `urls` + `secrets` in one pass |
+| `all`     | `recon` + `urls` + `secrets` in one pass; add `--active` to chain `takeover` + `cors` + `fuzz` |
 
 ## Usage
 
@@ -120,16 +123,45 @@ python bh.py takeover -d target.com
 # 11. NDJSON for jq / CI (logs stay on stderr)
 python bh.py fuzz -d target.com --json --quiet | jq -c 'select(.severity=="high")'
 
-# 12. Through Burp / mitmproxy
+# 12. Authenticated testing (Bearer token / cookie / custom UA)
+python bh.py fuzz -d target.com -H "Authorization: Bearer $TOKEN"
+python bh.py cors  -u https://target.com/api/me -b "session=$SESSION"
+python bh.py dirs  -u https://target.com -H "Authorization: Bearer $TOKEN" \
+  -H "X-Custom: value" --user-agent "MyAgent/1.0"
+
+# 13. One-shot pipeline including active checks (heavier: fuzz + cors + takeover)
+python bh.py all -d target.com --active --max-urls 15 --max-params 8
+
+# 14. Through Burp / mitmproxy
 python bh.py recon -d target.com --proxy http://127.0.0.1:8080
 
-# 13. Tuning
+# 15. Tuning
 python bh.py recon -d target.com --threads 40 --timeout 8
 
-# 14. Color control
+# 16. Color control
 python bh.py recon -d target.com --color always   # force ANSI even when piped
 python bh.py recon -d target.com --color never    # plain text, no escapes
 ```
+
+## Authenticated testing
+
+Every command accepts:
+
+- **`-H "Name: value"`** — extra request header, repeatable (`Authorization`, `X-API-Key`,
+  custom cookies, etc.). `Name=value` also parses. Invalid names / CR-LF values are rejected.
+- **`-b "cookie=value"`** — Cookie value; multiple `-H "Cookie: ..."` and `-b` are merged into
+  one `Cookie` header with `; `.
+- **`--user-agent "..."`** — override the User-Agent for target requests.
+
+Safety properties:
+
+- Credentials are attached **only** to requests whose host is in scope: the `-d` domain and
+  its subdomains, or the exact host of `-u`. Third-party calls (crt.sh, Wayback, CommonCrawl,
+  OTX, urlscan, Cloudflare/Google DoH) never receive them.
+- Header/cookie values are **never** printed (only a count + yes/no summary) and never written
+  into `report.md` or `*.json`.
+- Explicit per-request headers used internally (e.g. CORS `Origin`, host-header probes) still
+  override defaults where needed.
 
 ## Terminal output
 
@@ -289,6 +321,8 @@ fingerprint in the response body. Verdicts: `confirmed` (fingerprint match), `da
   credentialed cross-origin read to be high impact.
 - `takeover` only checks CNAME-based candidates; NS/MX delegation and wildcard DNS
   takeovers are out of scope.
+- `--active` on `all` chains `takeover` → `cors` → `fuzz` after `recon`/`urls`/`secrets`; it
+  sends active probes, so use it only on assets inside your written scope.
 - ANSI colors are opt-in via a TTY or `--color always`; piped output stays plain and safe
   to log.
 
@@ -302,8 +336,9 @@ fingerprint in the response body. Verdicts: `confirmed` (fingerprint match), `da
 - [x] Subdomain takeover detector (dangling CNAME fingerprints) — v1.3
 - [x] `--json` NDJSON output for piping — v1.3
 - [x] `--quiet` mode — v1.3
-- [ ] Persistent config file / custom headers / auth cookies
-- [ ] `all` including fuzz/cors/takeover pass
+- [x] Custom headers / cookies / user-agent + `all --active` — v1.3
+- [ ] Persistent config file / profiles
+- [ ] POST/JSON body fuzzing with explicit opt-in
 
 ## Legal
 

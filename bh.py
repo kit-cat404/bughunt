@@ -68,6 +68,92 @@ OPENER = None
 OPENER_NOREDIRECT = None
 PROXY = None
 
+# Extra request headers (auth/cookie/UA). Applied ONLY to in-scope target hosts,
+# never to third-party archive/DoH endpoints.
+DEFAULT_HEADERS = {}
+CUSTOM_UA = None
+SCOPE = {"domain": "", "host": ""}
+
+
+def parse_header_arg(raw):
+    """Parse 'Name: value' (or 'Name=value') -> (name, value) or None if invalid."""
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    if ":" in raw:
+        name, value = raw.split(":", 1)
+    elif "=" in raw:
+        name, value = raw.split("=", 1)
+    else:
+        return None
+    name, value = name.strip(), value.strip()
+    if not re.match(r"^[A-Za-z0-9\-_]+$", name):
+        return None
+    if "\r" in value or "\n" in value:
+        return None
+    return name, value
+
+
+def set_custom_headers(header_args=None, cookie=None, user_agent=None):
+    """Configure -H / -b / --user-agent. Returns number of invalid -H args."""
+    global DEFAULT_HEADERS, CUSTOM_UA
+    DEFAULT_HEADERS = {}
+    CUSTOM_UA = (user_agent or "").strip() or None
+    cookie_parts = []
+    invalid = 0
+    for raw in header_args or []:
+        parsed = parse_header_arg(raw)
+        if not parsed:
+            invalid += 1
+            continue
+        name, value = parsed
+        lname = name.lower()
+        if lname == "user-agent":
+            CUSTOM_UA = value or None
+            continue
+        if lname == "cookie":
+            if value:
+                cookie_parts.append(value.rstrip("; "))
+            continue
+        existing = next((k for k in DEFAULT_HEADERS if k.lower() == lname), None)
+        if existing:
+            DEFAULT_HEADERS[existing] = value
+        else:
+            DEFAULT_HEADERS[name] = value
+    if cookie:
+        cookie_parts.append(cookie.rstrip("; "))
+    merged = "; ".join(p for p in cookie_parts if p)
+    if merged:
+        DEFAULT_HEADERS["Cookie"] = merged
+    return invalid
+
+
+def set_scope(domain=None, url=None):
+    """Restrict custom headers/UA to target host(s); third-party APIs never see them."""
+    SCOPE["domain"] = norm_host(domain) if domain else ""
+    SCOPE["host"] = ""
+    if url:
+        try:
+            SCOPE["host"] = (urllib.parse.urlparse(url).hostname or "").lower()
+        except Exception:
+            SCOPE["host"] = ""
+
+
+def _headers_apply(url):
+    if not (DEFAULT_HEADERS or CUSTOM_UA):
+        return False
+    if not SCOPE["domain"] and not SCOPE["host"]:
+        return True
+    try:
+        h = (urllib.parse.urlparse(url).hostname or "").lower()
+    except Exception:
+        return False
+    if SCOPE["domain"] and is_sub_of(h, SCOPE["domain"]):
+        return True
+    if SCOPE["host"] and h == SCOPE["host"]:
+        return True
+    return False
+
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -103,10 +189,15 @@ def http(url, method="GET", timeout=15, headers=None, data=None, maxbody=MAXBODY
     """
     opener = OPENER if follow_redirects else OPENER_NOREDIRECT
     req = urllib.request.Request(url, method=method, data=data)
-    req.add_header("User-Agent", random.choice(UA_POOL))
+    custom = _headers_apply(url)
+    ua = CUSTOM_UA if (custom and CUSTOM_UA) else random.choice(UA_POOL)
+    req.add_header("User-Agent", ua)
     req.add_header("Accept", "*/*")
     req.add_header("Accept-Encoding", "identity")
     req.add_header("Connection", "close")
+    if custom:
+        for k, v in DEFAULT_HEADERS.items():
+            req.add_header(k, v)
     if headers:
         for k, v in headers.items():
             req.add_header(k, v)
@@ -2250,16 +2341,40 @@ def cmd_all(args):
     d["js_hits"] = s.get("js_hits", [])
     d["js_files"] = s.get("js_files", d.get("js_files", []))
     outdir = args.out or os.path.join("bh_out", norm_host(args.domain))
+    active = bool(getattr(args, "active", False))
+    if active:
+        ns = argparse.Namespace(**vars(args))
+        ns.url = None
+        ns.max_urls = getattr(args, "max_urls", 10)
+        ns.max_params = getattr(args, "max_params", 8)
+        ns.no_host_header = getattr(args, "no_host_header", False)
+        cmd_takeover(ns)
+        cmd_cors(ns)
+        cmd_fuzz(ns)
+        d = load_previous(outdir)
+        d["domain"] = norm_host(args.domain)
     rp = write_report(outdir, norm_host(args.domain), d)
     hosts_live = [h for h in (d.get("hosts") or []) if h.get("status")]
     secrethits = sum(len(r.get("secrets") or []) for r in (d.get("js_hits") or []) if isinstance(r, dict))
-    summary_box("FULL PIPELINE COMPLETE", [
+    rows = [
         ("live hosts", len(hosts_live), GREEN if hosts_live else YELLOW),
         ("urls", len(d.get("urls") or [])),
         ("js files", len(d.get("js_files") or [])),
         ("secret hits", secrethits, BRED if secrethits else GREEN),
-        ("report", rp),
-    ])
+    ]
+    if active:
+        fuzz_hi = len([f for f in (d.get("fuzz") or [])
+                       if f.get("severity") in ("high", "medium")])
+        cors_hi = sum(1 for c in (d.get("cors") or []) if isinstance(c, dict)
+                      for f in (c.get("findings") or [])
+                      if f.get("severity") in ("high", "medium"))
+        take_hi = len([t for t in (d.get("takeover") or [])
+                       if t.get("verdict") in ("confirmed", "dangling-dns")])
+        rows.append(("active hits", "fuzz %d | cors %d | takeover %d"
+                     % (fuzz_hi, cors_hi, take_hi),
+                     BRED if (fuzz_hi or cors_hi or take_hi) else GREEN))
+    rows.append(("report", rp))
+    summary_box("FULL PIPELINE COMPLETE", rows)
     return d
 
 
@@ -2282,7 +2397,10 @@ examples:
   python bh.py cors     -u https://example.com/api/profile
   python bh.py takeover -d example.com
   python bh.py all      -d example.com -o ./out_example
+  python bh.py all      -d example.com --active
   python bh.py fuzz     -d example.com --json --quiet | jq -c .
+  python bh.py dirs     -u https://example.com -H "Authorization: Bearer TOKEN"
+  python bh.py cors     -u https://example.com/api/me -b "session=abc"
         """,
     )
     p.add_argument("-v", "--version", action="version", version="bh.py " + VERSION)
@@ -2303,6 +2421,10 @@ examples:
                         help="emit NDJSON findings on stdout (logs go to stderr)")
         sp.add_argument("--quiet", action="store_true",
                         help="suppress banners/summary/info lines, keep findings")
+        sp.add_argument("-H", "--header", action="append", default=[], metavar="'Name: value'",
+                        help="extra request header, repeatable; sent ONLY to target host(s)")
+        sp.add_argument("-b", "--cookie", help="Cookie value for authenticated testing (target host only)")
+        sp.add_argument("--user-agent", help="override User-Agent for target host only")
 
     sp = sub.add_parser("recon", help="subdomain enum + live probe + tech")
     common(sp)
@@ -2338,10 +2460,16 @@ examples:
     sp = sub.add_parser("takeover", help="subdomain takeover detector (CNAME + fingerprints)")
     common(sp)
 
-    sp = sub.add_parser("all", help="recon + urls + secrets")
+    sp = sub.add_parser("all", help="recon + urls + secrets (+ active checks with --active)")
     common(sp)
     sp.add_argument("--limit", type=int, default=5000)
     sp.add_argument("--max-js", type=int, default=150)
+    sp.add_argument("--active", action="store_true",
+                    help="also run takeover + cors + fuzz after recon/urls/secrets")
+    sp.add_argument("--max-urls", type=int, default=10,
+                    help="max URLs for cors/fuzz when --active (default 10)")
+    sp.add_argument("--max-params", type=int, default=8,
+                    help="max params per URL for fuzz when --active (default 8)")
 
     return p
 
@@ -2358,6 +2486,10 @@ def main():
     QUIET = bool(getattr(args, "quiet", False))
     JSON_MODE = bool(getattr(args, "json", False))
     init_ui("never" if (QUIET or JSON_MODE) else getattr(args, "color", "auto"))
+    set_scope(getattr(args, "domain", None), getattr(args, "url", None))
+    invalid_headers = set_custom_headers(getattr(args, "header", None),
+                                         getattr(args, "cookie", None),
+                                         getattr(args, "user_agent", None))
 
     if args.cmd in ("recon", "urls", "secrets", "all", "fuzz", "cors", "takeover") \
             and not args.domain and not args.url:
@@ -2370,6 +2502,16 @@ def main():
     if getattr(args, "proxy", None):
         set_proxy(args.proxy)
         log("  [*] proxy: %s" % args.proxy)
+    if invalid_headers:
+        log("  [!] %d invalid -H argument(s) ignored (expected 'Name: value')" % invalid_headers)
+    hdr_args = getattr(args, "header", None) or []
+    cookie_arg = getattr(args, "cookie", None)
+    ua_arg = getattr(args, "user_agent", None)
+    if hdr_args or cookie_arg or ua_arg:
+        log("  [*] custom request options: %d header(s), cookie=%s, user-agent=%s "
+            "(target host only; values hidden)"
+            % (len(hdr_args), "yes" if cookie_arg else "no",
+               "custom" if ua_arg else "default"))
 
     t0 = time.time()
     try:

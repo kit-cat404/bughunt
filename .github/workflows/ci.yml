@@ -111,5 +111,27 @@ jobs:
           assert bh.provider_for(["bucket.s3.amazonaws.com"])[0] == "AWS S3"
           assert bh.provider_for(["example.com"])[0] is None
 
+          # v1.3: custom header parsing + scope isolation
+          assert bh.parse_header_arg("Authorization: Bearer abc") == ("Authorization", "Bearer abc")
+          assert bh.parse_header_arg("X-Key=abc") == ("X-Key", "abc")
+          assert bh.parse_header_arg("Broken") is None
+          assert bh.parse_header_arg("Bad Name: x") is None
+          assert bh.parse_header_arg("X-Test: a" + chr(13) + chr(10) + "Injected: 1") is None
+
+          inv = bh.set_custom_headers(["Authorization: Bearer t", "Cookie: a=1"], "b=2", "bhUA/1.0")
+          assert inv == 0
+          assert bh.DEFAULT_HEADERS["Authorization"] == "Bearer t"
+          assert bh.DEFAULT_HEADERS["Cookie"] == "a=1; b=2"
+          assert bh.CUSTOM_UA == "bhUA/1.0"
+          bh.set_scope("example.com", None)
+          assert bh._headers_apply("https://api.example.com/x")
+          assert not bh._headers_apply("https://crt.sh/?q=x")
+          assert not bh._headers_apply("https://example.com.evil.tld/")
+          bh.set_scope(None, "https://app.example.com/x")
+          assert bh._headers_apply("https://app.example.com/y")
+          assert not bh._headers_apply("https://dns.google/resolve")
+          bh.set_scope(None, None)
+          bh.set_custom_headers([], None, None)
+
           print("offline logic tests passed")
           PY
