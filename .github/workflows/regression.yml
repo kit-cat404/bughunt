@@ -1,0 +1,109 @@
+name: Regression Monitor
+
+# Scheduled regression hunting for a target you are authorized to test.
+#
+# Configure once:
+#   Repository variable  BH_TARGET_DOMAIN   e.g. example.com
+#   Optional variable    BH_TARGET_MODE     full | recon | active   (default: full)
+#
+# Each run appends a cycle to the cached bh_runs/ directory, diffs it against the
+# previous state, writes bh_runs/history/history.{md,json}, and exits 2 when new
+# medium/high/critical findings appear (so the job goes red and you get notified).
+# The baseline-seeding cycle never fails the job.
+
+on:
+  schedule:
+    # daily at 06:00 UTC — change or remove after configuring BH_TARGET_DOMAIN
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+    inputs:
+      domain:
+        description: "Target domain (defaults to repository variable BH_TARGET_DOMAIN)"
+        required: false
+        default: ""
+      mode:
+        description: "full = recon+urls+secrets+active+params, recon = passive only, active = active checks on cached runs"
+        type: choice
+        default: full
+        options:
+          - full
+          - recon
+          - active
+      fail_on_new:
+        description: "Fail (exit 2) when new medium/high/critical findings appear"
+        type: boolean
+        default: true
+
+jobs:
+  monitor:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Resolve target and mode
+        id: target
+        env:
+          INPUT_DOMAIN: ${{ inputs.domain }}
+          VAR_DOMAIN: ${{ vars.BH_TARGET_DOMAIN }}
+          INPUT_MODE: ${{ inputs.mode }}
+          VAR_MODE: ${{ vars.BH_TARGET_MODE }}
+        run: |
+          set -euo pipefail
+          DOMAIN="${INPUT_DOMAIN:-${VAR_DOMAIN}}"
+          MODE="${INPUT_MODE:-${VAR_MODE:-full}}"
+          echo "domain=${DOMAIN}" >> "$GITHUB_OUTPUT"
+          echo "mode=${MODE}" >> "$GITHUB_OUTPUT"
+          if [ -z "${DOMAIN}" ]; then
+            echo "::notice::No target configured. Set repository variable BH_TARGET_DOMAIN (or pass the domain input) to enable the scheduled monitor."
+          fi
+
+      - name: Restore run history
+        if: steps.target.outputs.domain != ''
+        uses: actions/cache/restore@v6
+        with:
+          path: bh_runs
+          key: bh-runs-${{ steps.target.outputs.domain }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            bh-runs-${{ steps.target.outputs.domain }}-
+
+      - name: Run monitor cycle
+        if: steps.target.outputs.domain != ''
+        env:
+          BH_DOMAIN: ${{ steps.target.outputs.domain }}
+          BH_MODE: ${{ steps.target.outputs.mode }}
+          INPUT_FAIL_ON_NEW: ${{ inputs.fail_on_new }}
+        run: |
+          set -euo pipefail
+          ARGS=""
+          case "${BH_MODE}" in
+            recon) ARGS="--modules recon,urls,secrets" ;;
+            active) ARGS="--modules takeover,cors,fuzz,graphql,params" ;;
+            full) ARGS="--params" ;;
+            *) echo "::error::Unknown BH_TARGET_MODE: ${BH_MODE}"; exit 2 ;;
+          esac
+          FAIL_FLAG=""
+          if [ "${INPUT_FAIL_ON_NEW}" != "false" ]; then FAIL_FLAG="--fail-on-new"; fi
+          python bh.py watch -d "${BH_DOMAIN}" --root ./bh_runs --color never ${ARGS} ${FAIL_FLAG}
+
+      - name: Save run history
+        if: always() && steps.target.outputs.domain != ''
+        uses: actions/cache/save@v6
+        with:
+          path: bh_runs
+          key: bh-runs-${{ steps.target.outputs.domain }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload monitor reports
+        if: always() && steps.target.outputs.domain != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: bh-monitor-${{ github.run_id }}
+          path: bh_runs
+          if-no-files-found: ignore
+          retention-days: 30

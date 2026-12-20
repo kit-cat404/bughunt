@@ -10,7 +10,7 @@ passive subdomain enum → DNS resolve → live probe → tech fingerprint
       → security header audit → URL harvest (archive + live HTML)
       → parameter/file triage → JS secret hunt
       → param fuzz / hidden params / CORS / takeover / GraphQL
-      → report → diff vs baseline → multi-run history
+      → report → diff vs baseline → multi-run history → scheduled watch
 ```
 
 ## Why another recon tool?
@@ -65,6 +65,10 @@ What it does differently:
 - **Multi-run history** — `bh.py history --root ./bh_runs` (or `--runs a b c`) builds a timeline
   across runs: new/resolved findings per run, findings still open with first-seen run and age,
   skipped modules carried over instead of falsely resolved, `history.md` + `history.json`.
+- **Continuous monitoring** — `bh.py watch -d target.com --root ./bh_runs` runs pipeline cycles
+  into timestamped run dirs, diffs each cycle against the accumulated state, writes the history
+  report automatically, and `--fail-on-new` exits 2 on new medium/high/critical findings. The
+  baseline-seeding cycle never fails. A scheduled GitHub Actions workflow is included.
 - **Cumulative report** — run `recon`, then `urls`, then `dirs` into the same output dir and
   every section lands in one `report.md`.
 - **Readable terminal UI** — colored header, boxed section banners, TTY-only progress bar and
@@ -102,6 +106,7 @@ python bh.py recon -d target.com
 | `params`  | Hidden query-parameter discovery: baseline ×2 vs random-param controls, builtin/`-w` names, raw-XSS follow-up, `--probe` full probes on accepted params |
 | `diff`    | Retest mode: compare two output dirs, list new/resolved findings, write `diff.md` + `diff.json`; `--fail-on-new` exits 2 |
 | `history` | Multi-run timeline from run dirs (`--runs` or `--root`): new/resolved per run, open findings with first-seen/age, `history.md` + `history.json` |
+| `watch`   | Monitor cycles into `ROOT/run-<timestamp>`: full/selected modules per cycle, diff vs accumulated state, auto history, `--fail-on-new` exits 2 |
 | `config`  | Show resolved config/profile (secrets redacted), print path, or write an example `--init` |
 | `all`     | `recon` + `urls` + `secrets` in one pass; add `--active` to chain `takeover` + `cors` + `fuzz` + `graphql` |
 
@@ -192,6 +197,14 @@ python bh.py history --root ./bh_runs
 python bh.py history --runs ./run1 ./run2 ./run3 --only fuzz,params,graphql
 python bh.py history --root ./bh_runs --json --quiet | jq -c 'select(.event=="history_summary")'
 python bh.py history --root ./bh_runs --only fuzz,params,graphql
+
+# 13f. Continuous monitoring / scheduled regression cycles
+python bh.py watch -d target.com --root ./bh_runs                 # one full cycle
+python bh.py watch -d target.com --root ./bh_runs --params        # full cycle + hidden params
+python bh.py watch -d target.com --root ./bh_runs --modules takeover,cors,fuzz,graphql,params
+python bh.py watch -d target.com --root ./bh_runs --iterations 6 --interval 3600
+python bh.py watch -u https://target.com/api/me --root ./bh_runs --modules params,fuzz,cors,graphql
+python bh.py watch -d target.com --root ./bh_runs --fail-on-new   # exit 2 on new med/high
 
 # 14. Through Burp / mitmproxy
 python bh.py recon -d target.com --proxy http://127.0.0.1:8080
@@ -402,6 +415,64 @@ across them.
 - `--runs`/`--root` is required; missing run dirs warn but don't crash (an empty run is counted
   with zero findings).
 
+## Continuous monitoring (`watch`)
+
+```bash
+# one full cycle (recon → urls → secrets → takeover → cors → fuzz → graphql)
+python bh.py watch -d target.com --root ./bh_runs
+
+# include hidden-param discovery, then monitor hourly for 6 cycles
+python bh.py watch -d target.com --root ./bh_runs --params --iterations 6 --interval 3600
+
+# active-only cycle on cached runs (fast; needs a previous run or --seed)
+python bh.py watch -d target.com --root ./bh_runs --modules takeover,cors,fuzz,graphql,params
+
+# monitor one endpoint (URL mode: cors,fuzz,graphql,params)
+python bh.py watch -u https://target.com/api/me --root ./bh_runs --modules params,fuzz,cors
+
+# CI / cron: exit 2 when a new medium/high/critical finding appears
+python bh.py watch -d target.com --root ./bh_runs --fail-on-new --color never
+```
+
+`watch` is the automation layer on top of `diff` + `history`:
+
+- **Cycles** — each cycle writes `ROOT/run-<timestamp>/` and runs the selected modules into it.
+  `--iterations N` (default 1, `0` = until Ctrl+C) and `--interval SECONDS` control the loop.
+- **Module selection** — `--modules recon,urls,secrets,takeover,cors,fuzz,graphql,params`
+  (canonical order is always used). Defaults: domain mode = full pipeline without `params`
+  (add `--params`), URL mode (`-u`) = `cors,fuzz,graphql,params`. Domain-only modules
+  (`recon`, `urls`, `secrets`, `takeover`) are rejected with `-u`.
+- **Cache seeding** — when a cycle skips `recon`/`urls`, `hosts.json`/`urls.json` are copied from
+  `--seed DIR` or the newest previous run dir that has them, so active-only cycles work across
+  invocations. The seeded files also stay inside the cycle dir, so the next cycle can seed again.
+- **Per-cycle diff** — the cycle's findings are compared against the accumulated open state of all
+  previous runs (module-aware, same keys as `diff`/`history`). New/resolved items are logged and
+  emitted as `event: "diff"` with a `cycle` field, followed by `event: "watch_cycle"`.
+- **Baseline safety** — when `ROOT` has no previous runs, the first cycle only seeds the baseline:
+  findings are recorded in the cycle/history but not treated as regressions, so a fresh CI cache
+  never fails on its first run.
+- **Regression stop** — with `--fail-on-new`, the loop stops at the first cycle that finds new
+  medium/high/critical findings and exits **2** (CI-friendly). Info/low additions don't fail.
+- **History** — after the loop, `ROOT/history/history.md` + `history.json` are written from all run
+  dirs (`--no-history` skips this). The `history` command can read the same root later.
+- **NDJSON** — `--json` streams module findings, per-cycle `diff` events, `watch_cycle`, and the
+  history records on stdout; human logs go to stderr. `--quiet` keeps `[+]`/`[!]` lines only.
+
+### Scheduled regression in GitHub Actions
+
+`.github/workflows/regression.yml` runs one `watch` cycle on a schedule and persists the run
+history between jobs with `actions/cache`:
+
+1. Set repository variable `BH_TARGET_DOMAIN` (Settings → Secrets and variables → Actions →
+   Variables) to a domain you are authorized to test. Optionally set `BH_TARGET_MODE` to
+   `full` (default), `recon`, or `active`.
+2. The workflow restores `bh_runs/`, runs the cycle with `--fail-on-new`, saves the cache and
+   uploads `bh_runs/` as an artifact. New medium/high findings turn the job red.
+3. Trigger manually with **Run workflow** (custom domain/mode/fail-on-new) or let the daily
+   `06:00 UTC` schedule run. With no target configured, the job exits green with a notice.
+   Add auth headers by extending the `Run monitor cycle` step (e.g. `-H "Authorization: ..."`
+   from a repository secret) if the target requires a session.
+
 ## Terminal output
 
 `bh.py` renders a colored header, boxed section banners, a live progress bar and a summary
@@ -424,7 +495,7 @@ box at the end of every command.
 
 ```
   ────────────────────────────────────────────────────────────────
-  ◆ bh.py v1.6  · Bug Hunter Lite  · zero-dep recon
+  ◆ bh.py v1.7  · Bug Hunter Lite  · zero-dep recon
   ────────────────────────────────────────────────────────────────
 
   ╭────────────────────────────────────────────────────────────────╮
@@ -473,6 +544,8 @@ bh_out/<domain>/
 
 `diff` writes `diff.md` and `diff.json` to `-o DIR` (default `<new>/diff/`).
 `history` writes `history.md` and `history.json` to `-o DIR` (default `bh_out/history/`).
+`watch` writes each cycle to `ROOT/run-<timestamp>/` and the trend report to
+`ROOT/history/history.md` + `history.json`.
 
 `report.md` contains: summary table, live hosts table, missing security headers, resolving-
 but-dead hosts, parameterized URLs, sensitive files, JS secrets/endpoints, directory brute
@@ -585,6 +658,14 @@ run it records new/resolved/unchanged/open counts and which modules were skipped
 modules keep their prior state. Currently open findings carry `first_seen`, `last_seen`,
 `age_runs` and `runs_present`. No requests are made to the target.
 
+**Watch** (`watch`) — runs the selected module pipeline into a new timestamped run directory,
+seeds `hosts.json`/`urls.json` from `--seed` or the newest previous run when those modules are
+skipped, then compares the cycle's findings against the accumulated open state with the same
+module-aware key logic as `diff`/`history`. The first cycle on an empty root seeds the baseline
+and is not counted as a regression. `--fail-on-new` stops the loop and exits 2 on new
+medium/high/critical findings. After the loop, the history report is regenerated from all run
+dirs. No extra requests beyond the selected modules' normal behavior.
+
 ## Notes and limits
 
 - TLS verification is disabled on purpose (recon targets often have broken certs). Never
@@ -624,6 +705,11 @@ modules keep their prior state. Currently open findings carry `first_seen`, `las
 - `history` trusts the JSON files in the run directories; deleting a finding from a module file
   counts as resolved. A finding resolved and later re-introduced is counted as new again with a
   fresh `first_seen`.
+- `watch` runs real active checks each cycle — schedule it only for assets inside your written
+  scope, and keep `--interval`/`--max-urls` sane on production targets. `--fail-on-new` is
+  designed for cron/CI; the baseline-seeding cycle is exempt so a fresh cache doesn't go red.
+  Domain-mode active-only cycles need a previous run or `--seed` (otherwise modules fall back to
+  live discovery, which is slower and noisier).
 - Body fuzzing (`--post-json` / `--post-form`) sends state-changing `POST` requests. It is
   opt-in and requires an explicit `-u` endpoint — only use it on endpoints within scope and
   never against production write paths (e.g. create/delete/transfer) unless authorized.
@@ -648,7 +734,8 @@ modules keep their prior state. Currently open findings carry `first_seen`, `las
 - [x] Retest/diff mode (compare two runs and highlight new/resolved findings) — v1.5
 - [x] Hidden parameter discovery (baseline vs random control) — v1.6
 - [x] Multi-run trend tracking / history — v1.6
-- [ ] Scheduled baseline/regression hooks in CI (roadmap)
+- [x] Continuous `watch` monitor + scheduled regression workflow — v1.7
+- [ ] Report export (HTML/PDF) and finding checklist (roadmap)
 
 ## Legal
 

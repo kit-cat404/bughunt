@@ -18,6 +18,7 @@ Modules:
   graphql  : GraphQL endpoint discovery, introspection, IDE/suggestions/batch/query probes
   params   : hidden query-parameter discovery (baseline vs random control, optional probes)
   history  : multi-run trend/timeline of new/resolved findings + open findings first-seen
+  watch    : monitor cycles into a run root, diff each cycle vs previous state, auto history
   diff     : retest mode — compare two output dirs, highlight new & resolved findings
   config   : show / init config file (defaults + profiles), secrets redacted
   all      : recon + urls + secrets in one shot -> report.md
@@ -36,6 +37,7 @@ Usage:
   python bh.py params   -u https://example.com/search --probe
   python bh.py diff     --old ./bh_out_before --new ./bh_out_after
   python bh.py history  --root ./bh_runs
+  python bh.py watch    -d example.com --root ./bh_runs --fail-on-new
   python bh.py config   --init
   python bh.py takeover -d example.com --profile bugcrowd
   python bh.py all      -d example.com --json --quiet | jq
@@ -49,6 +51,7 @@ import json
 import os
 import random
 import re
+import shutil
 import socket
 import ssl
 import sys
@@ -60,7 +63,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
-VERSION = "1.6"
+VERSION = "1.7"
 MAXBODY = 3 * 1024 * 1024
 
 # Runtime output mode (set from CLI before any command runs).
@@ -4168,6 +4171,247 @@ def cmd_history(args):
             "report": md_path, "json": js_path}
 
 
+# ------------------------------------------------------------------- watch
+
+WATCH_MODULES = ("recon", "urls", "secrets", "takeover", "cors", "fuzz", "graphql", "params")
+WATCH_URL_MODULES = ("cors", "fuzz", "graphql", "params")
+
+
+def normalize_watch_modules(spec, url_mode, include_params=False):
+    """Return (modules, error) for the watch command.
+
+    URL mode (`watch -u URL`) only allows URL-capable modules (cors/fuzz/graphql/params).
+    Domain mode defaults to the full pipeline (recon,urls,secrets,takeover,cors,fuzz,graphql),
+    plus params when include_params is set. Explicit `spec` is comma-separated module names.
+    """
+    if spec:
+        raw = [m.strip().lower() for m in str(spec).split(",") if m.strip()]
+        if not raw:
+            return None, "--modules is empty"
+        bad = [m for m in raw if m not in WATCH_MODULES]
+        if bad:
+            return None, "unknown watch module(s): %s (allowed: %s)" % (
+                ", ".join(bad), ", ".join(WATCH_MODULES))
+        sel = [m for m in WATCH_MODULES if m in set(raw)]
+        if url_mode:
+            domain_only = [m for m in sel if m not in WATCH_URL_MODULES]
+            if domain_only:
+                return None, "module(s) require --domain (not valid with watch -u): %s" % (
+                    ", ".join(domain_only))
+        return sel, None
+    if url_mode:
+        return list(WATCH_URL_MODULES), None
+    base = ["recon", "urls", "secrets", "takeover", "cors", "fuzz", "graphql"]
+    if include_params:
+        base.append("params")
+    return base, None
+
+
+def _new_cycle_dir(root):
+    """Create a fresh, natural-sortable cycle directory under root -> (path, name)."""
+    base = "run-" + datetime.now().strftime("%Y%m%d-%H%M%S")
+    path = os.path.join(root, base)
+    n = 2
+    while os.path.exists(path):
+        path = os.path.join(root, "%s-%d" % (base, n))
+        n += 1
+    os.makedirs(path, exist_ok=True)
+    return path, os.path.basename(path)
+
+
+def _watch_find_seed(fname, prev_runs, seed_dir):
+    """Find the newest copy of a cache file (hosts.json/urls.json) for seeding a cycle."""
+    candidates = []
+    if seed_dir:
+        candidates.append(seed_dir)
+    candidates.extend(reversed(prev_runs))
+    for d in candidates:
+        p = os.path.join(d, fname)
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def _watch_cycle_args(args, cycle_dir):
+    """Clone watch args into a full args namespace usable by the module cmd_* functions."""
+    ns = argparse.Namespace(**vars(args))
+    ns.out = cycle_dir
+    ns.url = None
+    ns.limit = 5000
+    ns.max_js = 150
+    ns.max_urls = getattr(args, "max_urls", None) or 10
+    ns.max_params = getattr(args, "max_params", None) or 8
+    ns.max_probes = getattr(args, "max_probes", 5)
+    ns.no_query_probe = bool(getattr(args, "no_query_probe", False))
+    ns.no_host_header = bool(getattr(args, "no_host_header", False))
+    ns.post_json = None
+    ns.post_form = None
+    ns.wordlist = getattr(args, "wordlist", None)
+    ns.max_words = getattr(args, "max_words", 0) or 0
+    ns.probe = bool(getattr(args, "probe", False))
+    ns.max_fuzz = getattr(args, "max_fuzz", 5)
+    ns.ext = None
+    return ns
+
+
+def cmd_watch(args):
+    url = getattr(args, "url", None)
+    domain = norm_host(args.domain) if getattr(args, "domain", None) else None
+    url_mode = bool(url)
+    root = args.root
+    os.makedirs(root, exist_ok=True)
+    mods, err = normalize_watch_modules(getattr(args, "modules", None), url_mode,
+                                        bool(getattr(args, "params", False)))
+    if err:
+        log("  [!] %s" % err)
+        return {"cycles": [], "root": root,
+                "summary": {"cycles": 0, "new": 0, "new_high_medium": 0, "resolved": 0,
+                            "latest_open": 0, "open_high_medium": 0}}
+    iterations = getattr(args, "iterations", 1)
+    if iterations is None:
+        iterations = 1
+    iterations = max(0, int(iterations))
+    interval = getattr(args, "interval", 0.0) or 0.0
+    seed_dir = getattr(args, "seed", None)
+    if seed_dir and not os.path.isdir(seed_dir):
+        log("  [!] seed dir not found: %s" % seed_dir)
+    fail_on_new = bool(getattr(args, "fail_on_new", False))
+
+    banner("WATCH: %s" % (url if url_mode else domain))
+    log("  [*] root: %s | modules: %s | iterations: %s | interval: %.1fs"
+        % (root, ",".join(mods), "infinite" if iterations == 0 else iterations, interval))
+
+    cmds = {"recon": cmd_recon, "urls": cmd_urls, "secrets": cmd_secrets,
+            "takeover": cmd_takeover, "cors": cmd_cors, "fuzz": cmd_fuzz,
+            "graphql": cmd_graphql, "params": cmd_params}
+    cycles = []
+    total_new = total_nhm = total_resolved = 0
+    cyc = 0
+    while True:
+        cyc += 1
+        prev_runs = discover_run_dirs(root)
+        baseline_seed = not prev_runs
+        prev_open, prev_mods = [], set()
+        if prev_runs:
+            hist_prev = compute_history(prev_runs)
+            prev_open = hist_prev["open_findings"]
+            for pd in prev_runs:
+                _rr, pmods = collect_outdir_findings(pd)
+                prev_mods |= set(pmods)
+
+        cycle_dir, cycle_name = _new_cycle_dir(root)
+        seeded = []
+        for fname, writer in (("hosts.json", "recon"), ("urls.json", "urls")):
+            if writer in mods:
+                continue
+            src = _watch_find_seed(fname, prev_runs, seed_dir)
+            if src:
+                try:
+                    shutil.copyfile(src, os.path.join(cycle_dir, fname))
+                    seeded.append("%s<-%s" % (fname, os.path.basename(os.path.dirname(src)) or "."))
+                except Exception as e:
+                    log("  [-] seed %s failed: %s" % (fname, e))
+        log("  [*] cycle %d -> %s%s" % (
+            cyc, cycle_dir, (" | seeded " + ", ".join(seeded)) if seeded else ""))
+
+        cycle_args = _watch_cycle_args(args, cycle_dir)
+        for m in mods:
+            cycle_args.url = url if url_mode else None
+            try:
+                cmds[m](cycle_args)
+            except KeyboardInterrupt:
+                raise
+            except Exception as e:
+                log("  [-] module %s failed: %s" % (m, e))
+
+        cur_recs, cur_mods = collect_outdir_findings(cycle_dir)
+        if baseline_seed:
+            delta = {"new": 0, "new_high_medium": 0, "resolved": 0, "unchanged": 0}
+            open_n = len(cur_recs)
+            log("  [*] baseline cycle: %d finding(s) recorded (not treated as regressions)"
+                % len(cur_recs))
+        else:
+            dd = compute_diff(prev_open, cur_recs, prev_mods, cur_mods)
+            s = dd["summary"]
+            delta = {"new": s["new"], "new_high_medium": s["new_high_medium"],
+                     "resolved": s["resolved"], "unchanged": s["unchanged"]}
+            for change, rows in (("new", dd["new_findings"]),
+                                 ("resolved", dd["resolved_findings"])):
+                for r in rows:
+                    rec = {"event": "diff", "change": change, "cycle": cycle_name}
+                    for k in DIFF_FIELD_KEYS:
+                        rec[k] = r.get(k)
+                    emit(rec)
+                    log("  [%s] %-7s %-6s %-8s %-30s %s%s | %s" % (
+                        "!" if (change == "new" and _sev_rank(r["severity"]) <= 2) else "+",
+                        "NEW" if change == "new" else "FIXED",
+                        str(r["severity"]).upper(), r["module"], r["type"], r["url"],
+                        (" param=%s" % r["param"]) if r.get("param") else "",
+                        r["evidence"][:100]))
+            prev_keys = {r["key"] for r in prev_open}
+            new_keys = {r["key"] for r in dd["new_findings"]}
+            res_keys = {r["key"] for r in dd["resolved_findings"]}
+            open_n = len((prev_keys - res_keys) | new_keys)
+
+        entry = {"cycle": cyc, "run": cycle_name, "path": cycle_dir,
+                 "modules": sorted(cur_mods), "baseline": baseline_seed,
+                 "new": delta["new"], "new_high_medium": delta["new_high_medium"],
+                 "resolved": delta["resolved"], "unchanged": delta["unchanged"],
+                 "open": open_n}
+        cycles.append(entry)
+        emit({"event": "watch_cycle", "module": "watch", "cycle": cyc,
+              "run": cycle_name, "path": cycle_dir, "modules": sorted(cur_mods),
+              "baseline": baseline_seed, "new": delta["new"],
+              "new_high_medium": delta["new_high_medium"],
+              "resolved": delta["resolved"], "unchanged": delta["unchanged"],
+              "open": open_n})
+        log("  [*] cycle %d %s: new=%d (med/high %d) resolved=%d unchanged=%d open=%d"
+            % (cyc, cycle_name, delta["new"], delta["new_high_medium"],
+               delta["resolved"], delta["unchanged"], open_n))
+        total_new += delta["new"]
+        total_nhm += delta["new_high_medium"]
+        total_resolved += delta["resolved"]
+        if fail_on_new and delta["new_high_medium"] > 0:
+            log("  [!] regression detected: %d new medium/high finding(s) (--fail-on-new) — stopping"
+                % delta["new_high_medium"])
+            break
+        if iterations and cyc >= iterations:
+            break
+        if interval > 0:
+            log("  [*] next cycle in %.1fs (Ctrl+C to stop)" % interval)
+            time.sleep(interval)
+
+    all_runs = discover_run_dirs(root)
+    hist = compute_history(all_runs)
+    hs = hist["summary"]
+    hist_md = hist_js = None
+    if not getattr(args, "no_history", False):
+        hist_md, hist_js = write_history_report(os.path.join(root, "history"), hist)
+    summary = {
+        "cycles": len(cycles), "new": total_new, "new_high_medium": total_nhm,
+        "resolved": total_resolved, "latest_open": hs["latest_open"],
+        "open_high_medium": hs["open_high_medium"],
+        "history_runs": hs["runs"], "history_new": hs["total_new_events"],
+        "history_resolved": hs["total_resolved_events"],
+    }
+    rows = [
+        ("cycles", len(cycles)),
+        ("new regressions", "%d (%d med/high)" % (total_new, total_nhm),
+         BRED if total_nhm else (YELLOW if total_new else GREEN)),
+        ("resolved", total_resolved, GREEN if total_resolved else ""),
+        ("open findings", hs["latest_open"],
+         BRED if hs["open_high_medium"] else (YELLOW if hs["latest_open"] else GREEN)),
+        ("open med/high", hs["open_high_medium"], BRED if hs["open_high_medium"] else GREEN),
+    ]
+    if hist_md:
+        rows.append(("history", hist_md))
+        rows.append(("json", hist_js))
+    rows.append(("root", root))
+    summary_box("WATCH COMPLETE", rows)
+    return {"cycles": cycles, "summary": summary, "root": root,
+            "history_report": hist_md, "history_json": hist_js}
+
+
 # --------------------------------------------------------------------- cli
 
 def build_parser():
@@ -4193,6 +4437,8 @@ examples:
   python bh.py diff     --old ./out_before --new ./out_after --fail-on-new
   python bh.py history  --root ./bh_runs
   python bh.py history  --runs ./run1 ./run2 ./run3 --json --quiet
+  python bh.py watch    -d example.com --root ./bh_runs --fail-on-new
+  python bh.py watch    -u https://example.com/api/me --root ./bh_runs --modules params,fuzz,cors,graphql
   python bh.py all      -d example.com -o ./out_example
   python bh.py all      -d example.com --active
   python bh.py fuzz     -d example.com --json --quiet | jq -c .
@@ -4323,6 +4569,44 @@ examples:
     sp.add_argument("--config", help="config JSON path (default ~/.bh/config.json or $BH_CONFIG)")
     sp.add_argument("--profile", help="config profile name to apply")
 
+    sp = sub.add_parser("watch", help="monitor: run pipeline cycles into a run root, diff each cycle, auto history")
+    common(sp)
+    sp.add_argument("--root", required=True,
+                    help="run root directory; each cycle writes ROOT/run-<timestamp>")
+    sp.add_argument("--iterations", type=int, default=1,
+                    help="number of cycles (0 = run until interrupted; default 1)")
+    sp.add_argument("--interval", type=float, default=0.0,
+                    help="seconds to wait between cycles (default 0)")
+    sp.add_argument("--modules", metavar="LIST",
+                    help="comma list: recon,urls,secrets,takeover,cors,fuzz,graphql,params "
+                         "(default domain: full pipeline; -u: cors,fuzz,graphql,params)")
+    sp.add_argument("--params", action="store_true",
+                    help="include hidden-param discovery in the default domain pipeline")
+    sp.add_argument("--seed", metavar="DIR",
+                    help="seed hosts.json/urls.json from DIR when a cycle skips recon/urls")
+    sp.add_argument("--max-urls", type=int, default=None,
+                    help="max URLs per module (default/config 10)")
+    sp.add_argument("--max-params", type=int, default=None,
+                    help="max params per URL for fuzz (default/config 8)")
+    sp.add_argument("--max-probes", type=int, default=5,
+                    help="max GraphQL root query fields to probe (default 5)")
+    sp.add_argument("--no-query-probe", action="store_true",
+                    help="skip GraphQL root query field probes")
+    sp.add_argument("--no-host-header", action="store_true",
+                    help="skip Host / X-Forwarded-Host probes in fuzz")
+    sp.add_argument("-w", "--wordlist", help="param-name wordlist for the params module")
+    sp.add_argument("--max-words", type=int, default=0,
+                    help="params module: cap param names per URL (default 0 = all)")
+    sp.add_argument("--probe", action="store_true",
+                    help="params module: full probes on accepted params")
+    sp.add_argument("--max-fuzz", type=int, default=5,
+                    help="params module: max accepted params to fully probe (default 5)")
+    sp.add_argument("--fail-on-new", action="store_true",
+                    help="exit 2 if any cycle detects new medium/high/critical findings "
+                         "(the baseline-seeding cycle is not counted)")
+    sp.add_argument("--no-history", action="store_true",
+                    help="skip writing ROOT/history/history.md + history.json at the end")
+
     sp = sub.add_parser("all", help="recon + urls + secrets (+ active checks with --active)")
     common(sp)
     sp.add_argument("--limit", type=int, default=5000)
@@ -4396,11 +4680,17 @@ def main():
                                          getattr(args, "user_agent", None))
 
     if args.cmd in ("recon", "urls", "secrets", "all", "fuzz", "cors", "takeover",
-                    "graphql", "params") \
+                    "graphql", "params", "watch") \
             and not args.domain and not args.url:
         p.error("--domain or --url required")
     if args.cmd == "history" and not (getattr(args, "runs", None) or getattr(args, "root", None)):
         p.error("history requires --runs DIR [DIR...] or --root DIR")
+    if args.cmd == "watch":
+        _wm, _werr = normalize_watch_modules(getattr(args, "modules", None),
+                                             bool(getattr(args, "url", None)),
+                                             bool(getattr(args, "params", False)))
+        if _werr:
+            p.error(_werr)
     if args.cmd == "dirs" and not args.url:
         p.error("dirs requires --url")
     if args.cmd == "fuzz" and (getattr(args, "post_json", None) or getattr(args, "post_form", None)):
@@ -4433,15 +4723,18 @@ def main():
                   "dirs": cmd_dirs, "fuzz": cmd_fuzz, "cors": cmd_cors,
                   "takeover": cmd_takeover, "graphql": cmd_graphql,
                   "params": cmd_params, "diff": cmd_diff, "history": cmd_history,
-                  "all": cmd_all}[args.cmd](args)
+                  "watch": cmd_watch, "all": cmd_all}[args.cmd](args)
     except KeyboardInterrupt:
         log("\n[!] interrupted")
         sys.exit(130)
     log("\n[*] elapsed: %.1fs" % (time.time() - t0))
-    if args.cmd == "diff" and getattr(args, "fail_on_new", False) and result:
-        if (result.get("summary") or {}).get("new_high_medium", 0) > 0:
-            log("  [!] %d new medium/high finding(s) since baseline (--fail-on-new)"
-                % result["summary"]["new_high_medium"])
+    if args.cmd in ("diff", "watch") and getattr(args, "fail_on_new", False) and result:
+        nhm = (result.get("summary") or {}).get("new_high_medium", 0)
+        if nhm > 0:
+            if args.cmd == "diff":
+                log("  [!] %d new medium/high finding(s) since baseline (--fail-on-new)" % nhm)
+            else:
+                log("  [!] %d new medium/high finding(s) during watch (--fail-on-new)" % nhm)
             sys.exit(2)
 
 

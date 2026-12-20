@@ -38,6 +38,7 @@ jobs:
           python bh.py params -h
           python bh.py diff -h
           python bh.py history -h
+          python bh.py watch -h
           python bh.py config -h
 
       - name: Offline logic test
@@ -286,6 +287,35 @@ jobs:
               assert (og["first_seen"], og["runs_present"], og["last_seen"]) == ("run1", 2, "run3"), og
               ho = bh.compute_history([r1, r2, r3], only="params")
               assert ho["summary"]["latest_open"] == 0 and ho["timeline"][0]["modules"] == [], ho["summary"]
+
+          # v1.7: watch module selection + cycle args
+          wm, werr = bh.normalize_watch_modules(None, False, False)
+          assert werr is None and wm == ["recon", "urls", "secrets", "takeover", "cors", "fuzz", "graphql"], wm
+          wm, werr = bh.normalize_watch_modules(None, False, True)
+          assert wm[-1] == "params" and len(wm) == 8, wm
+          wm, werr = bh.normalize_watch_modules(None, True, False)
+          assert wm == ["cors", "fuzz", "graphql", "params"], wm
+          wm, werr = bh.normalize_watch_modules("params, fuzz,cors", True, False)
+          assert werr is None and wm == ["cors", "fuzz", "params"], wm
+          wm, werr = bh.normalize_watch_modules("nope", True, False)
+          assert wm is None and "unknown" in werr, werr
+          wm, werr = bh.normalize_watch_modules("recon", True, False)
+          assert wm is None and "require --domain" in werr, werr
+          with _tempfile.TemporaryDirectory() as td:
+              d1, n1 = bh._new_cycle_dir(td)
+              d2, n2 = bh._new_cycle_dir(td)
+              assert d1 != d2 and n1.startswith("run-") and _os.path.isdir(d2), (d1, d2)
+              wargs = bh.build_parser().parse_args(
+                  ["watch", "-d", "example.com", "--root", td])
+              ns = bh._watch_cycle_args(wargs, d1)
+              assert ns.out == d1 and ns.url is None and ns.domain == "example.com", vars(ns)
+              assert ns.max_urls == 10 and ns.max_params == 8 and ns.limit == 5000, vars(ns)
+              assert ns.max_js == 150 and ns.max_probes == 5 and ns.max_fuzz == 5, vars(ns)
+              assert ns.post_json is None and ns.post_form is None and ns.ext is None, vars(ns)
+              assert ns.probe is False and ns.max_words == 0 and ns.no_query_probe is False, vars(ns)
+              for attr in ("threads", "timeout", "delay", "color", "json", "quiet",
+                           "header", "cookie", "user_agent", "proxy"):
+                  assert hasattr(ns, attr), attr
 
           print("offline logic tests passed")
           PY
