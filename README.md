@@ -8,7 +8,8 @@
 ```
 passive subdomain enum → DNS resolve → live probe → tech fingerprint
       → security header audit → URL harvest (archive + live HTML)
-      → parameter/file triage → JS secret hunt → report
+      → parameter/file triage → JS secret hunt
+      → param fuzz / CORS / takeover → report
 ```
 
 ## Why another recon tool?
@@ -34,6 +35,12 @@ What it does differently:
   when challenges spike.
 - **Security header audit** — every live host is checked for CSP, X-Frame-Options, nosniff,
   Referrer-Policy, HSTS and Permissions-Policy; missing headers land in the report.
+- **Active checks with proof** — `fuzz` sends unique markers and reports raw XSS reflection,
+  SQL error strings, open redirects and `/etc/passwd` traversal; `cors` proves origin
+  reflection/null-origin/credentials; `takeover` follows the CNAME chain over DNS-over-HTTPS
+  and matches dangling-provider fingerprints.
+- **Pipe-friendly output** — `--json` streams NDJSON findings on stdout (logs go to stderr)
+  and `--quiet` drops banners/summary so `bh.py ... --json --quiet | jq` is clean.
 - **Cumulative report** — run `recon`, then `urls`, then `dirs` into the same output dir and
   every section lands in one `report.md`.
 - **Readable terminal UI** — colored header, boxed section banners, TTY-only progress bar and
@@ -64,6 +71,9 @@ python bh.py recon -d target.com
 | `urls`    | Harvest from Wayback (retry/backoff), CommonCrawl, OTX url_list, urlscan **plus live HTML** (scripts/links/robots/sitemap) → triage params, sensitive files, keywords |
 | `secrets` | Fetch JS bundles (from `urls.json`, live HTML discovery, or archive fallback) → 28 secret patterns + internal endpoint extraction |
 | `dirs`    | Directory brute force with soft-404 detection, WAF/challenge filtering, redirect reporting, adaptive retry and `--delay` throttling |
+| `fuzz`    | Parameter fuzzer: raw XSS reflection, SQL error strings, open redirect, path traversal + `Host` / `X-Forwarded-Host` injection probes |
+| `cors`    | CORS check: arbitrary-origin reflection, `null` origin, wildcard, credentialed preflight |
+| `takeover`| Subdomain takeover: DoH CNAME chain + provider fingerprint + dangling-DNS detection |
 | `all`     | `recon` + `urls` + `secrets` in one pass |
 
 ## Usage
@@ -95,13 +105,28 @@ python bh.py dirs -u https://target.com \
 # 7. Full pipeline into one report
 python bh.py all -d target.com -o ./out_target
 
-# 8. Through Burp / mitmproxy
+# 8. Parameter fuzzing on triaged URLs (reads urls.json)
+python bh.py fuzz -d target.com --max-urls 20 --max-params 10
+
+# 8b. Fuzz a single URL
+python bh.py fuzz -u "https://target.com/search?q=1&redirect=/home"
+
+# 9. CORS check on an API endpoint
+python bh.py cors -u https://target.com/api/profile
+
+# 10. Subdomain takeover check (all hosts from hosts.json)
+python bh.py takeover -d target.com
+
+# 11. NDJSON for jq / CI (logs stay on stderr)
+python bh.py fuzz -d target.com --json --quiet | jq -c 'select(.severity=="high")'
+
+# 12. Through Burp / mitmproxy
 python bh.py recon -d target.com --proxy http://127.0.0.1:8080
 
-# 9. Tuning
+# 13. Tuning
 python bh.py recon -d target.com --threads 40 --timeout 8
 
-# 10. Color control
+# 14. Color control
 python bh.py recon -d target.com --color always   # force ANSI even when piped
 python bh.py recon -d target.com --color never    # plain text, no escapes
 ```
@@ -118,13 +143,17 @@ box at the end of every command.
 - **Legacy consoles** — if the active code page cannot encode the box-drawing characters,
   they fall back to ASCII (`+ - |`) automatically instead of raising `UnicodeEncodeError`.
 - **Progress bar** — drawn only on a TTY, so it never pollutes logs.
+- **`--quiet`** — hides header, banners, summary box and `[*]` info lines; findings (`[+]` /
+  `[!]`) are still printed.
+- **`--json`** — every finding is emitted as one NDJSON object on stdout, and all human logs
+  are redirected to stderr, so `bh.py ... --json | jq` stays parseable.
 - **Machine output** — `*.json` and `report.md` never contain ANSI escapes.
 
 ## Sample output
 
 ```
   ────────────────────────────────────────────────────────────────
-  ◆ bh.py v1.2  · Bug Hunter Lite  · zero-dep recon
+  ◆ bh.py v1.3  · Bug Hunter Lite  · zero-dep recon
   ────────────────────────────────────────────────────────────────
 
   ╭────────────────────────────────────────────────────────────────╮
@@ -162,12 +191,16 @@ bh_out/<domain>/
 ├── urls.json      # all URLs (archive + live) + param/file/keyword triage + js_files
 ├── secrets.json   # secret hits per JS file
 ├── dirs.json      # directory brute results (status, size, redirect target)
+├── fuzz.json      # param-fuzz findings + host-header probes
+├── cors.json      # per-URL CORS probes and findings
+├── takeover.json  # per-host CNAME chain, provider, verdict, evidence
 └── report.md      # cumulative report
 ```
 
 `report.md` contains: summary table, live hosts table, missing security headers, resolving-
 but-dead hosts, parameterized URLs, sensitive files, JS secrets/endpoints, directory brute
-results (with redirect targets), and a next-steps checklist.
+results (with redirect targets), parameter fuzzing, host-header injection, CORS
+misconfiguration, takeover candidates, and a next-steps checklist.
 
 ## How detection works
 
@@ -207,6 +240,36 @@ webhooks, JWTs, private key blocks, DB URLs with inline credentials, and generic
 (`redirect=`, `file=`, `id=`, `next=`, `callback=`...) — i.e. IDOR/SSRF/open-redirect
 candidates.
 
+**Parameter fuzzing** (`fuzz`) — read-only GET probes against query parameters:
+- `xss-reflected-raw` (high): injects a unique `bhxss<hex>` marker, then `"><bhxss<hex>>`;
+  reported only when the raw `<bhxss…>` tag survives unescaped in the response.
+- `reflection-encoded` (info): marker reflected but angle brackets are encoded.
+- `sql-error` (medium): injects `'` and matches DB error signatures (MySQL, PostgreSQL,
+  MSSQL, Oracle, SQLite, Sequelize); skipped if the baseline page already errors.
+- `open-redirect` (medium): only for redirect-ish params (`next`, `redirect`, `url`, `return`,
+  `callback`...); injects `https://example.com/bh-<hex>` and checks `Location` or body.
+- `path-traversal` (high): only for file-ish params; injects `../../../../../../etc/passwd`
+  and looks for `root:x:0:0:`.
+- Host header probes: sends `Host: bh<hex>.example.com` and the same via `X-Forwarded-Host`
+  without following redirects; reports reflection in `Location` or body.
+- Requests are capped by `--max-urls` (default 10) and `--max-params` (default 8) and honor
+  `--delay`.
+
+**CORS** (`cors`) — sends GET with two arbitrary origins plus `Origin: null`, then an OPTIONS
+preflight with `Access-Control-Request-Method: GET`. Reports:
+- `origin-reflect` — high when `Allow-Credentials: true` and at least two arbitrary origins
+  are reflected; medium otherwise.
+- `null-origin` — high with credentials, medium otherwise.
+- `wildcard` — `ACAO: *` (info; not exploitable with credentialed requests by spec).
+- `preflight-reflect-credentials` — OPTIONS reflects the origin with credentials (high).
+
+**Takeover** (`takeover`) — resolves the CNAME chain via DNS-over-HTTPS (Cloudflare, fallback
+Google), matches the target against known provider suffixes (GitHub Pages, Heroku, S3, Azure,
+Shopify, Netlify, Vercel, Fastly, Zendesk, etc.) and looks for the provider's dangling
+fingerprint in the response body. Verdicts: `confirmed` (fingerprint match), `dangling-dns`
+(CNAME target has no A/AAAA), `potential` (provider CNAME still responding), `safe`,
+`no-cname`.
+
 ## Notes and limits
 
 - TLS verification is disabled on purpose (recon targets often have broken certs). Never
@@ -217,6 +280,15 @@ candidates.
 - Built-in wordlist is 94 paths — a starter, not a replacement for SecLists.
 - Rate limiting the target is your responsibility. Lower `--threads`, raise `--delay`, or
   keep the default `auto` color mode off when logging.
+- `fuzz`, `cors` and `takeover` send active probes (markers, `'`, `../../etc/passwd`,
+  arbitrary `Origin`/`Host` headers). They are read-only GET/OPTIONS requests, but only run
+  them on assets inside your written scope.
+- `fuzz` findings are indicators, not final verdicts: confirm raw-XSS reflection, SQL errors
+  and open redirects manually (e.g. Burp Repeater) before reporting.
+- CORS `wildcard` and preflight-only hits are informational; a finding needs a
+  credentialed cross-origin read to be high impact.
+- `takeover` only checks CNAME-based candidates; NS/MX delegation and wildcard DNS
+  takeovers are out of scope.
 - ANSI colors are opt-in via a TTY or `--color always`; piped output stays plain and safe
   to log.
 
@@ -224,11 +296,14 @@ candidates.
 
 - [x] Live HTML asset discovery (script/link/robots) — v1.2
 - [x] Security header audit + WAF deny filtering + adaptive dir retry — v1.2
-- [ ] Parameter fuzzer (auto-payload on triaged param URLs)
-- [ ] CORS / open-redirect / host-header checks
-- [ ] Subdomain takeover detector (dangling CNAME fingerprints)
-- [ ] `--json` NDJSON output for piping
-- [ ] `--quiet` mode
+- [x] Parameter fuzzer (auto-payload on triaged param URLs) — v1.3
+- [x] Open-redirect / host-header checks — v1.3
+- [x] CORS check — v1.3
+- [x] Subdomain takeover detector (dangling CNAME fingerprints) — v1.3
+- [x] `--json` NDJSON output for piping — v1.3
+- [x] `--quiet` mode — v1.3
+- [ ] Persistent config file / custom headers / auth cookies
+- [ ] `all` including fuzz/cors/takeover pass
 
 ## Legal
 

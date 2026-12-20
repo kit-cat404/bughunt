@@ -27,6 +27,9 @@ jobs:
         run: |
           python bh.py --version
           python bh.py --help
+          python bh.py fuzz -h
+          python bh.py cors -h
+          python bh.py takeover -h
 
       - name: Offline logic test
         run: |
@@ -80,6 +83,33 @@ jobs:
           rurls, paths, notes = bh.parse_robots(robots, "https://example.com/", "example.com")
           assert paths == ["/login"], paths
           assert notes and "localhost" in notes[0]
+
+          # v1.3: param fuzz helpers
+          assert bh.query_params("https://x.tld/p?a=1&b=2") == [("a", "1"), ("b", "2")]
+          assert bh.with_param("https://x.tld/p?a=1", "b", "2").endswith("a=1&b=2")
+          assert bh.with_param("https://x.tld/p?a=1&b=2", "b", "z").endswith("a=1&b=z")
+          assert "needle" in bh.snippet("x" * 40 + "needle" + "y" * 40, "needle")
+          assert bh.REDIRECT_PARAM_RE.match("next")
+          assert bh.FILE_PARAM_RE.search("file")
+          assert bh.SQL_ERROR_RE.search("You have an error in your SQL syntax; MySQL")
+
+          # v1.3: CORS evaluation
+          probes = [
+              {"origin": "https://a.example", "status": 200, "acao": "https://a.example", "acac": "true", "acam": ""},
+              {"origin": "https://b.example", "status": 200, "acao": "https://b.example", "acac": "true", "acam": ""},
+          ]
+          findings = bh.evaluate_cors(probes, {"origin": "https://a.example",
+                                               "acao": "https://a.example", "acac": "true"})
+          assert any(f["type"] == "origin-reflect" and f["severity"] == "high" for f in findings), findings
+          nullf = bh.evaluate_cors([{"origin": "null", "status": 200, "acao": "null",
+                                     "acac": "true", "acam": ""}], {})
+          assert any(f["type"] == "null-origin" for f in nullf), nullf
+
+          # v1.3: takeover provider fingerprints
+          prov, fps = bh.provider_for(["d1.github.io"])
+          assert prov == "GitHub Pages" and fps, (prov, fps)
+          assert bh.provider_for(["bucket.s3.amazonaws.com"])[0] == "AWS S3"
+          assert bh.provider_for(["example.com"])[0] is None
 
           print("offline logic tests passed")
           PY

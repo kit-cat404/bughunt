@@ -6,19 +6,25 @@ bh.py - Bug Hunter Lite Toolkit
 Zero-dependency (stdlib only) recon pipeline for bug bounty / pentest.
 
 Modules:
-  recon   : passive subdomain enum -> DNS resolve -> live host -> tech fingerprint
-  urls    : wayback + commoncrawl URL harvest -> param / extension / keyword triage
-  secrets : fetch JS bundles -> regex hunt API keys, tokens, endpoints
-  dirs    : directory brute force with soft-404 detection
-  all     : recon + urls + secrets in one shot -> report.md
-  report  : regenerate report.md from saved json
+  recon    : passive subdomain enum -> DNS resolve -> live host -> tech fingerprint
+  urls     : wayback + commoncrawl + live HTML URL harvest -> param/extension/keyword triage
+  secrets  : fetch JS bundles -> regex hunt API keys, tokens, endpoints
+  dirs     : directory brute force with soft-404 + WAF challenge handling
+  fuzz     : parameter fuzzer (XSS reflect, SQL error, open redirect, traversal)
+             + Host / X-Forwarded-Host injection probes
+  cors     : CORS misconfiguration check (origin reflection, null origin, credentials)
+  takeover : subdomain takeover detector (DoH CNAME chain + dangling fingerprints)
+  all      : recon + urls + secrets in one shot -> report.md
 
 Usage:
-  python bh.py recon   -d example.com
-  python bh.py urls    -d example.com
-  python bh.py secrets -d example.com
-  python bh.py dirs    -u https://example.com
-  python bh.py all     -d example.com
+  python bh.py recon    -d example.com
+  python bh.py urls     -d example.com
+  python bh.py secrets  -d example.com
+  python bh.py dirs     -u https://example.com
+  python bh.py fuzz     -d example.com --max-urls 20
+  python bh.py cors     -u https://example.com/api/me
+  python bh.py takeover -d example.com
+  python bh.py all      -d example.com --json --quiet | jq
 
 Author: operator tooling. Use only on assets inside your scope.
 """
@@ -39,8 +45,12 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
-VERSION = "1.2"
+VERSION = "1.3"
 MAXBODY = 3 * 1024 * 1024
+
+# Runtime output mode (set from CLI before any command runs).
+QUIET = False       # suppress banners/summary/info, keep findings
+JSON_MODE = False   # emit NDJSON records on stdout, route logs to stderr
 
 # ---------------------------------------------------------------- http layer
 
@@ -450,17 +460,33 @@ def init_ui(color_mode="auto"):
     USE_COLOR = True
 
 
-def log(msg=""):
+def log(msg="", force=False):
     out = str(msg)
+    if QUIET and not force and not re.match(r"^\s*\[[+!]\]", out):
+        return
     if USE_COLOR and out:
         m = re.match(r"^(\s*)(\[\+\]|\[\*\]|\[!\]|\[-\])(.*)$", out)
         if m:
             lead, tag, rest = m.groups()
             out = lead + BOLD + _LEVEL_COLORS[tag] + tag + RESET + rest
-    print(safe_out(out), flush=True)
+    stream = sys.stderr if JSON_MODE else sys.stdout
+    print(safe_out(out), file=stream, flush=True)
+
+
+def emit(record):
+    """Emit one NDJSON record on stdout when --json is active."""
+    if not JSON_MODE:
+        return
+    rec = {"tool": "bh.py", "version": VERSION,
+           "ts": datetime.now().isoformat(timespec="seconds")}
+    rec.update(record)
+    sys.stdout.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
 
 
 def print_header():
+    if QUIET or JSON_MODE:
+        return
     rule = "─" * 64
     word = gradient("bh.py", [BCYAN, BCYAN, CYAN, BMAGENTA, BMAGENTA])
     word = paint(word, BOLD) if USE_COLOR else word
@@ -474,6 +500,8 @@ def print_header():
 
 
 def banner(title):
+    if QUIET or JSON_MODE:
+        return
     inner = 64
     log("")
     log("  " + paint("╭" + "─" * inner + "╮", CYAN))
@@ -485,6 +513,8 @@ def banner(title):
 
 def summary_box(title, rows):
     """rows: list of (label, value) or (label, value, color)."""
+    if QUIET or JSON_MODE:
+        return
     inner = 64
     rows = [(str(r[0]), str(r[1]), (r[2] if len(r) > 2 else "")) for r in rows]
     label_w = min(max((len(r[0]) for r in rows), default=0), 18)
@@ -513,7 +543,7 @@ class Progress:
         self.total = max(1, int(total))
         self.done = 0
         self.label = label
-        self.enabled = sys.stdout.isatty()
+        self.enabled = sys.stdout.isatty() and not QUIET and not JSON_MODE
 
     def update(self, n=1):
         self.done += n
@@ -1172,6 +1202,26 @@ def load_previous(outdir):
             d["dirs"] = json.load(f)
     except Exception:
         pass
+    try:
+        with open(os.path.join(outdir, "fuzz.json"), encoding="utf-8") as f:
+            obj = json.load(f)
+        if isinstance(obj, dict):
+            d["fuzz"] = obj.get("findings") or []
+            d["host_header"] = obj.get("host_header") or []
+        elif isinstance(obj, list):
+            d["fuzz"] = obj
+    except Exception:
+        pass
+    try:
+        with open(os.path.join(outdir, "cors.json"), encoding="utf-8") as f:
+            d["cors"] = json.load(f)
+    except Exception:
+        pass
+    try:
+        with open(os.path.join(outdir, "takeover.json"), encoding="utf-8") as f:
+            d["takeover"] = json.load(f)
+    except Exception:
+        pass
     return d
 
 
@@ -1199,6 +1249,10 @@ def write_report(outdir, domain, data):
     a("| URLs with params | %d |" % len(data.get("param_urls") or []))
     a("| JS files scanned | %d |" % len(data.get("js_files") or []))
     a("| Secret hits | %d |" % sum(len(r.get("secrets") or []) for r in (data.get("js_hits") or []) if isinstance(r, dict)))
+    a("| Fuzz findings | %d |" % len(data.get("fuzz") or []))
+    a("| CORS findings | %d |" % sum(len(r.get("findings") or []) for r in (data.get("cors") or []) if isinstance(r, dict)))
+    a("| Takeover candidates | %d |" % len([t for t in (data.get("takeover") or [])
+                                             if t.get("verdict") in ("confirmed", "dangling-dns", "potential")]))
     a("")
 
     if live:
@@ -1285,13 +1339,68 @@ def write_report(outdir, domain, data):
                 d.get("redirect") or "-", (d.get("ctype") or "")[:40]))
         a("")
 
+    fuzz = data.get("fuzz") or []
+    if fuzz:
+        a("## Parameter Fuzzing")
+        a("")
+        a("| Severity | Type | Param | URL | Evidence |")
+        a("|---|---|---|---|---|")
+        for f in fuzz:
+            a("| %s | %s | `%s` | %s | %s |" % (
+                f.get("severity", "-"), f.get("type", "-"), f.get("param", "-"),
+                f.get("url", "-"), (f.get("evidence") or "-").replace("|", "\\|")[:120]))
+        a("")
+
+    host_header = data.get("host_header") or []
+    reflected = [h for h in host_header if h.get("reflected")]
+    if reflected:
+        a("## Host Header Injection")
+        a("")
+        a("| Header | Status | Injected value | Evidence |")
+        a("|---|---|---|---|")
+        for h in reflected:
+            a("| %s | %s | `%s` | %s |" % (
+                h.get("header"), h.get("status"), h.get("injected"),
+                (h.get("evidence") or "-").replace("|", "\\|")[:120]))
+        a("")
+
+    cors = data.get("cors") or []
+    cors_rows = [(c.get("url", "?"), f) for c in cors if isinstance(c, dict)
+                 for f in (c.get("findings") or [])]
+    if cors_rows:
+        a("## CORS Misconfiguration")
+        a("")
+        a("| Severity | Type | URL | Evidence |")
+        a("|---|---|---|---|")
+        for url, f in cors_rows:
+            a("| %s | %s | %s | %s |" % (
+                f.get("severity", "-"), f.get("type", "-"), url,
+                (f.get("evidence") or "-").replace("|", "\\|")[:120]))
+        a("")
+
+    takeover = data.get("takeover") or []
+    interesting = [t for t in takeover
+                   if t.get("verdict") in ("confirmed", "dangling-dns", "potential")]
+    if interesting:
+        a("## Subdomain Takeover Candidates")
+        a("")
+        a("| Verdict | Host | Provider | CNAME | Evidence |")
+        a("|---|---|---|---|---|")
+        for t in interesting:
+            a("| %s | `%s` | %s | %s | %s |" % (
+                t.get("verdict"), t.get("host"), t.get("provider") or "-",
+                ", ".join(t.get("cname") or []) or "-",
+                (t.get("evidence") or "-").replace("|", "\\|")[:120]))
+        a("")
+
     a("## Next Steps")
     a("")
-    a("1. Probe parameterized URLs for IDOR / SSRF / open redirect / XSS.")
+    a("1. Confirm fuzz hits manually (Burp Repeater) before reporting — rule out reflection-only noise.")
     a("2. Fetch backup & config files — check for source disclosure and creds.")
     a("3. Validate every JS secret; check scope before use.")
     a("4. Run `bh.py dirs` on each live host with a bigger wordlist.")
     a("5. Fingerprint outdated versions -> map to CVE (nuclei, searchsploit).")
+    a("6. For takeover candidates, verify the provider dashboard before claiming impact.")
     a("")
 
     with open(path, "w", encoding="utf-8") as f:
@@ -1305,6 +1414,372 @@ def save_json(outdir, name, obj):
     with open(p, "w", encoding="utf-8") as f:
         json.dump(obj, f, indent=2, ensure_ascii=False)
     return p
+
+
+# ------------------------------------------------------------ param fuzzing
+
+XSS_MARK = "bhxss"
+TRAVERSAL_SIG = "root:x:0:0:"
+REDIRECT_PARAM_RE = re.compile(
+    r"^(?:redirect|redirect_?url|redir|url|next|return|return_?url|continue|"
+    r"dest|destination|callback|cb|target|rurl|out|view|goto|go|back|to|link|forward)$",
+    re.I)
+FILE_PARAM_RE = re.compile(
+    r"(?:file|filename|path|folder|dir|document|doc|download|upload|load|page|"
+    r"template|include|require|src|source|img|image|asset)$", re.I)
+SQL_ERROR_RE = re.compile(
+    r"(?:SQL syntax[^<]{0,80}MySQL|Warning:\s*mysql_|valid MySQL result|"
+    r"PostgreSQL[^<]{0,40}ERROR|pg_query\(\)|PG::SyntaxError|syntax error at or near|"
+    r"ORA-\d{4,5}|SQLite/JDBCDriver|SQLite\.Exception|sqlite3\.OperationalError|"
+    r"unclosed quotation mark after the character string|"
+    r"Microsoft OLE DB Provider for SQL Server|ODBC SQL Server Driver|"
+    r"SequelizeDatabaseError|SQLSTATE\[\d{5}\])", re.I)
+
+
+def query_params(url):
+    return urllib.parse.parse_qsl(urllib.parse.urlparse(url).query, keep_blank_values=True)
+
+
+def with_param(url, name, value):
+    """Return url with query param `name` set to `value`, other params kept."""
+    p = urllib.parse.urlsplit(url)
+    pairs = urllib.parse.parse_qsl(p.query, keep_blank_values=True)
+    out, replaced = [], False
+    for k, v in pairs:
+        if k == name and not replaced:
+            out.append((k, value))
+            replaced = True
+        else:
+            out.append((k, v))
+    if not replaced:
+        out.append((name, value))
+    return urllib.parse.urlunsplit(
+        (p.scheme, p.netloc, p.path, urllib.parse.urlencode(out), ""))
+
+
+def snippet(text, needle, width=90):
+    """Compact context around needle for evidence output."""
+    text = re.sub(r"\s+", " ", text or "")
+    i = text.find(needle)
+    if i < 0:
+        return text[:width]
+    start = max(0, i - width // 2)
+    return text[start:start + width].strip()
+
+
+def fuzz_url(url, timeout=12, delay=0.0, max_params=8):
+    """Active-but-read-only GET fuzzing of one URL's parameters.
+
+    Checks: reflection (XSS), SQL error strings, open redirect, path traversal.
+    Returns a list of finding dicts; never raises.
+    """
+    findings = []
+    params = query_params(url)[:max_params]
+    if not params:
+        return findings
+
+    base_st, _base_hdrs, base_body = http(url, timeout=timeout,
+                                          follow_redirects=False, maxbody=400 * 1024)
+    base_body = base_body or ""
+    base_has_sql = bool(SQL_ERROR_RE.search(base_body))
+
+    def fetch(u):
+        if delay:
+            time.sleep(delay)
+        return http(u, timeout=timeout, follow_redirects=False, maxbody=400 * 1024)
+
+    for name, _old in params:
+        token = "%s%06x" % (XSS_MARK, random.getrandbits(24))
+
+        # 1) reflection probe -> raw XSS if angle brackets survive
+        st, _h, body = fetch(with_param(url, name, token))
+        if st == 0:
+            continue
+        body = body or ""
+        if token in body:
+            raw_payload = '"><%s>' % token
+            st2, _h2, body2 = fetch(with_param(url, name, raw_payload))
+            body2 = body2 or ""
+            if ("<%s>" % token) in body2:
+                findings.append({
+                    "url": url, "param": name, "type": "xss-reflected-raw",
+                    "severity": "high", "payload": raw_payload, "status": st2,
+                    "evidence": snippet(body2, "<%s>" % token),
+                })
+            else:
+                findings.append({
+                    "url": url, "param": name, "type": "reflection-encoded",
+                    "severity": "info", "payload": token, "status": st,
+                    "evidence": snippet(body, token),
+                })
+
+        # 2) SQL error probe (skip when the baseline already errors)
+        st3, _h3, body3 = fetch(with_param(url, name, "'"))
+        body3 = body3 or ""
+        m = SQL_ERROR_RE.search(body3)
+        if m and not base_has_sql:
+            findings.append({
+                "url": url, "param": name, "type": "sql-error",
+                "severity": "medium", "payload": "'", "status": st3,
+                "evidence": snippet(body3, m.group(0)),
+            })
+
+        # 3) open redirect on redirect-ish params
+        if REDIRECT_PARAM_RE.match(name):
+            target = "https://example.com/bh-%s" % token
+            st4, hdrs4, body4 = fetch(with_param(url, name, target))
+            loc = hdrs4.get("location") or ""
+            marker = "example.com/bh-%s" % token
+            ev = ""
+            if marker in loc:
+                ev = "Location: " + loc
+            elif marker in (body4 or ""):
+                ev = "payload reflected in body"
+            if ev:
+                findings.append({
+                    "url": url, "param": name, "type": "open-redirect",
+                    "severity": "medium", "payload": target, "status": st4,
+                    "evidence": ev[:200],
+                })
+
+        # 4) path traversal on file-ish params
+        if FILE_PARAM_RE.search(name):
+            payload = "../../../../../../etc/passwd"
+            st5, _h5, body5 = fetch(with_param(url, name, payload))
+            if TRAVERSAL_SIG in (body5 or ""):
+                findings.append({
+                    "url": url, "param": name, "type": "path-traversal",
+                    "severity": "high", "payload": payload, "status": st5,
+                    "evidence": "signature %s found in response" % TRAVERSAL_SIG,
+                })
+    return findings
+
+
+def check_host_header(url, timeout=12):
+    """Probe Host / X-Forwarded-Host injection for reflection."""
+    token = "bh%06x.example.com" % random.getrandbits(24)
+    out = []
+    for header in ("Host", "X-Forwarded-Host"):
+        st, hdrs, body = http(url, headers={header: token}, timeout=timeout,
+                              follow_redirects=False, maxbody=400 * 1024)
+        if st == 0:
+            continue
+        loc = hdrs.get("location") or ""
+        body = body or ""
+        ev = ""
+        if token in loc:
+            ev = "Location: " + loc
+        elif token in body:
+            ev = "host reflected in response body"
+        out.append({"header": header, "status": st, "injected": token,
+                    "reflected": bool(ev), "evidence": ev[:200]})
+    return out
+
+
+# ------------------------------------------------------------------- cors
+
+CORS_ORIGINS = ["https://bh-cors-a.example", "https://bh-cors-b.example", "null"]
+
+
+def check_cors(url, timeout=12):
+    """Send GET/OPTIONS with attacker origins and evaluate ACAO/ACAC."""
+    probes = []
+    for origin in CORS_ORIGINS:
+        st, hdrs, _ = http(url, headers={"Origin": origin}, timeout=timeout,
+                           follow_redirects=False, maxbody=64 * 1024)
+        probes.append({
+            "origin": origin, "status": st,
+            "acao": (hdrs.get("access-control-allow-origin") or "").strip(),
+            "acac": (hdrs.get("access-control-allow-credentials") or "").strip().lower(),
+            "acam": (hdrs.get("access-control-allow-methods") or "").strip(),
+        })
+    st, hdrs, _ = http(url, method="OPTIONS", headers={
+        "Origin": CORS_ORIGINS[0],
+        "Access-Control-Request-Method": "GET",
+        "Access-Control-Request-Headers": "authorization,content-type",
+    }, timeout=timeout, follow_redirects=False, maxbody=64 * 1024)
+    preflight = {
+        "status": st,
+        "origin": CORS_ORIGINS[0],
+        "acao": (hdrs.get("access-control-allow-origin") or "").strip(),
+        "acac": (hdrs.get("access-control-allow-credentials") or "").strip().lower(),
+        "acam": (hdrs.get("access-control-allow-methods") or "").strip(),
+    }
+    return {"url": url, "probes": probes, "preflight": preflight,
+            "findings": evaluate_cors(probes, preflight)}
+
+
+def evaluate_cors(probes, preflight):
+    findings = []
+    reflected = [p for p in probes
+                 if p["origin"] != "null" and p["acao"] == p["origin"]]
+    if len(reflected) >= 2:
+        creds = any(p["acac"] == "true" for p in reflected)
+        findings.append({
+            "type": "origin-reflect",
+            "severity": "high" if creds else "medium",
+            "evidence": "ACAO reflects %d arbitrary origins%s"
+                        % (len(reflected), " with credentials" if creds else ""),
+            "origins": [p["origin"] for p in reflected],
+        })
+    elif len(reflected) == 1:
+        p = reflected[0]
+        findings.append({
+            "type": "origin-reflect-single",
+            "severity": "medium" if p["acac"] == "true" else "low",
+            "evidence": "ACAO=%s ACAC=%s" % (p["acao"], p["acac"] or "-"),
+        })
+
+    null_p = next((p for p in probes if p["origin"] == "null" and p["acao"] == "null"), None)
+    if null_p:
+        findings.append({
+            "type": "null-origin",
+            "severity": "high" if null_p["acac"] == "true" else "medium",
+            "evidence": "ACAO=null ACAC=%s" % (null_p["acac"] or "-"),
+        })
+
+    wild = next((p for p in probes if p["acao"] == "*"), None)
+    if wild:
+        findings.append({
+            "type": "wildcard",
+            "severity": "info",
+            "evidence": "ACAO=* ACAC=%s" % (wild["acac"] or "-"),
+        })
+
+    if (preflight.get("acao") == preflight.get("origin")
+            and preflight.get("acac") == "true"):
+        findings.append({
+            "type": "preflight-reflect-credentials", "severity": "high",
+            "evidence": "OPTIONS ACAO=%s ACAC=true" % preflight.get("acao"),
+        })
+    return findings
+
+
+# ------------------------------------------------------- subdomain takeover
+
+DOH_ENDPOINTS = ["https://cloudflare-dns.com/dns-query", "https://dns.google/resolve"]
+
+# (provider, cname suffixes, body fingerprints for a dangling resource)
+TAKEOVER_PROVIDERS = [
+    ("GitHub Pages", ["github.io"], ["there isn't a github pages site here"]),
+    ("Heroku", ["herokuapp.com", "herokudns.com"], ["no such app"]),
+    ("AWS S3", ["s3.amazonaws.com", "s3-website"], ["nosuchbucket",
+                                                   "the specified bucket does not exist"]),
+    ("Azure", ["cloudapp.azure.com", "azurewebsites.net", "cloudapp.net",
+               "trafficmanager.net", "blob.core.windows.net"],
+     ["404 web site not found", "error 404 - web app not found"]),
+    ("Shopify", ["myshopify.com"], ["sorry, this shop is currently unavailable"]),
+    ("Netlify", ["netlify.app", "netlify.com"], ["not found - request id"]),
+    ("Vercel", ["vercel.app", "now.sh"], ["the deployment could not be found",
+                                          "deployment_not_found"]),
+    ("Fastly", ["fastly.net", "fastlylb.net"], ["fastly error: unknown domain"]),
+    ("Zendesk", ["zendesk.com"], ["help center closed",
+                                  "this help center no longer exists"]),
+    ("WordPress.com", ["wordpress.com"], ["do you want to register"]),
+    ("Tumblr", ["domains.tumblr.com"], ["there's nothing here",
+                                        "whatever you were looking for doesn't currently exist"]),
+    ("Pantheon", ["pantheonsite.io"],
+     ["the gods are wise, but do not know of the site which you seek"]),
+    ("Bitbucket", ["bitbucket.io"], ["repository not found"]),
+    ("Surge.sh", ["surge.sh"], ["project not found"]),
+    ("ReadMe", ["readme.io"], ["project doesnt exist... yet"]),
+    ("Ghost", ["ghost.io"], ["domain is not configured"]),
+    ("Ngrok", ["ngrok.io", "ngrok-free.app", "ngrok.app"], ["tunnel not found",
+                                                            "ngrok.io not found"]),
+    ("Fly.io", ["fly.dev"], ["could not find app"]),
+    ("Render", ["onrender.com"], ["not found - render"]),
+    ("Webflow", ["webflow.io"], ["the page you are looking for doesn't exist"]),
+    ("Unbounce", ["unbouncepages.com"],
+     ["the requested url was not found on this server"]),
+]
+
+
+def doh_json(name, rtype="CNAME", timeout=10):
+    for base in DOH_ENDPOINTS:
+        url = "%s?name=%s&type=%s" % (base, urllib.parse.quote(name), rtype)
+        st, _h, body = http(url, headers={"Accept": "application/dns-json"},
+                            timeout=timeout, maxbody=256 * 1024)
+        if st == 200 and body:
+            try:
+                data = json.loads(body)
+            except Exception:
+                continue
+            if isinstance(data, dict):
+                return data
+    return None
+
+
+def dns_cname_chain(host, timeout=10, max_hops=6):
+    """Follow CNAMEs via DNS-over-HTTPS; returns list of target hostnames."""
+    chain, cur = [], norm_host(host)
+    for _ in range(max_hops):
+        data = doh_json(cur, "CNAME", timeout=timeout)
+        if not isinstance(data, dict):
+            break
+        targets = [a.get("data", "").rstrip(".").lower()
+                   for a in (data.get("Answer") or []) if a.get("type") == 5]
+        if not targets:
+            break
+        nxt = targets[-1]
+        if not nxt or nxt == cur or nxt in chain:
+            break
+        chain.append(nxt)
+        cur = nxt
+    return chain
+
+
+def provider_for(cnames):
+    """Return (provider, fingerprints) if any CNAME points at a known service."""
+    for name, suffixes, fps in TAKEOVER_PROVIDERS:
+        for c in cnames:
+            for s in suffixes:
+                if c == s or c.endswith("." + s) or c.startswith(s + "."):
+                    return name, fps
+    return None, []
+
+
+def check_takeover(host, timeout=12):
+    """CNAME + dangling-service fingerprint check for one host."""
+    host = norm_host(host)
+    res = {"host": host, "cname": [], "provider": None, "status": 0,
+           "verdict": "no-cname", "evidence": ""}
+    chain = dns_cname_chain(host, timeout=timeout)
+    res["cname"] = chain
+    if not chain:
+        return res
+
+    provider, fps = provider_for(chain)
+    res["provider"] = provider
+    final = chain[-1]
+    final_ips = resolve(final)
+
+    st, _h, body = http("https://%s/" % host, timeout=timeout, maxbody=300 * 1024)
+    if st == 0:
+        st, _h, body = http("http://%s/" % host, timeout=timeout, maxbody=300 * 1024)
+    res["status"] = st
+    blob = (body or "")[:200000].lower()
+
+    hit = next((fp for fp in fps if fp in blob), "")
+    if not hit:
+        for name, _suffixes, other_fps in TAKEOVER_PROVIDERS:
+            found = next((fp for fp in other_fps if fp in blob), "")
+            if found:
+                hit = found
+                res["provider"] = res["provider"] or name
+                break
+
+    if hit:
+        res["verdict"] = "confirmed"
+        res["evidence"] = "provider fingerprint: %r" % hit
+    elif not final_ips:
+        res["verdict"] = "dangling-dns"
+        res["evidence"] = "CNAME target %s has no A/AAAA record" % final
+    elif provider:
+        res["verdict"] = "potential"
+        res["evidence"] = "CNAME -> %s (%s) but target still responds" % (final, provider)
+    else:
+        res["verdict"] = "safe"
+    return res
 
 
 # ----------------------------------------------------------------- commands
@@ -1349,6 +1824,10 @@ def cmd_recon(args):
                 log("  [+] %s %-45s %s" % (
                     paint("%-3s" % r["status"], BOLD, status_color(r["status"])),
                     r["host"], paint(", ".join(r["tech"][:3]) or "-", DIM)))
+                emit({"event": "host", "module": "recon", "host": r["host"],
+                      "status": r["status"], "url": r.get("url"),
+                      "server": r.get("server"), "tech": r.get("tech") or [],
+                      "missing_headers": r.get("headers_missing") or []})
     prog.clear()
 
     all_hosts = []
@@ -1482,6 +1961,10 @@ def cmd_secrets(args):
     for h in hits[:20]:
         for name, val in h["secrets"][:5]:
             log("  [!] %-22s %s" % (name, val[:90]))
+    for h in hits:
+        for name, val in h["secrets"]:
+            emit({"event": "secret", "module": "secrets", "url": h["url"],
+                  "name": name, "value": val})
 
     data = load_previous(outdir)
     merged = {r["url"]: r for r in (data.get("js_hits") or []) if isinstance(r, dict) and r.get("url")}
@@ -1514,6 +1997,10 @@ def cmd_dirs(args):
     ext = args.ext.split(",") if args.ext else None
     found = brute_dirs(base, words, threads=args.threads, timeout=args.timeout,
                        extra_ext=ext, delay=args.delay)
+    for r in found:
+        emit({"event": "path", "module": "dirs", "url": r["url"],
+              "status": r["status"], "len": r["len"],
+              "redirect": r.get("redirect")})
 
     data = load_previous(outdir)
     data.setdefault("domain", host)
@@ -1523,6 +2010,233 @@ def cmd_dirs(args):
     summary_box("DIR BRUTE COMPLETE", [
         ("found", len(found), GREEN if found else YELLOW),
         ("words", len(words)),
+        ("report", rp),
+    ])
+    return data
+
+
+def _load_urls_obj(outdir):
+    uj = os.path.join(outdir, "urls.json")
+    if os.path.exists(uj):
+        try:
+            with open(uj, encoding="utf-8") as f:
+                obj = json.load(f)
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+    return {}
+
+
+def cmd_fuzz(args):
+    domain = norm_host(args.domain) if args.domain else None
+    if args.url:
+        host = urllib.parse.urlparse(args.url).hostname or "target"
+    else:
+        host = domain or "target"
+    outdir = args.out or os.path.join("bh_out", host)
+    banner("PARAM FUZZ: %s" % (args.url or domain))
+
+    urls = []
+    if args.url:
+        urls = [args.url]
+    else:
+        obj = _load_urls_obj(outdir)
+        for key in ("param_urls", "kw_urls", "urls"):
+            for u in obj.get(key) or []:
+                if "?" in u and u not in urls:
+                    urls.append(u)
+        if not urls and domain:
+            live, _ = live_discover(domain, timeout=args.timeout)
+            urls = [u for u in sorted(live) if "?" in u]
+    urls = urls[: args.max_urls]
+    if not urls:
+        log("  [!] no parameterized URLs found (run `bh.py urls -d %s` first, or pass -u 'URL?p=1')"
+            % (domain or "target"))
+
+    findings = []
+    log("  [*] fuzzing %d URL(s), max %d params each, delay %.2fs"
+        % (len(urls), args.max_params, args.delay))
+    for u in urls:
+        try:
+            res = fuzz_url(u, timeout=args.timeout, delay=args.delay,
+                           max_params=args.max_params)
+        except Exception as e:
+            log("  [-] %s error: %s" % (u, e))
+            continue
+        for f in res:
+            findings.append(f)
+            sev = f.get("severity", "info")
+            log("  [%s] %-9s %-20s %s param=%s" % (
+                "!" if sev in ("high", "medium") else "+", sev.upper(),
+                f["type"], u, f["param"]))
+            emit({"event": "finding", "module": "fuzz", "url": u, "param": f["param"],
+                  "type": f["type"], "severity": sev, "payload": f.get("payload"),
+                  "evidence": f.get("evidence")})
+
+    probe_url = args.url or ("https://%s/" % domain if domain else None)
+    host_header = []
+    if probe_url and not args.no_host_header:
+        log("  [*] host-header probes on %s" % probe_url)
+        host_header = check_host_header(probe_url, timeout=args.timeout)
+        for h in host_header:
+            if h.get("reflected"):
+                log("  [!] HOST-HEADER %s reflected via %s" % (probe_url, h["header"]))
+                emit({"event": "finding", "module": "fuzz", "subtype": "host-header",
+                      "url": probe_url, "header": h["header"], "severity": "medium",
+                      "evidence": h.get("evidence")})
+
+    data = load_previous(outdir)
+    data.setdefault("domain", host)
+    old = [f for f in (data.get("fuzz") or []) if f.get("url") not in set(urls)]
+    merged = old + findings
+    data["fuzz"] = merged
+    data["host_header"] = host_header or (data.get("host_header") or [])
+    save_json(outdir, "fuzz.json", {"findings": merged, "host_header": data["host_header"]})
+    rp = write_report(outdir, host, data)
+    high = len([f for f in findings if f.get("severity") in ("high", "medium")])
+    hh_hits = len([h for h in host_header if h.get("reflected")])
+    summary_box("PARAM FUZZ COMPLETE", [
+        ("urls", len(urls)),
+        ("findings", "%d (%d med/high)" % (len(findings), high), BRED if high else GREEN),
+        ("host header", "%d reflected" % hh_hits, BRED if hh_hits else GREEN),
+        ("report", rp),
+    ])
+    return data
+
+
+def cmd_cors(args):
+    domain = norm_host(args.domain) if args.domain else None
+    if args.url:
+        host = urllib.parse.urlparse(args.url).hostname or "target"
+    else:
+        host = domain or "target"
+    outdir = args.out or os.path.join("bh_out", host)
+    banner("CORS CHECK: %s" % (args.url or domain))
+
+    urls = []
+    if args.url:
+        urls = [args.url]
+    else:
+        home = "https://%s/" % domain
+        obj = _load_urls_obj(outdir)
+        urls = [home]
+        for u in (obj.get("param_urls") or []) + (obj.get("urls") or []):
+            if u not in urls and ("?" in u or "/api" in u or "/rest" in u):
+                urls.append(u)
+        if len(urls) == 1:
+            live, _ = live_discover(domain, timeout=args.timeout)
+            for u in sorted(live):
+                if u not in urls and ("?" in u or "/api" in u or "/rest" in u):
+                    urls.append(u)
+    urls = urls[: args.max_urls]
+    log("  [*] checking %d URL(s)" % len(urls))
+
+    results, hits = [], 0
+    for u in urls:
+        try:
+            r = check_cors(u, timeout=args.timeout)
+        except Exception as e:
+            log("  [-] %s error: %s" % (u, e))
+            continue
+        results.append(r)
+        for f in r["findings"]:
+            hits += 1
+            log("  [!] %-6s %-24s %s | %s" % (
+                f["severity"].upper(), f["type"], u, f["evidence"]))
+            emit({"event": "finding", "module": "cors", "url": u,
+                  "type": f["type"], "severity": f["severity"],
+                  "evidence": f.get("evidence")})
+
+    data = load_previous(outdir)
+    data.setdefault("domain", host)
+    prev = {c["url"]: c for c in (data.get("cors") or [])
+            if isinstance(c, dict) and c.get("url")}
+    for r in results:
+        prev[r["url"]] = r
+    data["cors"] = list(prev.values())
+    save_json(outdir, "cors.json", data["cors"])
+    rp = write_report(outdir, host, data)
+    high = sum(1 for r in results for f in r["findings"] if f["severity"] == "high")
+    summary_box("CORS CHECK COMPLETE", [
+        ("urls", len(results)),
+        ("findings", hits, BRED if high else (YELLOW if hits else GREEN)),
+        ("high", high),
+        ("report", rp),
+    ])
+    return data
+
+
+def cmd_takeover(args):
+    if args.url:
+        targets = [norm_host(urllib.parse.urlparse(args.url).hostname or args.url)]
+        host = targets[0]
+        outdir = args.out or os.path.join("bh_out", host)
+    else:
+        domain = norm_host(args.domain)
+        host = domain
+        outdir = args.out or os.path.join("bh_out", host)
+        targets = []
+        hj = os.path.join(outdir, "hosts.json")
+        if os.path.exists(hj):
+            try:
+                with open(hj, encoding="utf-8") as f:
+                    rows = json.load(f)
+                targets = [r["host"] for r in rows
+                           if isinstance(r, dict) and r.get("host")]
+            except Exception:
+                targets = []
+        if not targets:
+            targets = [domain, "www." + domain]
+        targets = list(dict.fromkeys(targets))
+    banner("TAKEOVER CHECK: %s" % host)
+    log("  [*] checking %d host(s) via DoH CNAME + fingerprints" % len(targets))
+
+    results = []
+    workers = max(1, min(args.threads, 10))
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = {ex.submit(check_takeover, h, args.timeout): h for h in targets}
+        for fut in as_completed(futs):
+            h = futs[fut]
+            try:
+                r = fut.result()
+            except Exception as e:
+                log("  [-] %s error: %s" % (h, e))
+                continue
+            results.append(r)
+            v = r["verdict"]
+            if v == "confirmed":
+                log("  [!] CONFIRMED   %-40s %s | %s" % (h, r.get("provider") or "-", r["evidence"]))
+            elif v == "dangling-dns":
+                log("  [!] DANGLING    %-40s -> %s (no A/AAAA)" % (h, (r.get("cname") or ["-"])[-1]))
+            elif v == "potential":
+                log("  [!] POTENTIAL   %-40s %s" % (h, r["evidence"]))
+            elif v == "safe":
+                log("  [*] safe        %-40s -> %s" % (h, ", ".join(r.get("cname") or [])))
+            if v in ("confirmed", "dangling-dns", "potential"):
+                emit({"event": "finding", "module": "takeover", "host": h,
+                      "verdict": v, "provider": r.get("provider"),
+                      "cname": r.get("cname") or [], "evidence": r.get("evidence"),
+                      "severity": "high" if v == "confirmed" else "medium"})
+
+    results.sort(key=lambda x: x["host"])
+    data = load_previous(outdir)
+    data.setdefault("domain", host)
+    prev = {t["host"]: t for t in (data.get("takeover") or [])
+            if isinstance(t, dict) and t.get("host")}
+    for r in results:
+        prev[r["host"]] = r
+    data["takeover"] = list(prev.values())
+    save_json(outdir, "takeover.json", data["takeover"])
+    rp = write_report(outdir, host, data)
+    conf = sum(1 for r in results if r["verdict"] == "confirmed")
+    dang = sum(1 for r in results if r["verdict"] == "dangling-dns")
+    pot = sum(1 for r in results if r["verdict"] == "potential")
+    summary_box("TAKEOVER CHECK COMPLETE", [
+        ("checked", len(results)),
+        ("confirmed", conf, BRED if conf else GREEN),
+        ("dangling dns", dang, YELLOW if dang else ""),
+        ("potential", pot, YELLOW if pot else ""),
         ("report", rp),
     ])
     return data
@@ -1558,13 +2272,17 @@ def build_parser():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 examples:
-  python bh.py recon   -d example.com
-  python bh.py urls    -d example.com --limit 8000
-  python bh.py secrets -d example.com --max-js 200
-  python bh.py secrets -u https://example.com/app.js
-  python bh.py dirs    -u https://example.com -w wordlist.txt --ext php,bak
-  python bh.py all     -d example.com -o ./out_example
-  python bh.py recon   -d example.com --proxy http://127.0.0.1:8080
+  python bh.py recon    -d example.com
+  python bh.py urls     -d example.com --limit 8000
+  python bh.py secrets  -d example.com --max-js 200
+  python bh.py secrets  -u https://example.com/app.js
+  python bh.py dirs     -u https://example.com -w wordlist.txt --ext php,bak
+  python bh.py fuzz     -d example.com --max-urls 20 --max-params 10
+  python bh.py fuzz     -u "https://example.com/search?q=1&redirect=/home"
+  python bh.py cors     -u https://example.com/api/profile
+  python bh.py takeover -d example.com
+  python bh.py all      -d example.com -o ./out_example
+  python bh.py fuzz     -d example.com --json --quiet | jq -c .
         """,
     )
     p.add_argument("-v", "--version", action="version", version="bh.py " + VERSION)
@@ -1572,15 +2290,19 @@ examples:
 
     def common(sp):
         sp.add_argument("-d", "--domain", help="target domain")
-        sp.add_argument("-u", "--url", help="single target URL (dirs/secrets)")
+        sp.add_argument("-u", "--url", help="single target URL (dirs/secrets/fuzz/cors)")
         sp.add_argument("-o", "--out", help="output directory")
         sp.add_argument("--proxy", help="http(s) proxy, e.g. http://127.0.0.1:8080")
         sp.add_argument("--timeout", type=int, default=12, help="per-request timeout (s)")
         sp.add_argument("--threads", type=int, default=25, help="concurrency")
         sp.add_argument("--delay", type=float, default=0.0,
-                        help="min seconds between requests for dirs (default 0)")
+                        help="min seconds between requests (dirs/fuzz, default 0)")
         sp.add_argument("--color", choices=["auto", "always", "never"], default="auto",
                         help="ANSI color mode (default: auto, off when piped)")
+        sp.add_argument("--json", action="store_true",
+                        help="emit NDJSON findings on stdout (logs go to stderr)")
+        sp.add_argument("--quiet", action="store_true",
+                        help="suppress banners/summary/info lines, keep findings")
 
     sp = sub.add_parser("recon", help="subdomain enum + live probe + tech")
     common(sp)
@@ -1599,6 +2321,23 @@ examples:
     sp.add_argument("-w", "--wordlist", help="wordlist path (default builtin)")
     sp.add_argument("--ext", help="comma ext list to append, e.g. php,bak,old")
 
+    sp = sub.add_parser("fuzz", help="parameter fuzzer + host-header probes")
+    common(sp)
+    sp.add_argument("--max-urls", type=int, default=10,
+                    help="max parameterized URLs to fuzz (default 10)")
+    sp.add_argument("--max-params", type=int, default=8,
+                    help="max params per URL (default 8)")
+    sp.add_argument("--no-host-header", action="store_true",
+                    help="skip Host / X-Forwarded-Host probes")
+
+    sp = sub.add_parser("cors", help="CORS misconfiguration check")
+    common(sp)
+    sp.add_argument("--max-urls", type=int, default=10,
+                    help="max URLs to check (default 10)")
+
+    sp = sub.add_parser("takeover", help="subdomain takeover detector (CNAME + fingerprints)")
+    common(sp)
+
     sp = sub.add_parser("all", help="recon + urls + secrets")
     common(sp)
     sp.add_argument("--limit", type=int, default=5000)
@@ -1608,6 +2347,7 @@ examples:
 
 
 def main():
+    global QUIET, JSON_MODE
     if hasattr(sys.stdout, "reconfigure"):
         try:
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -1615,9 +2355,12 @@ def main():
             pass
     p = build_parser()
     args = p.parse_args()
-    init_ui(getattr(args, "color", "auto"))
+    QUIET = bool(getattr(args, "quiet", False))
+    JSON_MODE = bool(getattr(args, "json", False))
+    init_ui("never" if (QUIET or JSON_MODE) else getattr(args, "color", "auto"))
 
-    if args.cmd in ("recon", "urls", "secrets", "all") and not args.domain and not args.url:
+    if args.cmd in ("recon", "urls", "secrets", "all", "fuzz", "cors", "takeover") \
+            and not args.domain and not args.url:
         p.error("--domain or --url required")
     if args.cmd == "dirs" and not args.url:
         p.error("dirs requires --url")
@@ -1631,7 +2374,8 @@ def main():
     t0 = time.time()
     try:
         {"recon": cmd_recon, "urls": cmd_urls, "secrets": cmd_secrets,
-         "dirs": cmd_dirs, "all": cmd_all}[args.cmd](args)
+         "dirs": cmd_dirs, "fuzz": cmd_fuzz, "cors": cmd_cors,
+         "takeover": cmd_takeover, "all": cmd_all}[args.cmd](args)
     except KeyboardInterrupt:
         log("\n[!] interrupted")
         sys.exit(130)
