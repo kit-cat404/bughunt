@@ -12,6 +12,7 @@ passive subdomain enum → DNS resolve → live probe → tech fingerprint
       → param fuzz / hidden params / CORS / takeover / GraphQL / OpenAPI
       → source map exposure + embedded-source secret scan
       → HTTP security header / CSP / HSTS / cookie-flag audit
+      → redirect chain audit (hop-by-hop) + open-redirect param probes
       → report → diff vs baseline → multi-run history → scheduled watch
       → export (HTML/PDF report, checklist.md, findings.csv)
 ```
@@ -86,6 +87,17 @@ What it does differently:
   issues (`__Host-`/`__Secure-`). Cookies with sensitive-sounding names are bumped to medium;
   **cookie values are never stored** — only name and attributes. Duplicate CSP headers are all
   evaluated (a weakness is only flagged when every policy allows it).
+- **Redirect chain & open-redirect audit** — `bh.py redirects` traces each candidate URL
+  hop-by-hop with **no auto-follow** (`-u URL` or `-d domain`, read-only GET): every
+  301/302/303/307/308 `Location` is resolved and recorded, chains stop at loops, `--max-hops`
+  (default 10), non-HTTP schemes (`javascript:`/`data:`/`vbscript:`), challenge pages or transport
+  errors, and a redirect that leaves the target's registrable domain is **recorded but never
+  requested** (`stopped: external`). Flags HTTPS→HTTP downgrade hops (medium), dangerous non-HTTP
+  `Location` schemes (low), loops, long chains (>5 hops), truncation, HTML meta-refresh, external
+  JS `location` redirects and info-level off-scope hops. It also probes up to 5 redirect-ish or
+  URL-valued query parameters (or `--no-probe` to skip) with a reserved `bhro<hex>.example`
+  payload that is never fetched; reflection in the `Location` header, meta refresh or JS redirect
+  becomes a high `redirect-open-param` finding (ref `redirect:param:<name>`).
 - **Retest diff mode** — `bh.py diff --old <prev> --new <cur>` compares two output directories
   and highlights **new** and **resolved** findings/modules, writes `diff.md` + `diff.json`, and
   `--fail-on-new` exits 2 when new medium/high/critical findings appear (CI-friendly).
@@ -138,6 +150,7 @@ python bh.py recon -d target.com
 | `jwt`     | Offline JWT audit (reads `secrets.json`, `--token`, `--file`; no requests): decode claims, `alg=none`/unsigned, weak HMAC secret crack, risky headers/claims, `jwt.json` + report |
 | `sourcemaps` | Source map exposure audit: `SourceMap`/`X-SourceMap` headers, `sourceMappingURL` directives, inline `data:` maps, guessed `<js>.map`; parses v3 maps + scans embedded `sourcesContent` for secrets |
 | `headers` | HTTP security header + cookie audit (read-only GET): CSP `unsafe-inline`/`unsafe-eval`/wildcard/report-only, HSTS, XFO/XCTO/Referrer-Policy/Permissions-Policy, server banner disclosure, cookie `Secure`/`HttpOnly`/`SameSite`/prefix flags (cookie values never stored) |
+| `redirects` | Redirect chain audit (hop-by-hop, no auto-follow, never follows off-scope hosts) + open-redirect query-parameter probes (`--no-probe` to skip): downgrade, non-HTTP `Location`, loop, long/truncated chain, meta-refresh, external JS redirect, open param |
 | `dirs`    | Directory brute force with soft-404 detection, WAF/challenge filtering, redirect reporting, adaptive retry and `--delay` throttling |
 | `fuzz`    | Parameter fuzzer: raw XSS reflection, SQL error strings, open redirect, path traversal + `Host` / `X-Forwarded-Host` injection probes; opt-in `--post-json` / `--post-form` body fuzzing |
 | `cors`    | CORS check: arbitrary-origin reflection, `null` origin, wildcard, credentialed preflight |
@@ -150,7 +163,7 @@ python bh.py recon -d target.com
 | `watch`   | Monitor cycles into `ROOT/run-<timestamp>`: full/selected modules per cycle, diff vs accumulated state, auto history, `--fail-on-new` exits 2 |
 | `export`  | Export a run dir to self-contained `report.html`, native `report.pdf`, `checklist.md`, formula-safe `findings.csv`, `export.json` (filters, hints, finding IDs) |
 | `config`  | Show resolved config/profile (secrets redacted), print path, or write an example `--init` |
-| `all`     | `recon` + `urls` + `secrets` + offline `jwt` in one pass; add `--active` to chain `takeover` + `cors` + `fuzz` + `graphql` + `api` + `sourcemaps` + `headers` |
+| `all`     | `recon` + `urls` + `secrets` + offline `jwt` in one pass; add `--active` to chain `takeover` + `cors` + `fuzz` + `graphql` + `api` + `sourcemaps` + `headers` + `redirects` |
 
 ## Usage
 
@@ -228,6 +241,12 @@ python bh.py headers -u https://target.com
 python bh.py headers -d target.com --max-urls 10
 python bh.py headers -d target.com --json --quiet | jq -c 'select(.event=="finding")'
 
+# 10h. Redirect chain audit + open-redirect param probes (read-only GET, no auto-follow)
+python bh.py redirects -u https://target.com/login
+python bh.py redirects -d target.com --max-urls 10 --max-hops 10
+python bh.py redirects -u "https://target.com/login?next=/home" --no-probe
+python bh.py redirects -d target.com --json --quiet | jq -c 'select(.event=="finding")'
+
 # 11. NDJSON for jq / CI (logs stay on stderr)
 python bh.py fuzz -d target.com --json --quiet | jq -c 'select(.severity=="high")'
 
@@ -267,7 +286,7 @@ python bh.py history --root ./bh_runs --only fuzz,params,graphql
 # 13f. Continuous monitoring / scheduled regression cycles
 python bh.py watch -d target.com --root ./bh_runs                 # one full cycle
 python bh.py watch -d target.com --root ./bh_runs --params        # full cycle + hidden params
-python bh.py watch -d target.com --root ./bh_runs --modules takeover,cors,fuzz,graphql,api,sourcemaps,headers,params
+python bh.py watch -d target.com --root ./bh_runs --modules takeover,cors,fuzz,graphql,api,sourcemaps,headers,redirects,params
 python bh.py watch -d target.com --root ./bh_runs --iterations 6 --interval 3600
 python bh.py watch -u https://target.com/api/me --root ./bh_runs --modules params,fuzz,cors,graphql,api
 python bh.py watch -d target.com --root ./bh_runs --fail-on-new   # exit 2 on new med/high
@@ -655,6 +674,98 @@ cookie attributes. It never sends POST/DELETE or any state-changing request.
   clickjacking framing for XFO, cookie capture for `Secure`) using your own authorized test
   session — never other users' cookies. See the built-in finding hints.
 
+## Redirect chain audit (`redirects`)
+
+```bash
+# single URL (read-only GET, hops followed manually without auto-redirect)
+python bh.py redirects -u https://target.com/login
+
+# domain mode: cached urls.json -> hosts.json -> live discovery (fallback domain / www)
+python bh.py redirects -d target.com --max-urls 10 --max-hops 10
+
+# passive chain trace only (skip open-redirect parameter probes)
+python bh.py redirects -u "https://target.com/login?next=/home" --no-probe
+
+# NDJSON findings for jq / CI
+python bh.py redirects -d target.com --json --quiet | jq -c 'select(.event=="finding")'
+```
+
+`redirects` audits redirect behaviour: it walks each redirect chain one hop at a time (requests
+are sent with redirect-following disabled, every `Location` is resolved and recorded), inspects
+the final HTML for meta-refresh / JS redirects, and probes redirect-ish query parameters for
+open-redirect reflection. Only GET requests are sent.
+
+- **Candidates** (`-d domain`): cached `urls.json` URLs (`param_urls`, `kw_urls`, `urls`), then
+  live hosts from `hosts.json` (`url`, or `https://<host>/`), then base URLs from live HTML
+  discovery when the list is still under the cap; when nothing is found it falls back to
+  `https://<domain>/` and `https://www.<domain>/`. Out-of-scope hosts and static assets
+  (`.js`, `.css`, images, fonts, archives…) are skipped. Capped by `--max-urls` (default 10).
+  `-u URL` traces exactly one URL.
+- **Scope** — with `-d domain` the scope is that domain and its subdomains; with `-u URL` it is
+  the registrable base domain of the URL (exact host for IPs / `localhost` / single labels).
+  A redirect hop whose resolved target leaves scope is recorded in the chain and flagged
+  (`redirect-external`, info) but **never requested** — the trace stops with `stopped:
+  "external"`. Likewise chains stop at loops (`stopped: "loop"`), `--max-hops` (default 10,
+  `stopped: "max-hops"`, `truncated: true`), dangerous non-HTTP `Location` schemes
+  (`javascript:`, `data:`, `vbscript:` → `stopped: "non-http"`), challenge pages
+  (`stopped: "challenge"`) and transport errors (`stopped: "error"`). `mailto:`/`tel:`-style
+  `Location` values are not followed and not flagged.
+- **Trace details** — only `301/302/303/307/308` with a `Location` header continue the chain;
+  relative targets are resolved with `urljoin`. Each hop stored in `chain` is
+  `{url, status, location, resolved}` (URLs truncated at 500 chars, raw `Location` at 300). A
+  challenge/interstitial on the first hop skips the URL entirely (no record); a challenge on a
+  later hop is recorded and stops the walk. Non-2xx final responses (404/500) are still recorded.
+- **Final-page checks** — only when the chain ended normally on an HTTP 200: the final body
+  (64 KB cap) is scanned for `<meta http-equiv="refresh" content="...url=...">` (any target →
+  `redirect-meta-refresh`, low) and for absolute / protocol-relative JS redirects
+  (`location = "..."`, `location.href = "..."`, `location.replace/assign("...")`); a JS redirect
+  to an out-of-scope host becomes `redirect-js-redirect` (low), same-scope/relative ones are
+  ignored.
+- **Open-redirect probes** — for up to 5 query parameters on the candidate URL whose name looks
+  redirect-ish (`redirect`, `redirect_uri`, `redirect_url`, `redir`, `return`, `return_to`,
+  `return_url`, `next`, `url`, `uri`, `goto`, `go`, `target`, `dest`, `destination`, `continue`,
+  `callback`, `back`, `forward`, `link`, `to`, `out`, `r`, `u`, `location`, `view`) or whose
+  value starts with `http://`, `https://`, `/` or `//`, the parameter value is replaced with
+  `https://bhro<6 hex>.example/` (reserved `.example` TLD — **never requested**; the probe GET
+  does not follow redirects). The param is open when the `Location` header targets the probe
+  host, or the response body (status < 400) contains the probe host inside a meta-refresh or JS
+  redirect target. `--no-probe` disables all parameter probes. Every request honors `--delay`.
+- **Finding types** — sorted by severity (critical → info), then type, then `ref`; capped at 40
+  per URL (`findings_truncated` set when clipped):
+  - `redirect-open-param` (**high**, ref `redirect:param:<name>`) — the probe payload was
+    reflected into `Location` / meta-refresh / JS redirect;
+  - `redirect-downgrade` (**medium**, ref `redirect:hop:<idx>:downgrade`) — an HTTPS hop points
+    to `http://`;
+  - `redirect-external` (**info**, ref `redirect:hop:<idx>:external`) — a hop leaves the target
+    scope (often benign: SSO, CDN, payment pages);
+  - `redirect-to-non-http` (**low**, ref `redirect:hop:<idx>:non-http`) — `Location` uses
+    `javascript:`, `data:` or `vbscript:`;
+  - `redirect-loop` (**low**, ref `redirect:chain:loop`) — a resolved target was already visited;
+  - `redirect-chain-long` (**low**, ref `redirect:chain:long`) — more than 5 redirect hops;
+  - `redirect-chain-truncated` (**low**, ref `redirect:chain:truncated`) — still redirecting
+    when `--max-hops` was reached;
+  - `redirect-meta-refresh` (**low**, ref `redirect:meta-refresh`) — final HTML has a meta
+    refresh (evidence shows its target);
+  - `redirect-js-redirect` (**low**, ref `redirect:js-redirect`) — final HTML redirects via
+    client-side JS to an out-of-scope host.
+- **Output** — `redirects.json` holds one record per traced URL: `url`, `final_url`,
+  `final_status`, `hops`, `redirected`, `loop`, `truncated`, `stopped`, `chain`, `probes`
+  (`param`, `payload`, `status`, `location`, `open`, `evidence`), `meta_refresh`, `js_redirect`,
+  `findings_truncated`, `findings`. Re-runs into the same `-o` merge by URL; records for URLs
+  that were re-probed and returned no trace (challenge/transport error) are dropped. `report.md`
+  gets a Redirect Chain Audit section (per-URL table, hop table capped at 100 rows, findings
+  table) and `Redirect audits` / `Redirect findings` summary rows; NDJSON emits
+  `event: "redirect_audit"` per URL (final URL/status, hops, loop, truncated, stopped, probe and
+  finding counts) and `event: "finding"` per finding. `export`, `diff`, `history`, `watch` and
+  `all --active` understand the `redirects` module (`redirects.json`).
+- **Read-only + verification** — all requests are GETs; the `.example` probe payload resolves
+  nowhere and is never contacted. An open redirect is only worth reporting with proven impact
+  chain (OAuth code/token theft, SSO bypass, phishing, cache poisoning): confirm it manually
+  with a neutral domain **you control** (never a real attacker site), capture the `302` +
+  `Location`, and check `redirect-downgrade` / `redirect-external` hops with `curl -sI`.
+  External hops, meta-refresh and long chains are usually benign/hygiene issues — see the
+  built-in finding hints.
+
 ## Retest / diff mode
 
 ```bash
@@ -669,8 +780,9 @@ python bh.py diff --old ./out_before --new ./out_after
 paths with status, `fuzz.json` → fuzz findings + reflected host headers, `cors.json`,
 `takeover.json` → confirmed/dangling/potential, `graphql.json`, `api.json`, `jwt.json` → offline
 token findings, `sourcemaps.json` → source map exposure + embedded-source secrets,
-`headers.json` → security header/CSP/HSTS/cookie-flag findings, `params.json`) and compares
-by stable keys, so wording/token changes in evidence don't create false "new" findings.
+`headers.json` → security header/CSP/HSTS/cookie-flag findings, `redirects.json` → redirect
+chain + open-redirect findings, `params.json`) and compares by stable keys, so wording/token
+changes in evidence don't create false "new" findings.
 
 - Outputs `diff.md` and `diff.json` into `-o DIR` (default `<new>/diff`).
 - Each new/resolved item is printed and emitted as NDJSON (`event: "diff"`, `change: "new" |
@@ -734,7 +846,7 @@ across them.
 - **Run selection** — `--runs DIR [DIR...]` uses the directories in the order given. `--root DIR`
   takes every immediate subdirectory containing a known module JSON file (`hosts.json`,
   `secrets.json`, `dirs.json`, `fuzz.json`, `cors.json`, `takeover.json`, `graphql.json`,
-  `api.json`, `jwt.json`, `sourcemaps.json`, `headers.json`, `params.json`), sorted naturally (`run2` before `run10`); if the root itself is a run dir it is
+  `api.json`, `jwt.json`, `sourcemaps.json`, `headers.json`, `redirects.json`, `params.json`), sorted naturally (`run2` before `run10`); if the root itself is a run dir it is
   used directly.
 - **Per-module state** — each module is compared against its latest known state, so a module
   that was skipped in an intermediate run is carried over (listed under `skipped_modules`) and is
@@ -753,14 +865,14 @@ across them.
 ## Continuous monitoring (`watch`)
 
 ```bash
-# one full cycle (recon → urls → secrets → jwt → takeover → cors → fuzz → graphql → api → sourcemaps → headers)
+# one full cycle (recon → urls → secrets → jwt → takeover → cors → fuzz → graphql → api → sourcemaps → headers → redirects)
 python bh.py watch -d target.com --root ./bh_runs
 
 # include hidden-param discovery, then monitor hourly for 6 cycles
 python bh.py watch -d target.com --root ./bh_runs --params --iterations 6 --interval 3600
 
 # active-only cycle on cached runs (fast; needs a previous run or --seed)
-python bh.py watch -d target.com --root ./bh_runs --modules takeover,cors,fuzz,graphql,api,sourcemaps,headers,params
+python bh.py watch -d target.com --root ./bh_runs --modules takeover,cors,fuzz,graphql,api,sourcemaps,headers,redirects,params
 
 # monitor one endpoint (URL mode: cors,fuzz,graphql,api,params)
 python bh.py watch -u https://target.com/api/me --root ./bh_runs --modules params,fuzz,cors,api
@@ -773,16 +885,17 @@ python bh.py watch -d target.com --root ./bh_runs --fail-on-new --color never
 
 - **Cycles** — each cycle writes `ROOT/run-<timestamp>/` and runs the selected modules into it.
   `--iterations N` (default 1, `0` = until Ctrl+C) and `--interval SECONDS` control the loop.
-- **Module selection** — `--modules recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps,headers,params`
+- **Module selection** — `--modules recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps,headers,redirects,params`
   (canonical order is always used). Defaults: domain mode = full pipeline without `params`
-  (add `--params`), i.e. `recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps,headers`;
+  (add `--params`), i.e. `recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps,headers,redirects`;
   URL mode (`-u`)
   = `cors,fuzz,graphql,params` (`api` is URL-capable and allowed when selected explicitly).
-  Domain-only modules (`recon`, `urls`, `secrets`, `jwt`, `takeover`, `sourcemaps`, `headers`) are rejected
-  with `-u`.
+  Domain-only modules (`recon`, `urls`, `secrets`, `jwt`, `takeover`, `sourcemaps`, `headers`,
+  `redirects`) are rejected with `-u`.
   `-w/--wordlist` is passed to `params` (param names) and to `jwt` (HMAC secret candidates);
   `--max-files` (default 25) and `--no-guess` are passed to `sourcemaps`; `--max-urls` is passed
-  to `headers` (domain mode).
+  to `headers` and `redirects` (domain mode); `--max-hops` (default 10) and `--no-probe` are
+  passed to `redirects`.
 - **Cache seeding** — when a cycle skips `recon`/`urls`/`secrets`, `hosts.json`/`urls.json`/
   `secrets.json` are copied from `--seed DIR` or the newest previous run dir that has them, so
   active-only cycles (including `jwt`-only cycles) work across invocations. The seeded files
@@ -891,7 +1004,7 @@ box at the end of every command.
 
 ```
   ────────────────────────────────────────────────────────────────
-  ◆ bh.py v1.12  · Bug Hunter Lite  · zero-dep recon
+  ◆ bh.py v1.13  · Bug Hunter Lite  · zero-dep recon
   ────────────────────────────────────────────────────────────────
 
   ╭────────────────────────────────────────────────────────────────╮
@@ -938,6 +1051,7 @@ bh_out/<domain>/
 ├── jwt.json       # offline JWT audit: token metadata, bounded claims, weak-secret crack, findings
 ├── sourcemaps.json  # exposed source maps: sources, embedded-source counts, secrets, findings
 ├── headers.json   # per-URL security headers/CSP/HSTS summary, cookie attributes (no values), findings
+├── redirects.json # per-URL redirect chain hops, final status, probes, meta/JS redirects, findings
 ├── params.json    # per-URL hidden-param discovery: baseline/control, accepted params, findings
 └── report.md      # cumulative report
 ```
@@ -955,7 +1069,8 @@ results (with redirect targets), parameter fuzzing, host-header injection, CORS
 misconfiguration, takeover candidates, GraphQL endpoints/findings, OpenAPI/Swagger specs
 (sensitive operations + declared auth), offline JWT analysis (token metadata, claims keys,
 findings), source map exposure (map table, findings, sample source paths), HTTP header & cookie
-audit (per-URL table, findings, cookie attributes without values), hidden parameter
+audit (per-URL table, findings, cookie attributes without values), redirect chain audit
+(per-URL final status/hops/stopped, hop table, findings), hidden parameter
 discovery (accepted params + follow-up findings), and a next-steps checklist.
 
 ## How detection works
@@ -1092,6 +1207,19 @@ parse time — the value is never kept. Findings: `header-csp-unsafe-inline` (me
 HSTS subdomain, Referrer-Policy, Permissions-Policy, SameSite=None and server-disclosure
 findings.
 
+**Redirects** (`redirects`) — requests candidates without redirect-following and walks each
+chain hop-by-hop: only `301/302/303/307/308` with a `Location` header continue, targets are
+resolved with `urljoin`, and the walk stops before ever requesting a hop that leaves the scope
+(registrable base domain for `-u`, the `-d` domain for domain mode), at a revisited URL (loop),
+at `--max-hops` (default 10), at `javascript:`/`data:`/`vbscript:` `Location` values, at challenge
+pages or on transport errors. An HTTPS→HTTP hop is a medium downgrade finding; off-scope hops
+(info), dangerous schemes, loops, chains over 5 hops and truncation are lower-severity findings.
+A final HTTP 200 body is scanned for meta-refresh and absolute/protocol-relative JS
+`location` redirects (external JS targets only are flagged). Redirect-ish or URL-valued query
+params (max 5) are probed with `https://bhro<hex>.example/` (reserved TLD, never fetched);
+reflection of the probe host in `Location`, a meta-refresh or a JS redirect is a high
+`redirect-open-param` finding. Findings are sorted by severity and capped at 40 per URL.
+
 **Diff** (`diff`) — loads module files from the baseline and current directories, normalizes
 each finding to a stable key (module, type, URL, param, location, plus status/digest where it
 matters: dirs status, secret value hash, host name), and compares. Modules absent from the new
@@ -1122,7 +1250,7 @@ dirs. No extra requests beyond the selected modules' normal behavior.
 
 **Export** (`export`) — collects the same normalized findings as `diff`/`history` from a local
 run directory (no network requests), deduplicates by key, clamps severities, sorts by severity
-and assigns `F-NNN` IDs. Each item gets a verification hint matched from its type (67 specific
+and assigns `F-NNN` IDs. Each item gets a verification hint matched from its type (77 specific
 patterns plus a generic fallback) and a fixed 5-step checklist. The HTML report is generated
 from escaped strings with inline CSS/JS only; the PDF is assembled directly (PDF 1.4 objects,
 Helvetica/Bold/Courier base-14 fonts, simple word wrapping using the standard AFM widths, xref
@@ -1147,7 +1275,7 @@ table and trailer); CSV cells are passed through formula-injection neutralizatio
   credentialed cross-origin read to be high impact.
 - `takeover` only checks CNAME-based candidates; NS/MX delegation and wildcard DNS
   takeovers are out of scope.
-- `--active` on `all` chains `takeover` → `cors` → `fuzz` → `graphql` → `api` → `sourcemaps` → `headers`
+- `--active` on `all` chains `takeover` → `cors` → `fuzz` → `graphql` → `api` → `sourcemaps` → `headers` → `redirects`
   after `recon`/`urls`/`secrets`; it sends active probes, so use it only on assets inside your
   written scope. `params` is intentionally not part of `all --active` — run it separately on
   URLs worth the extra requests.
@@ -1192,6 +1320,14 @@ table and trailer); CSV cells are passed through formula-injection neutralizatio
   mode, `--max-urls` default 10, `-d` falls back to `https://domain/` + `https://www.domain/`
   when no hosts/URLs are cached); at most 50 cookies per response are parsed and at most 80
   findings per URL are stored (`findings_truncated`), challenge/transport failures are skipped.
+- `redirects` findings are leads: `redirect-open-param` is the only high-severity one and must
+  be confirmed manually with a neutral domain you control (never a live attacker site) and a
+  real impact chain before reporting; `redirect-external`, `redirect-meta-refresh`,
+  `redirect-chain-long` and `redirect-loop` are usually benign or hygiene issues. The trace
+  never requests an off-scope redirect target, and the `.example` probe payload is never
+  fetched, but the probe GETs themselves hit the target URL once per probed parameter
+  (max 5, `--no-probe` disables them); chains are capped at `--max-hops` (default 10) and at
+  most 40 findings are kept per URL.
 - `diff` compares only the files present in both output directories; modules missing in the
   new run are ignored rather than marked fixed. Evidence wording changes don't count as new
   findings (keys are structural), except secret values whose digest changed (rotation).
@@ -1246,6 +1382,7 @@ table and trailer); CSV cells are passed through formula-injection neutralizatio
 - [x] Offline JWT audit + weak HMAC secret cracking (`jwt`) — v1.10
 - [x] JS source map exposure audit + embedded-source secret scan (`sourcemaps`) — v1.11
 - [x] HTTP security header / CSP / HSTS / cookie-flag audit (`headers`) — v1.12
+- [x] Redirect chain audit + open-redirect param probes (`redirects`) — v1.13
 
 ## Legal
 

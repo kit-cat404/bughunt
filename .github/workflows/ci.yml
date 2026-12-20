@@ -39,6 +39,7 @@ jobs:
           python bh.py jwt -h
           python bh.py sourcemaps -h
           python bh.py headers -h
+          python bh.py redirects -h
           python bh.py params -h
           python bh.py diff -h
           python bh.py history -h
@@ -295,9 +296,9 @@ jobs:
 
           # v1.7: watch module selection + cycle args
           wm, werr = bh.normalize_watch_modules(None, False, False)
-          assert werr is None and wm == ["recon", "urls", "secrets", "jwt", "takeover", "cors", "fuzz", "graphql", "api", "sourcemaps", "headers"], wm
+          assert werr is None and wm == ["recon", "urls", "secrets", "jwt", "takeover", "cors", "fuzz", "graphql", "api", "sourcemaps", "headers", "redirects"], wm
           wm, werr = bh.normalize_watch_modules(None, False, True)
-          assert wm[-2:] == ["headers", "params"] and len(wm) == 12 and "jwt" in wm, wm
+          assert wm[-2:] == ["redirects", "params"] and len(wm) == 13 and "jwt" in wm, wm
           wm, werr = bh.normalize_watch_modules(None, True, False)
           assert wm == ["cors", "fuzz", "graphql", "params"], wm
           wm, werr = bh.normalize_watch_modules("params, fuzz,cors", True, False)
@@ -634,12 +635,12 @@ jobs:
                   "openapi-sensitive-endpoint", "openapi-sensitive-unauth-endpoint"]
               h9 = bh.compute_history([new9, old9])
               assert h9["timeline"][1]["new_high_medium"] == 1 and "api" in h9["timeline"][0]["modules"]
-              assert bh.RUN_MODULE_FILES[-5] == "api.json" and bh.RUN_MODULE_FILES[-4] == "jwt.json"
+              assert bh.RUN_MODULE_FILES[-6] == "api.json" and bh.RUN_MODULE_FILES[-5] == "jwt.json"
 
           wm9, werr9 = bh.normalize_watch_modules(None, False, False)
-          assert "api" in wm9 and wm9[-4:] == ["graphql", "api", "sourcemaps", "headers"], wm9
+          assert "api" in wm9 and wm9[-5:] == ["graphql", "api", "sourcemaps", "headers", "redirects"], wm9
           wm9, werr9 = bh.normalize_watch_modules(None, False, True)
-          assert wm9[-2:] == ["headers", "params"] and len(wm9) == 12, wm9
+          assert wm9[-2:] == ["redirects", "params"] and len(wm9) == 13, wm9
           wm9, werr9 = bh.normalize_watch_modules("api,fuzz", True, False)
           assert werr9 is None and wm9 == ["fuzz", "api"], (wm9, werr9)
           wm9, werr9 = bh.normalize_watch_modules("api", True, False)
@@ -743,7 +744,7 @@ jobs:
               with open(_wlp, "w", encoding="utf-8") as f:
                   f.write("# c" + chr(10) + " alpha " + chr(10) + chr(10) + "beta" + chr(10))
               assert bh.load_jwt_wordlist(_wlp) == ["alpha", "beta"]
-          assert len(bh.FINDING_HINTS) == 67
+          assert len(bh.FINDING_HINTS) == 77
           for _t in ("jwt-alg-none", "jwt-unsigned", "jwt-weak-secret", "jwt-missing-exp",
                      "jwt-expired", "jwt-long-lived", "jwt-not-yet-valid", "jwt-kid-header",
                      "jwt-remote-key-header", "jwt-privileged-claims", "jwt-pii-claims",
@@ -775,7 +776,7 @@ jobs:
               assert "## JWT Analysis" in _rt and "| JWTs analyzed | 2 |" in _rt
               assert "| JWT findings | %d |" % len(_jr) in _rt
               assert "Tokens signed with a cracked HMAC secret" in _rt
-              assert "authorized test account" in _rt and "12. Re-run later" in _rt
+              assert "authorized test account" in _rt and "13. Re-run later" in _rt
               _rdir = _os.path.join(td, "jwt_redact")
               _os.makedirs(_rdir)
               _rtok = _mkjwt({"sub": "r", "exp": _now + 3600}, secret="secret")
@@ -842,9 +843,9 @@ jobs:
 
           wm10, werr10 = bh.normalize_watch_modules(None, False, False)
           assert wm10 == ["recon", "urls", "secrets", "jwt", "takeover", "cors", "fuzz",
-                          "graphql", "api", "sourcemaps", "headers"], wm10
+                          "graphql", "api", "sourcemaps", "headers", "redirects"], wm10
           wm10, werr10 = bh.normalize_watch_modules(None, False, True)
-          assert wm10[-2:] == ["headers", "params"] and len(wm10) == 12 and "jwt" in wm10, wm10
+          assert wm10[-2:] == ["redirects", "params"] and len(wm10) == 13 and "jwt" in wm10, wm10
           wm10, werr10 = bh.normalize_watch_modules("jwt", True, False)
           assert wm10 is None and "require --domain" in werr10, werr10
           wm10, werr10 = bh.normalize_watch_modules("jwt,params", False, False)
@@ -855,7 +856,7 @@ jobs:
                                               "--no-crack", "--max-tokens", "5", "--json"])
           assert _jp.cmd == "jwt" and _jp.token == ["a.b.c", "d.e.f"] and _jp.no_crack is True
           assert _jp.max_tokens == 5 and _jp.json is True and _jp.out is None
-          assert bh.RUN_MODULE_FILES[-5:] == ("api.json", "jwt.json", "sourcemaps.json", "headers.json", "params.json")
+          assert bh.RUN_MODULE_FILES[-6:] == ("api.json", "jwt.json", "sourcemaps.json", "headers.json", "redirects.json", "params.json")
           _src_all = __import__("inspect").getsource(bh.cmd_all)
           assert "cmd_jwt(" in _src_all and "jwt findings" in _src_all
 
@@ -1039,7 +1040,7 @@ jobs:
                                encoding="utf-8").read()
                   assert "## Source Map Exposure" in _rt11 and "| Source maps found | 1 |" in _rt11
                   assert "| Source map findings | 5 |" in _rt11
-                  assert "10. For exposed source maps" in _rt11 and "12. Re-run later" in _rt11
+                  assert "10. For exposed source maps" in _rt11 and "13. Re-run later" in _rt11
                   assert _jwt11 not in _rt11 and "(redacted)" in _rt11
 
                   # domain mode from urls.json + out-of-scope filter + stale removal on re-run
@@ -1129,7 +1130,7 @@ jobs:
           assert _wm11 is None and "require --domain" in _we11, _we11
           _wm11, _we11 = bh.normalize_watch_modules("sourcemaps", False, False)
           assert _wm11 == ["sourcemaps"] and _we11 is None
-          assert bh.WATCH_MODULES[-3:] == ("sourcemaps", "headers", "params")
+          assert bh.WATCH_MODULES[-4:] == ("sourcemaps", "headers", "redirects", "params")
           assert "sourcemaps" not in bh.WATCH_URL_MODULES
           _ap11 = bh.build_parser().parse_args(["all", "-d", "example.com", "--active"])
           assert _ap11.max_files is None and _ap11.no_guess is False
@@ -1214,7 +1215,7 @@ jobs:
           _rk12 = [bh.HEADERS_SEV_ORDER[f["severity"]] for f in _rec12["findings"]]
           assert _rk12 == sorted(_rk12)
           assert "v0" not in _json.dumps(_rec12) and "v59" not in _json.dumps(_rec12)
-          assert len(bh.FINDING_HINTS) == 67
+          assert len(bh.FINDING_HINTS) == 77
           for _hint_t12 in ("header-csp-missing", "header-csp-report-only", "header-csp-unsafe-inline",
                             "header-csp-unsafe-eval", "header-csp-wildcard", "header-hsts-missing",
                             "header-hsts-short", "header-hsts-no-subdomains", "header-xcto-missing",
@@ -1403,7 +1404,7 @@ jobs:
                   _rep12 = open(_os.path.join(_hd_out12, "report.md"), encoding="utf-8").read()
                   assert "## HTTP Header & Cookie Audit" in _rep12
                   assert "| Header audits | 1 |" in _rep12 and "| Header audit findings | 19 |" in _rep12
-                  assert "11. For header/cookie findings" in _rep12 and "12. Re-run later" in _rep12
+                  assert "11. For header/cookie findings" in _rep12 and "13. Re-run later" in _rep12
                   assert "| `session` | **no** | **no** | - | / | - | yes |" in _rep12
                   for _s12 in _secrets12:
                       assert _s12 not in _rep12, _s12
@@ -1511,13 +1512,14 @@ jobs:
 
           _hp12 = bh.build_parser().parse_args(["headers", "-u", "https://x.test", "--max-urls", "4"])
           assert _hp12.cmd == "headers" and _hp12.max_urls == 4
-          assert bh.WATCH_MODULES[-3:] == ("sourcemaps", "headers", "params"), bh.WATCH_MODULES
+          assert bh.WATCH_MODULES[-4:] == ("sourcemaps", "headers", "redirects", "params"), bh.WATCH_MODULES
           assert "headers" not in bh.WATCH_URL_MODULES
           _wm12, _we12 = bh.normalize_watch_modules(None, False, False)
           assert _we12 is None and _wm12 == ["recon", "urls", "secrets", "jwt", "takeover", "cors",
-                                             "fuzz", "graphql", "api", "sourcemaps", "headers"], _wm12
+                                             "fuzz", "graphql", "api", "sourcemaps", "headers",
+                                             "redirects"], _wm12
           _wm12, _we12 = bh.normalize_watch_modules(None, False, True)
-          assert _wm12[-2:] == ["headers", "params"] and len(_wm12) == 12, _wm12
+          assert _wm12[-2:] == ["redirects", "params"] and len(_wm12) == 13, _wm12
           _wm12, _we12 = bh.normalize_watch_modules("headers", True, False)
           assert _wm12 is None and "require --domain" in _we12, _we12
           _wm12, _we12 = bh.normalize_watch_modules("headers", False, False)
@@ -1527,6 +1529,507 @@ jobs:
           assert _src_h12.index("cmd_sourcemaps(ns)") < _src_h12.index("cmd_headers(ns)")
           assert "headers" in __import__("inspect").getsource(bh.cmd_diff)
           assert "cmd_headers" in __import__("inspect").getsource(bh.cmd_watch)
+
+          # v1.13: redirect chain audit + open-redirect param probes (unit + local HTTP E2E)
+          import threading as _th13, urllib.parse as _up13, contextlib as _ctx13, io as _io13, copy as _copy13
+          from http.server import BaseHTTPRequestHandler as _H13B, ThreadingHTTPServer as _S13S
+
+          # unit: scope helpers / meta / js / param names / record builder / caps
+          _b13 = "https://app.example.com/"
+          assert bh._redirects_scope_of("https://app.example.co.uk/x") == "example.co.uk"
+          assert bh._redirects_scope_of("http://127.0.0.1:8080/x") == "127.0.0.1"
+          assert bh._redirects_scope_of("http://localhost:3000/") == "localhost"
+          assert bh._redirects_scope_of("app.example.com") == "example.com"
+          assert bh._redirects_scope_of("") == ""
+          assert bh._redirects_related("sub.example.com", "example.com") is True
+          assert bh._redirects_related("example.com", "example.com") is True
+          assert bh._redirects_related("notexample.com", "example.com") is False
+          assert bh._redirects_related("anything.tld", "") is True
+          assert bh._redirects_host("https://App.Example.com:8443/x") == "app.example.com"
+          assert bh._redirects_scheme("https://x/") == "https"
+          assert bh._redirects_host("::::") == ""
+          assert bh._redirects_find_meta('<meta http-equiv="refresh" content="0; url=/final">') == "/final"
+          assert bh._redirects_find_meta("<META content='0;URL=/x' http-equiv='Refresh'>") == "/x"
+          assert bh._redirects_find_meta('<meta content="5; url=https://evil.example/a" http-equiv="refresh">') == "https://evil.example/a"
+          assert bh._redirects_find_meta('<meta name="viewport" content="width=device-width">') == ""
+          assert bh._redirects_find_meta('<meta http-equiv="refresh" content="30">') == ""
+          assert bh._redirects_find_meta("") == "" and bh._redirects_find_meta("<html>no meta</html>") == ""
+          assert bh._redirects_find_js('<script>window.location.href = "https://evil.example/t";</script>') == "https://evil.example/t"
+          assert bh._redirects_find_js("<script>location.replace('//cdn.evil.example/x');</script>") == "//cdn.evil.example/x"
+          assert bh._redirects_find_js('top.location = "http://a.tld/b";') == "http://a.tld/b"
+          assert bh._redirects_find_js('window.location = "/dashboard";') == ""
+          assert bh._redirects_find_js("var x = 1;") == ""
+          _pn13 = bh._redirects_param_names("https://x.test/a?next=/home&id=1&url=https%3A%2F%2Fa.tld&redirect_uri=/x&q=hello&r=1&return_to=2&target=3")
+          assert _pn13 == ["next", "url", "redirect_uri", "r", "return_to"], _pn13
+          assert bh._redirects_param_names("https://x.test/a?foo=https%3A%2F%2Fa.tld") == ["foo"]
+          assert bh._redirects_param_names("https://x.test/a?x=/path") == ["x"]
+          assert bh._redirects_param_names("https://x.test/a?id=1&q=hello") == []
+          assert bh._redirects_param_names("https://x.test/a") == [] and bh._redirects_param_names("") == []
+          _cl13 = [{"url": "https://app.example.com/", "status": 302, "location": "/home",
+                    "resolved": "https://app.example.com/home"},
+                   {"url": "https://app.example.com/home", "status": 200, "location": "", "resolved": ""}]
+          _r13 = bh._redirects_build_record(_b13, _cl13)
+          assert _r13["findings"] == [] and _r13["hops"] == 1 and _r13["redirected"] is True
+          assert _r13["final_url"] == "https://app.example.com/home" and _r13["final_status"] == 200
+          assert _r13["loop"] is False and _r13["truncated"] is False and _r13["findings_truncated"] is False
+          _c13 = [{"url": "https://app.example.com/", "status": 302, "location": "http://app.example.com/x",
+                   "resolved": "http://app.example.com/x"},
+                  {"url": "http://app.example.com/x", "status": 301, "location": "https://evil.tld/y",
+                   "resolved": "https://evil.tld/y"}]
+          _t13 = [(f["type"], f["severity"], f["ref"]) for f in bh._redirects_build_record(_b13, _c13)["findings"]]
+          assert _t13 == [("redirect-downgrade", "medium", "redirect:hop:0:downgrade"),
+                          ("redirect-external", "info", "redirect:hop:1:external")], _t13
+          _c13 = [{"url": "https://app.example.com/", "status": 302, "location": "https://www.example.com/",
+                   "resolved": "https://www.example.com/"},
+                  {"url": "https://www.example.com/", "status": 200, "location": "", "resolved": ""}]
+          assert bh._redirects_build_record(_b13, _c13)["findings"] == []
+          _c13 = [{"url": "https://app.example.com/", "status": 302, "location": "https://www.example.com/",
+                   "resolved": "https://www.example.com/"}]
+          assert bh._redirects_build_record(_b13, _c13, scope_domain="app.example.com")["findings"][0]["type"] == "redirect-external"
+          _c13 = [{"url": _b13, "status": 302, "location": "javascript:alert(document.cookie)",
+                   "resolved": "javascript:alert(document.cookie)"}]
+          assert [(f["type"], f["severity"], f["ref"]) for f in bh._redirects_build_record(_b13, _c13)["findings"]] == [
+              ("redirect-to-non-http", "low", "redirect:hop:0:non-http")]
+          _c13 = [{"url": _b13, "status": 302, "location": "mailto:a@b.tld", "resolved": "mailto:a@b.tld"}]
+          assert bh._redirects_build_record(_b13, _c13)["findings"] == []
+          _c13 = [{"url": _b13, "status": 302, "location": "data:text/html,<b>x</b>", "resolved": "data:text/html,<b>x</b>"}]
+          assert bh._redirects_build_record(_b13, _c13)["findings"][0]["type"] == "redirect-to-non-http"
+          _lc13 = [{"url": _b13, "status": 302, "location": "/a", "resolved": "https://app.example.com/a"},
+                   {"url": "https://app.example.com/a", "status": 302, "location": "/", "resolved": _b13}]
+          _lr13 = bh._redirects_build_record(_b13, _lc13, loop=True, stopped="loop")
+          assert [(f["type"], f["severity"], f["ref"]) for f in _lr13["findings"]] == [("redirect-loop", "low", "redirect:chain:loop")]
+          assert _lr13["loop"] is True and _lr13["stopped"] == "loop"
+          _long13 = [{"url": "https://app.example.com/%d" % i, "status": 302, "location": "/%d" % (i + 1),
+                      "resolved": "https://app.example.com/%d" % (i + 1)} for i in range(6)]
+          _long13.append({"url": "https://app.example.com/6", "status": 200, "location": "", "resolved": ""})
+          _rl13 = bh._redirects_build_record(_b13, _long13)
+          assert [(f["type"], f["severity"], f["ref"]) for f in _rl13["findings"]] == [("redirect-chain-long", "low", "redirect:chain:long")]
+          assert _rl13["hops"] == 6
+          _r513 = bh._redirects_build_record(_b13, [{"url": _b13, "status": 302, "location": "/0",
+                                                     "resolved": "https://app.example.com/0"}] + _long13[2:])
+          assert _r513["hops"] == 5 and _r513["findings"] == [], (_r513["hops"], _r513["findings"])
+          _rt13 = bh._redirects_build_record(_b13, _long13[:3], truncated=True, stopped="max-hops")
+          assert [f["type"] for f in _rt13["findings"]] == ["redirect-chain-truncated"] and _rt13["truncated"] is True and _rt13["hops"] == 3
+          _final13 = [{"url": _b13, "status": 200, "location": "", "resolved": ""}]
+          _rm13 = bh._redirects_build_record(_b13, _final13, meta_refresh="/final")
+          assert [(f["type"], f["severity"], f["ref"]) for f in _rm13["findings"]] == [("redirect-meta-refresh", "low", "redirect:meta-refresh")]
+          _rj13 = bh._redirects_build_record(_b13, _final13, js_redirect="https://evil.tld/x")
+          assert [(f["type"], f["severity"], f["ref"]) for f in _rj13["findings"]] == [("redirect-js-redirect", "low", "redirect:js-redirect")]
+          assert _rj13["js_redirect"] == "https://evil.tld/x"
+          assert bh._redirects_build_record(_b13, _final13, js_redirect="https://www.example.com/in")["findings"] == []
+          _pr13 = [{"param": "next", "payload": "https://bhro1.example/", "status": 302, "location": "https://bhro1.example/",
+                    "open": True, "evidence": "Location: https://bhro1.example/"},
+                   {"param": "id", "payload": "https://bhro2.example/", "status": 302, "location": "/final",
+                    "open": False, "evidence": ""}]
+          _rp13 = bh._redirects_build_record(_b13, _cl13, probes=_pr13)
+          assert [(f["type"], f["severity"], f["ref"]) for f in _rp13["findings"]] == [("redirect-open-param", "high", "redirect:param:next")]
+          assert "param=next" in _rp13["findings"][0]["evidence"]
+          _many13 = [{"param": "p%02d" % i, "payload": "https://bhro.example/", "status": 302, "location": "https://bhro.example/",
+                      "open": True, "evidence": "Location: x"} for i in range(45)]
+          _rc13 = bh._redirects_build_record(_b13, _cl13, probes=_many13)
+          assert len(_rc13["findings"]) == bh.REDIRECTS_MAX_FINDINGS == 40 and _rc13["findings_truncated"] is True
+          assert [f["ref"] for f in _rc13["findings"]] == sorted(f["ref"] for f in _rc13["findings"])
+          _cb13 = [{"url": "https://app.example.com/", "status": 302, "location": "https://evil.tld/", "resolved": "https://evil.tld/"},
+                   {"url": "https://evil.tld/", "status": 302, "location": "http://x.tld/", "resolved": "http://x.tld/"}]
+          _rk13 = bh._redirects_build_record(_b13, _cb13, loop=True, truncated=True, meta_refresh="/m",
+                                             js_redirect="https://evil.tld/j", probes=_pr13)
+          _ord13 = [bh.REDIRECTS_SEV_ORDER[f["severity"]] for f in _rk13["findings"]]
+          assert _ord13 == sorted(_ord13) and [f["type"] for f in _rk13["findings"]][0] == "redirect-open-param"
+          assert len({f["ref"] for f in _rk13["findings"]}) == len(_rk13["findings"])
+
+          # local HTTP E2E + CLI + domain/watch integration
+          _STATE13 = {"chal": False}
+          _REQ13 = []
+          class _HD13(_H13B):
+              protocol_version = "HTTP/1.1"
+              def log_message(self, *a):
+                  pass
+              def send_response(self, code, message=None):
+                  self.send_response_only(code, message)
+                  self.send_header("Date", self.date_time_string())
+              def _s13(self, code, body=b"ok", headers=None, ctype="text/html"):
+                  self.send_response(code)
+                  self.send_header("Content-Type", ctype)
+                  self.send_header("Content-Length", str(len(body)))
+                  for k, v in (headers or []):
+                      self.send_header(k, v)
+                  self.send_header("Connection", "close")
+                  self.end_headers()
+                  self.wfile.write(body)
+              def _r13(self, loc, code=302):
+                  self._s13(code, b"", [("Location", loc)])
+              def do_GET(self):
+                  pu = _up13.urlsplit(self.path)
+                  p = pu.path
+                  qs = _up13.parse_qs(pu.query)
+                  _REQ13.append(self.path)
+                  if p == "/final":
+                      self._s13(200, b"<html><body>final</body></html>")
+                  elif p == "/simple":
+                      if _STATE13["chal"]:
+                          self._s13(403, b"<html>Just a moment...</html>")
+                      else:
+                          self._s13(200, b"<html>simple root</html>")
+                  elif p == "/chain":
+                      self._r13("/c1")
+                  elif p in ("/c1", "/c2", "/c3", "/c4", "/c5"):
+                      _n13 = int(p[2:])
+                      self._r13("/final" if _n13 == 5 else "/c%d" % (_n13 + 1))
+                  elif p == "/loop":
+                      self._r13("/loop2")
+                  elif p == "/loop2":
+                      self._r13("/loop")
+                  elif p == "/t1":
+                      self._r13("/t2")
+                  elif p == "/t2":
+                      self._r13("/t3")
+                  elif p == "/t3":
+                      self._r13("/final")
+                  elif p == "/jsurl":
+                      self._r13("javascript:alert(1)")
+                  elif p == "/meta":
+                      self._s13(200, b'<html><head><meta http-equiv="refresh" content="0; url=/final"></head><body>x</body></html>')
+                  elif p == "/jsx":
+                      self._s13(200, b'<html><script>window.location.href = "https://evil.example/track";</script></html>')
+                  elif p == "/jsrel":
+                      self._s13(200, b'<html><script>window.location = "/dashboard";</script></html>')
+                  elif p == "/open":
+                      _nx13 = (qs.get("next") or [""])[0]
+                      self._r13(_nx13 if _nx13.startswith("https://") else "/final")
+                  elif p == "/open2":
+                      _vals13 = [(qs.get(k) or [""])[0] for k in ("next", "url")]
+                      _hit13 = [v for v in _vals13 if v.startswith("https://")]
+                      self._r13(_hit13[0] if _hit13 else "/final")
+                  elif p == "/open-meta":
+                      _nx13 = (qs.get("next") or ["/home"])[0]
+                      self._s13(200, ('<html><head><meta http-equiv="refresh" content="0; url=%s"></head><body>x</body></html>' % _nx13).encode("utf-8"))
+                  elif p == "/ext":
+                      self._r13("https://external.example/landing")
+                  elif p == "/ext-rel":
+                      self._r13("//cdn.external.example/x")
+                  elif p == "/challenge":
+                      self._s13(403, b"<html>Just a moment...</html>")
+                  elif p == "/challenge-hdr":
+                      self._s13(403, b"<html>blocked</html>", [("cf-mitigated", "challenge")])
+                  elif p == "/redir-challenge":
+                      self._r13("/challenge-page")
+                  elif p == "/challenge-page":
+                      self._s13(403, b"<html>Attention Required! | Cloudflare</html>")
+                  elif p == "/err":
+                      self._s13(500, b"oops")
+                  else:
+                      self._s13(404, b"nf")
+
+          _srv13 = _S13S(("127.0.0.1", 0), _HD13)
+          _th13.Thread(target=_srv13.serve_forever, daemon=True).start()
+          _base13 = "http://127.0.0.1:%d" % _srv13.server_address[1]
+          _e13 = dict(_os.environ)
+          _e13["PYTHONIOENCODING"] = "utf-8"
+          _e13["NO_COLOR"] = "1"
+          try:
+              # E2E: simple / chain / loop / truncation / non-http / meta / js / open params / external scope
+              _a13 = bh.audit_redirects_url
+              _r13 = _a13(_base13 + "/simple", timeout=5)
+              assert _r13 and _r13["hops"] == 0 and _r13["redirected"] is False and _r13["final_status"] == 200
+              assert _r13["final_url"] == _base13 + "/simple" and _r13["chain"] == [
+                  {"url": _base13 + "/simple", "status": 200, "location": "", "resolved": ""}] and _r13["findings"] == []
+              _r13 = _a13(_base13 + "/chain", timeout=5)
+              assert _r13["hops"] == 6 and _r13["redirected"] is True and _r13["final_url"] == _base13 + "/final"
+              assert _r13["final_status"] == 200 and len(_r13["chain"]) == 7 and _r13["stopped"] == ""
+              assert _r13["chain"][0] == {"url": _base13 + "/chain", "status": 302, "location": "/c1", "resolved": _base13 + "/c1"}
+              assert _r13["chain"][5]["resolved"] == _base13 + "/final"
+              assert [(f["type"], f["severity"], f["ref"]) for f in _r13["findings"]] == [
+                  ("redirect-chain-long", "low", "redirect:chain:long")], _r13["findings"]
+              _r13 = _a13(_base13 + "/loop", timeout=5)
+              assert _r13["loop"] is True and _r13["stopped"] == "loop" and _r13["hops"] == 2
+              assert _r13["final_url"] == _base13 + "/loop2" and _r13["final_status"] == 302
+              assert [f["type"] for f in _r13["findings"]] == ["redirect-loop"]
+              _r13 = _a13(_base13 + "/t1", timeout=5, max_hops=2)
+              assert _r13["truncated"] is True and _r13["stopped"] == "max-hops" and _r13["hops"] == 2
+              assert _r13["final_url"] == _base13 + "/t2" and [f["type"] for f in _r13["findings"]] == ["redirect-chain-truncated"]
+              _r13 = _a13(_base13 + "/t1", timeout=5)
+              assert _r13["hops"] == 3 and _r13["final_url"] == _base13 + "/final" and _r13["findings"] == []
+              _r13 = _a13(_base13 + "/jsurl", timeout=5)
+              assert _r13["stopped"] == "non-http" and _r13["hops"] == 1 and _r13["final_status"] == 302
+              assert _r13["chain"][0]["resolved"] == "javascript:alert(1)"
+              assert [(f["type"], f["severity"], f["ref"]) for f in _r13["findings"]] == [
+                  ("redirect-to-non-http", "low", "redirect:hop:0:non-http")]
+              _r13 = _a13(_base13 + "/meta", timeout=5)
+              assert _r13["meta_refresh"] == "/final" and _r13["js_redirect"] == ""
+              assert [(f["type"], f["severity"], f["ref"]) for f in _r13["findings"]] == [
+                  ("redirect-meta-refresh", "low", "redirect:meta-refresh")]
+              _r13 = _a13(_base13 + "/jsx", timeout=5)
+              assert _r13["js_redirect"] == "https://evil.example/track"
+              assert [(f["type"], f["severity"], f["ref"]) for f in _r13["findings"]] == [
+                  ("redirect-js-redirect", "low", "redirect:js-redirect")]
+              _r13 = _a13(_base13 + "/jsrel", timeout=5)
+              assert _r13["js_redirect"] == "" and _r13["findings"] == []
+              _r13 = _a13(_base13 + "/open?next=/home&id=1", timeout=5)
+              assert len(_r13["probes"]) == 1, _r13["probes"]
+              _p13 = _r13["probes"][0]
+              assert _p13["param"] == "next" and _p13["open"] is True and _p13["status"] == 302
+              assert _p13["payload"].startswith("https://bhro") and _p13["payload"].endswith(".example/")
+              assert _p13["location"] == _p13["payload"]
+              assert [(f["type"], f["severity"], f["ref"]) for f in _r13["findings"]] == [
+                  ("redirect-open-param", "high", "redirect:param:next")]
+              assert _r13["hops"] == 1 and _r13["final_url"] == _base13 + "/final"
+              _r13 = _a13(_base13 + "/open?next=/home&id=1", timeout=5, probe_open=False)
+              assert _r13["probes"] == [] and _r13["findings"] == []
+              _r13 = _a13(_base13 + "/open-meta?next=/home", timeout=5)
+              assert [(f["type"], f["severity"]) for f in _r13["findings"]] == [
+                  ("redirect-open-param", "high"), ("redirect-meta-refresh", "low")], _r13["findings"]
+              assert _r13["probes"][0]["open"] is True and _r13["probes"][0]["evidence"].startswith("meta refresh ->")
+              _r13 = _a13(_base13 + "/open2?next=/home&url=/x", timeout=5)
+              assert [p["param"] for p in _r13["probes"]] == ["next", "url"]
+              assert [(f["type"], f["ref"]) for f in _r13["findings"]] == [
+                  ("redirect-open-param", "redirect:param:next"), ("redirect-open-param", "redirect:param:url")]
+              _before13 = len(_REQ13)
+              _r13 = _a13(_base13 + "/ext", timeout=5)
+              assert len(_REQ13) - _before13 == 1, _REQ13[_before13:]
+              assert _r13["stopped"] == "external" and _r13["hops"] == 1
+              assert _r13["chain"][0]["resolved"] == "https://external.example/landing"
+              assert [(f["type"], f["severity"], f["ref"]) for f in _r13["findings"]] == [
+                  ("redirect-external", "info", "redirect:hop:0:external")]
+              _r13 = _a13(_base13 + "/ext-rel", timeout=5)
+              assert _r13["stopped"] == "external" and _r13["chain"][0]["resolved"] == "http://cdn.external.example/x"
+              assert [f["type"] for f in _r13["findings"]] == ["redirect-external"]
+              assert _a13(_base13 + "/challenge", timeout=5) is None
+              assert _a13(_base13 + "/challenge-hdr", timeout=5) is None
+              _r13 = _a13(_base13 + "/redir-challenge", timeout=5)
+              assert _r13 and _r13["stopped"] == "challenge" and _r13["hops"] == 1 and _r13["final_status"] == 403 and _r13["findings"] == []
+              assert _a13(_base13 + "/err", timeout=5)["final_status"] == 500
+              assert _a13(_base13 + "/nf", timeout=5)["final_status"] == 404
+              assert _a13("http://127.0.0.1:1/", timeout=1) is None and _a13("notaurl") is None
+
+              # candidates: cached urls.json -> hosts.json -> live discovery -> fallback
+              with _tempfile.TemporaryDirectory() as td:
+                  with open(_os.path.join(td, "urls.json"), "w", encoding="utf-8") as f:
+                      _json.dump({"param_urls": ["https://example.com/p?id=1", "https://evil.tld/x",
+                                                 "https://example.com/static/app.js", "https://example.com/p?id=2"],
+                                  "urls": ["https://example.com/p?id=1", "https://sub.example.com/page", "ftp://example.com/f"]}, f)
+                  with open(_os.path.join(td, "hosts.json"), "w", encoding="utf-8") as f:
+                      _json.dump([{"host": "h.example.com", "status": 200}, {"host": "dead.example.com", "status": 0},
+                                  {"host": "evil.tld", "status": 200}], f)
+                  _od13 = bh.live_discover
+                  bh.live_discover = lambda domain, timeout=12, max_pages=5: ({"https://live.example.com/z", "https://evil.tld/y"}, {})
+                  try:
+                      _cd13, _cs13 = bh._redirects_candidates("example.com", td, timeout=3, max_urls=10)
+                      assert _cd13 == ["https://example.com/p?id=1", "https://example.com/p?id=2", "https://sub.example.com/page",
+                                       "https://h.example.com/", "https://live.example.com/z"], _cd13
+                      assert _cs13 == {"cached": 3, "hosts": 1, "live": 1}, _cs13
+                      _cd13, _cs13 = bh._redirects_candidates("example.com", td, timeout=3, max_urls=2)
+                      assert _cd13 == ["https://example.com/p?id=1", "https://example.com/p?id=2"] and _cs13 == {"cached": 2, "hosts": 0, "live": 0}
+                  finally:
+                      bh.live_discover = _od13
+              with _tempfile.TemporaryDirectory() as td:
+                  _od13 = bh.live_discover
+                  bh.live_discover = lambda domain, timeout=12, max_pages=5: (set(), {})
+                  try:
+                      _cd13, _cs13 = bh._redirects_candidates("example.com", td, timeout=3, max_urls=10)
+                      assert _cd13 == ["https://example.com/", "https://www.example.com/"] and _cs13 == {"cached": 0, "hosts": 0, "live": 2}
+                  finally:
+                      bh.live_discover = _od13
+
+              with _tempfile.TemporaryDirectory() as td:
+                  # CLI JSON: open-meta -> 2 findings; NDJSON events + report/collect/export/hints
+                  _out13 = _os.path.join(td, "rd_open")
+                  _p13 = _sp.run([sys.executable, "bh.py", "redirects", "-u", _base13 + "/open-meta?next=/home", "-o", _out13,
+                                  "--timeout", "5", "--json", "--quiet"], capture_output=True, text=True,
+                                 encoding="utf-8", errors="replace", env=_e13)
+                  assert _p13.returncode == 0, _p13.stdout + _p13.stderr
+                  _ev13 = [_json.loads(x) for x in _p13.stdout.splitlines() if x.strip()]
+                  _aud13 = [x for x in _ev13 if x["event"] == "redirect_audit"]
+                  _fnd13 = [x for x in _ev13 if x["event"] == "finding"]
+                  assert len(_aud13) == 1 and len(_fnd13) == 2, (_aud13, _fnd13)
+                  assert _aud13[0]["module"] == "redirects" and _aud13[0]["url"] == _base13 + "/open-meta?next=/home"
+                  assert _aud13[0]["hops"] == 0 and _aud13[0]["redirected"] is False and _aud13[0]["probes"] == 1
+                  assert _aud13[0]["findings_count"] == 2 and _aud13[0]["final_status"] == 200
+                  assert sorted(x["type"] for x in _fnd13) == ["redirect-meta-refresh", "redirect-open-param"]
+                  _hi13 = [x for x in _fnd13 if x["type"] == "redirect-open-param"][0]
+                  assert _hi13["severity"] == "high" and _hi13["module"] == "redirects" and _hi13["ref"] == "redirect:param:next"
+                  assert "param=next" in _hi13["evidence"]
+                  _rows13 = _json.load(open(_os.path.join(_out13, "redirects.json"), encoding="utf-8"))
+                  assert len(_rows13) == 1 and _rows13[0]["hops"] == 0 and len(_rows13[0]["findings"]) == 2 and _rows13[0]["probes"][0]["open"] is True
+                  _rep13 = open(_os.path.join(_out13, "report.md"), encoding="utf-8").read()
+                  assert "## Redirect Chain Audit" in _rep13
+                  assert "| Redirect audits | 1 |" in _rep13 and "| Redirect findings | 2 |" in _rep13
+                  assert "12. For redirect findings" in _rep13 and "13. Re-run later" in _rep13
+                  assert "| URL | Final URL | Final status | Redirects | Loop | Stopped | Findings |" in _rep13
+                  assert "| Hop | Status | Target |" in _rep13
+                  _rr13, _rm13 = bh.collect_outdir_findings(_out13)
+                  assert _rm13 == {"redirects"} and len(_rr13) == 2 and {r["type"] for r in _rr13} == {"redirect-meta-refresh", "redirect-open-param"}
+                  assert len({r["key"] for r in _rr13}) == 2
+                  _ex13 = bh.build_export_items(_out13, only="redirects")
+                  assert _ex13["summary"]["total"] == 2 and _ex13["summary"]["by_module"] == {"redirects": 2}
+                  assert all(it["hint"] != bh.EXPORT_FALLBACK_HINT for it in _ex13["items"])
+
+                  # CLI JSON: 6-hop chain + max-hops truncation + --no-probe
+                  _out13 = _os.path.join(td, "rd_chain")
+                  _p13 = _sp.run([sys.executable, "bh.py", "redirects", "-u", _base13 + "/chain", "-o", _out13,
+                                  "--timeout", "5", "--json", "--quiet"], capture_output=True, text=True,
+                                 encoding="utf-8", errors="replace", env=_e13)
+                  assert _p13.returncode == 0, _p13.stdout + _p13.stderr
+                  _ev13 = [_json.loads(x) for x in _p13.stdout.splitlines() if x.strip()]
+                  assert [x["event"] for x in _ev13] == ["redirect_audit", "finding"], _ev13
+                  assert _ev13[0]["hops"] == 6 and _ev13[0]["final_url"] == _base13 + "/final"
+                  assert _ev13[1]["type"] == "redirect-chain-long" and _ev13[1]["severity"] == "low"
+                  _rows13 = _json.load(open(_os.path.join(_out13, "redirects.json"), encoding="utf-8"))
+                  assert len(_rows13[0]["chain"]) == 7 and _rows13[0]["final_url"] == _base13 + "/final"
+                  _out13 = _os.path.join(td, "rd_trunc")
+                  _p13 = _sp.run([sys.executable, "bh.py", "redirects", "-u", _base13 + "/t1", "-o", _out13,
+                                  "--timeout", "5", "--max-hops", "2", "--json", "--quiet"], capture_output=True, text=True,
+                                 encoding="utf-8", errors="replace", env=_e13)
+                  assert _p13.returncode == 0, _p13.stdout + _p13.stderr
+                  _ev13 = [_json.loads(x) for x in _p13.stdout.splitlines() if x.strip()]
+                  assert _ev13[0]["truncated"] is True and _ev13[0]["stopped"] == "max-hops" and _ev13[1]["type"] == "redirect-chain-truncated"
+                  _out13 = _os.path.join(td, "rd_noprobe")
+                  _p13 = _sp.run([sys.executable, "bh.py", "redirects", "-u", _base13 + "/open?next=/home", "-o", _out13,
+                                  "--timeout", "5", "--no-probe", "--json", "--quiet"], capture_output=True, text=True,
+                                 encoding="utf-8", errors="replace", env=_e13)
+                  assert _p13.returncode == 0, _p13.stdout + _p13.stderr
+                  _ev13 = [_json.loads(x) for x in _p13.stdout.splitlines() if x.strip()]
+                  assert [x["event"] for x in _ev13] == ["redirect_audit"] and _ev13[0]["probes"] == 0 and _ev13[0]["findings_count"] == 0
+
+                  # quiet non-json: finding visible, no banner/summary/ANSI
+                  _out13 = _os.path.join(td, "rd_q")
+                  _p13 = _sp.run([sys.executable, "bh.py", "redirects", "-u", _base13 + "/open?next=/home&id=1", "-o", _out13,
+                                  "--timeout", "5", "--quiet"], capture_output=True, text=True,
+                                 encoding="utf-8", errors="replace", env=_e13)
+                  assert _p13.returncode == 0, _p13.stdout + _p13.stderr
+                  assert "REDIRECT-OPEN-PARAM" in _p13.stdout.upper() and "REDIRECT CHAIN COMPLETE" not in _p13.stdout
+                  assert "\x1b[" not in _p13.stdout and "\x1b[" not in _p13.stderr
+
+                  # challenge first hop -> no record / no events
+                  _out13 = _os.path.join(td, "rd_chal")
+                  _p13 = _sp.run([sys.executable, "bh.py", "redirects", "-u", _base13 + "/challenge", "-o", _out13,
+                                  "--timeout", "5", "--json", "--quiet"], capture_output=True, text=True,
+                                 encoding="utf-8", errors="replace", env=_e13)
+                  assert _p13.returncode == 0, _p13.stdout + _p13.stderr
+                  assert [x for x in _p13.stdout.splitlines() if x.strip()] == []
+                  assert _json.load(open(_os.path.join(_out13, "redirects.json"), encoding="utf-8")) == []
+
+                  # domain mode: candidates from urls.json, out-of-scope filter, max-urls cap, stale removal
+                  _d13 = _os.path.join(td, "dom")
+                  _os.makedirs(_d13)
+                  with open(_os.path.join(_d13, "urls.json"), "w", encoding="utf-8") as f:
+                      _json.dump({"param_urls": [_base13 + "/simple", _base13 + "/ext", "https://evil.tld/x",
+                                                 _base13 + "/open2?next=/home&url=/x"]}, f)
+                  _od13 = bh.live_discover
+                  bh.live_discover = lambda domain, timeout=12, max_pages=5: (set(), {})
+                  try:
+                      _da13 = bh.build_parser().parse_args(["redirects", "-d", "127.0.0.1", "-o", _d13, "--timeout", "5",
+                                                            "--max-urls", "5", "--quiet"])
+                      assert _da13.cmd == "redirects" and _da13.max_urls == 5 and _da13.max_hops == 10 and _da13.no_probe is False
+                      with _ctx13.redirect_stdout(_io13.StringIO()):
+                          bh.cmd_redirects(_da13)
+                      _rows13 = _json.load(open(_os.path.join(_d13, "redirects.json"), encoding="utf-8"))
+                      assert [_x["url"] for _x in _rows13] == [_base13 + "/ext", _base13 + "/open2?next=/home&url=/x", _base13 + "/simple"]
+                      _by13 = {_x["url"]: _x for _x in _rows13}
+                      assert _by13[_base13 + "/simple"]["hops"] == 0 and _by13[_base13 + "/simple"]["findings"] == []
+                      assert [f["type"] for f in _by13[_base13 + "/ext"]["findings"]] == ["redirect-external"]
+                      assert [f["ref"] for f in _by13[_base13 + "/open2?next=/home&url=/x"]["findings"]] == ["redirect:param:next", "redirect:param:url"]
+                      _rr13, _rm13 = bh.collect_outdir_findings(_d13)
+                      assert _rm13 == {"redirects"} and len(_rr13) == 3 and len({r["key"] for r in _rr13}) == 3
+                      _d13b = _os.path.join(td, "dom2")
+                      _os.makedirs(_d13b)
+                      with open(_os.path.join(_d13b, "urls.json"), "w", encoding="utf-8") as f:
+                          _json.dump({"param_urls": [_base13 + "/ext", _base13 + "/simple"]}, f)
+                      _da13b = bh.build_parser().parse_args(["redirects", "-d", "127.0.0.1", "-o", _d13b, "--timeout", "5",
+                                                             "--max-urls", "1", "--quiet"])
+                      with _ctx13.redirect_stdout(_io13.StringIO()):
+                          bh.cmd_redirects(_da13b)
+                      _rows13b = _json.load(open(_os.path.join(_d13b, "redirects.json"), encoding="utf-8"))
+                      assert [_x["url"] for _x in _rows13b] == [_base13 + "/ext"], _rows13b
+                      _STATE13["chal"] = True
+                      with _ctx13.redirect_stdout(_io13.StringIO()):
+                          bh.cmd_redirects(_da13)
+                      _rows13 = _json.load(open(_os.path.join(_d13, "redirects.json"), encoding="utf-8"))
+                      assert [_x["url"] for _x in _rows13] == [_base13 + "/ext", _base13 + "/open2?next=/home&url=/x"], _rows13
+                      _STATE13["chal"] = False
+
+                      # diff / history on redirects findings (one open param resolved)
+                      _old13, _new13 = _os.path.join(td, "old"), _os.path.join(td, "new")
+                      _os.makedirs(_old13)
+                      _os.makedirs(_new13)
+                      _rec13 = bh.audit_redirects_url(_base13 + "/open2?next=/home&url=/x", timeout=5)
+                      assert _rec13 and len(_rec13["findings"]) == 2
+                      with open(_os.path.join(_old13, "redirects.json"), "w", encoding="utf-8") as f:
+                          _json.dump([_rec13], f)
+                      _keep13 = _copy13.deepcopy(_rec13)
+                      _keep13["findings"] = [x for x in _keep13["findings"] if x["ref"] != "redirect:param:url"]
+                      with open(_os.path.join(_new13, "redirects.json"), "w", encoding="utf-8") as f:
+                          _json.dump([_keep13], f)
+                      _or13, _om13 = bh.collect_outdir_findings(_old13)
+                      _nr13, _nm13 = bh.collect_outdir_findings(_new13)
+                      assert _om13 == {"redirects"} and _nm13 == {"redirects"}
+                      _dd13 = bh.compute_diff(_or13, _nr13, _om13, _nm13, only="redirects")
+                      assert _dd13["summary"]["new"] == 0 and _dd13["summary"]["resolved"] == 1 and _dd13["summary"]["unchanged"] == 1, _dd13["summary"]
+                      assert [x["type"] for x in _dd13["resolved_findings"]] == ["redirect-open-param"]
+                      _hh13 = bh.compute_history([_old13, _new13], only="redirects")
+                      assert _hh13["summary"]["runs"] == 2 and _hh13["summary"]["total_resolved_events"] == 1
+                  finally:
+                      _STATE13["chal"] = False
+                      bh.live_discover = _od13
+
+                  # watch cycle with redirects module, seeded from urls.json
+                  _seed13 = _os.path.join(td, "seed")
+                  _os.makedirs(_seed13)
+                  with open(_os.path.join(_seed13, "urls.json"), "w", encoding="utf-8") as f:
+                      _json.dump({"param_urls": [_base13 + "/chain"]}, f)
+                  _wroot13 = _os.path.join(td, "watch")
+                  _p13 = _sp.run([sys.executable, "bh.py", "watch", "-d", "127.0.0.1", "--root", _wroot13, "--seed", _seed13,
+                                  "--modules", "redirects", "--iterations", "1", "--timeout", "3", "--max-urls", "1"],
+                                 capture_output=True, text=True, encoding="utf-8", errors="replace", env=_e13)
+                  assert _p13.returncode == 0, _p13.stdout + _p13.stderr
+                  _cr13 = [x for x in _os.listdir(_wroot13) if x.startswith("run-")]
+                  assert len(_cr13) == 1, _cr13
+                  _wrows13 = _json.load(open(_os.path.join(_wroot13, _cr13[0], "redirects.json"), encoding="utf-8"))
+                  assert len(_wrows13) == 1 and _wrows13[0]["url"] == _base13 + "/chain" and _wrows13[0]["hops"] == 6
+                  assert [f["type"] for f in _wrows13[0]["findings"]] == ["redirect-chain-long"]
+                  _wh13 = _json.load(open(_os.path.join(_wroot13, "history", "history.json"), encoding="utf-8"))
+                  assert any(x["module"] == "redirects" and x["type"] == "redirect-chain-long" for x in _wh13["open_findings"])
+          finally:
+              _srv13.shutdown()
+              _srv13.server_close()
+
+          # wiring: parser / watch modules / file order / hints / cmd_all / cmd_diff / cmd_watch / load_previous
+          _rp13a = bh.build_parser().parse_args(["redirects", "-u", "https://x.test", "--max-hops", "3", "--no-probe", "--max-urls", "4"])
+          assert _rp13a.cmd == "redirects" and _rp13a.max_hops == 3 and _rp13a.no_probe is True and _rp13a.max_urls == 4
+          _rp13b = bh.build_parser().parse_args(["redirects", "-u", "https://x.test"])
+          assert _rp13b.max_hops == 10 and _rp13b.no_probe is False
+          assert bh.WATCH_MODULES[-4:] == ("sourcemaps", "headers", "redirects", "params"), bh.WATCH_MODULES
+          assert "redirects" not in bh.WATCH_URL_MODULES
+          _wm13, _we13 = bh.normalize_watch_modules(None, False, False)
+          assert _we13 is None and _wm13 == ["recon", "urls", "secrets", "jwt", "takeover", "cors", "fuzz", "graphql",
+                                             "api", "sourcemaps", "headers", "redirects"] and len(_wm13) == 12, _wm13
+          _wm13, _we13 = bh.normalize_watch_modules(None, False, True)
+          assert _we13 is None and _wm13[-2:] == ["redirects", "params"] and len(_wm13) == 13, _wm13
+          _wm13, _we13 = bh.normalize_watch_modules("redirects", True, False)
+          assert _wm13 is None and "require --domain" in _we13, _we13
+          _wm13, _we13 = bh.normalize_watch_modules("redirects,headers", False, False)
+          assert _wm13 == ["headers", "redirects"] and _we13 is None, _wm13
+          assert bh.RUN_MODULE_FILES[-6:] == ("api.json", "jwt.json", "sourcemaps.json", "headers.json", "redirects.json", "params.json")
+          assert len(bh.FINDING_HINTS) == 77
+          for _ht13 in ("redirect-open-param", "redirect-downgrade", "redirect-external", "redirect-loop", "redirect-chain-long",
+                        "redirect-chain-truncated", "redirect-to-non-http", "redirect-meta-refresh", "redirect-js-redirect", "redirect-future"):
+              assert bh.finding_hint(_ht13) != bh.EXPORT_FALLBACK_HINT, _ht13
+          assert "neutral domain" in bh.finding_hint("redirect-open-param").lower()
+          assert "curl" in bh.finding_hint("redirect-future").lower()
+          assert bh.finding_hint("redirect-open-param") != bh.finding_hint("redirect-future")
+          _src13 = __import__("inspect").getsource(bh.cmd_all)
+          assert "cmd_redirects(ns)" in _src13 and "active redirects" in _src13
+          assert _src13.index("cmd_headers(ns)") < _src13.index("cmd_redirects(ns)")
+          assert "redirects" in __import__("inspect").getsource(bh.cmd_diff)
+          assert "cmd_redirects" in __import__("inspect").getsource(bh.cmd_watch)
+          _wa13 = bh.build_parser().parse_args(["watch", "-d", "example.com", "--root", "r", "--modules", "redirects", "--max-hops", "4", "--no-probe"])
+          _wn13 = bh._watch_cycle_args(_wa13, "r")
+          assert _wn13.max_hops == 4 and _wn13.no_probe is True
+          _wn13b = bh._watch_cycle_args(bh.build_parser().parse_args(["watch", "-d", "example.com", "--root", "r"]), "r")
+          assert _wn13b.max_hops == 10 and _wn13b.no_probe is False
+          with _tempfile.TemporaryDirectory() as td:
+              with open(_os.path.join(td, "redirects.json"), "w", encoding="utf-8") as f:
+                  _json.dump([{"url": "https://x.test/"}], f)
+              assert bh.load_previous(td).get("redirects") == [{"url": "https://x.test/"}]
 
           print("offline logic tests passed")
           PY

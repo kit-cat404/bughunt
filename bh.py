@@ -12,6 +12,7 @@ Modules:
   jwt      : offline JWT audit (decode claims, alg=none, weak HMAC secret crack, risky headers/claims)
   sourcemaps: JavaScript source map exposure (sourceMappingURL/SourceMap/.map) + source secret audit
   headers  : security header / CSP / HSTS / cookie-flag audit (read-only GET)
+  redirects: redirect chain audit (hop-by-hop, no auto-follow) + open-redirect param probes
   dirs     : directory brute force with soft-404 + WAF challenge handling
   fuzz     : parameter fuzzer (XSS reflect, SQL error, open redirect, traversal)
              + Host / X-Forwarded-Host injection probes
@@ -38,6 +39,8 @@ Usage:
   python bh.py sourcemaps -u https://example.com/app.js
   python bh.py headers  -u https://example.com
   python bh.py headers  -d example.com
+  python bh.py redirects -u https://example.com/login
+  python bh.py redirects -d example.com
   python bh.py dirs     -u https://example.com
   python bh.py fuzz     -d example.com --max-urls 20
   python bh.py fuzz     -u https://example.com/api --post-json '{"q":"x"}'
@@ -81,7 +84,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
-VERSION = "1.12"
+VERSION = "1.13"
 MAXBODY = 3 * 1024 * 1024
 
 # Runtime output mode (set from CLI before any command runs).
@@ -1375,6 +1378,11 @@ def load_previous(outdir):
     except Exception:
         pass
     try:
+        with open(os.path.join(outdir, "redirects.json"), encoding="utf-8") as f:
+            d["redirects"] = json.load(f)
+    except Exception:
+        pass
+    try:
         with open(os.path.join(outdir, "params.json"), encoding="utf-8") as f:
             d["params"] = json.load(f)
     except Exception:
@@ -1426,6 +1434,9 @@ def write_report(outdir, domain, data):
     a("| Header audits | %d |" % len([h for h in (data.get("headers") or []) if isinstance(h, dict)]))
     a("| Header audit findings | %d |" % sum(len(h.get("findings") or []) for h in (data.get("headers") or [])
                                               if isinstance(h, dict)))
+    a("| Redirect audits | %d |" % len([r for r in (data.get("redirects") or []) if isinstance(r, dict)]))
+    a("| Redirect findings | %d |" % sum(len(r.get("findings") or []) for r in (data.get("redirects") or [])
+                                         if isinstance(r, dict)))
     a("| Hidden params accepted | %d |" % sum(len(p.get("accepted") or []) for p in (data.get("params") or [])
                                                if isinstance(p, dict)))
     a("")
@@ -1788,6 +1799,50 @@ def write_report(outdir, domain, data):
                 a("_... and %d more cookie(s) (see headers.json)_" % (len(cookie_rows) - 100))
             a("")
 
+    rdr_rows = [r for r in (data.get("redirects") or []) if isinstance(r, dict)]
+    if rdr_rows:
+        a("## Redirect Chain Audit")
+        a("")
+        a("| URL | Final URL | Final status | Redirects | Loop | Stopped | Findings |")
+        a("|---|---|---|---|---|---|---|")
+        for r in rdr_rows:
+            a("| %s | %s | %s | %d | %s | %s | %d |" % (
+                str(r.get("url") or "-").replace("|", "\\|"),
+                str(r.get("final_url") or "-").replace("|", "\\|"),
+                r.get("final_status", "-"), r.get("hops", 0),
+                "yes" if r.get("loop") else "no",
+                str(r.get("stopped") or "-").replace("|", "\\|"),
+                len(r.get("findings") or [])))
+        a("")
+        hop_rows = []
+        for r in rdr_rows:
+            for idx, c in enumerate(r.get("chain") or []):
+                if isinstance(c, dict):
+                    hop_rows.append((r.get("url") or "?", idx, c))
+        if hop_rows:
+            a("| URL | Hop | Status | Target |")
+            a("|---|---|---|---|")
+            for rurl, idx, c in hop_rows[:100]:
+                target = c.get("resolved") or c.get("location") or "-"
+                a("| %s | %d | %s | %s |" % (
+                    str(rurl).replace("|", "\\|"), idx, c.get("status", "-"),
+                    str(target).replace("|", "\\|")[:180]))
+            if len(hop_rows) > 100:
+                a("")
+                a("_... and %d more hop(s) (see redirects.json)_" % (len(hop_rows) - 100))
+            a("")
+        rdr_findings = [(r.get("url") or "?", f) for r in rdr_rows
+                        for f in (r.get("findings") or []) if isinstance(f, dict)]
+        if rdr_findings:
+            a("| Severity | Type | URL | Evidence |")
+            a("|---|---|---|---|")
+            for rurl, f in rdr_findings:
+                a("| %s | %s | %s | %s |" % (
+                    f.get("severity", "-"), f.get("type", "-"),
+                    str(rurl).replace("|", "\\|"),
+                    (f.get("evidence") or "-").replace("|", "\\|")[:180]))
+            a("")
+
     params_res = [p for p in (data.get("params") or []) if isinstance(p, dict)]
     if params_res:
         a("## Hidden Parameter Discovery")
@@ -1827,7 +1882,8 @@ def write_report(outdir, domain, data):
     a("9. For JWT findings, confirm server-side signature enforcement using an authorized test account only; rotate any cracked signing secret.")
     a("10. For exposed source maps, verify the map is publicly reachable and confirm it is not intended as public source; check leaked sources/secrets before reporting.")
     a("11. For header/cookie findings, confirm impact with your own authorized session (CSP/XSS chain, clickjacking framing, cookie capture) — never use other users' cookies.")
-    a("12. Re-run later into a new directory and use `bh.py diff --old <prev> --new <cur>`.")
+    a("12. For redirect findings, confirm open redirects manually with a neutral domain you control, capture the 302 Location and document the impact chain; verify downgrade/loop hops with curl -sI.")
+    a("13. Re-run later into a new directory and use `bh.py diff --old <prev> --new <cur>`.")
     a("")
 
     with open(path, "w", encoding="utf-8") as f:
@@ -4841,6 +4897,390 @@ def _headers_candidates(domain, outdir, timeout=12, max_urls=10):
                                          "live_bases": live_bases}
 
 
+# --------------------------------------------------------------- redirects
+
+REDIRECTS_STATUS = (301, 302, 303, 307, 308)
+REDIRECTS_MAX_HOPS = 10
+REDIRECTS_MAX_FINDINGS = 40
+REDIRECTS_MAX_PROBES = 5
+REDIRECTS_MAX_BODY = 64 * 1024
+REDIRECTS_LONG_CHAIN = 5
+REDIRECTS_SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+REDIRECTS_DANGEROUS_SCHEMES = ("javascript", "data", "vbscript")
+REDIRECTS_PARAM_RE = re.compile(
+    r"(?i)^(?:redirect(?:_uri|_url)?|redir|return(?:_to|_url)?|next|url|uri|goto|go|"
+    r"target|dest(?:ination)?|continue|callback|back|forward|link|to|out|r|u|location|view)$")
+REDIRECTS_JS_ASSIGN_RE = re.compile(
+    r"(?:window\.|document\.|top\.|self\.)?location(?:\.href)?\s*=\s*['\"]([^'\"]{2,400})['\"]",
+    re.I)
+REDIRECTS_JS_CALL_RE = re.compile(
+    r"location\.(?:replace|assign)\(\s*['\"]([^'\"]{2,400})['\"]\s*\)", re.I)
+
+
+def _redirects_host(u):
+    """Lowercase hostname of a URL string ('' on bad input)."""
+    try:
+        return (urllib.parse.urlparse(str(u or "")).hostname or "").lower()
+    except Exception:
+        return ""
+
+
+def _redirects_scheme(u):
+    try:
+        return (urllib.parse.urlparse(str(u or "")).scheme or "").lower()
+    except Exception:
+        return ""
+
+
+def _redirects_scope_of(url_or_host):
+    """Registrable scope for a start URL/host (IPs and single labels stay exact)."""
+    raw = str(url_or_host or "")
+    host = _redirects_host(raw) if "://" in raw else raw.strip().lower()
+    if not host:
+        return ""
+    if re.match(r"^\d{1,3}(?:\.\d{1,3}){3}$", host) or ":" in host or "." not in host:
+        return host
+    return base_domain(host)
+
+
+def _redirects_related(host, scope):
+    """True when host is inside scope (scope = domain / registrable base / exact host)."""
+    h = str(host or "").lower().strip(".")
+    s = str(scope or "").lower().strip(".")
+    if not s:
+        return True
+    return h == s or h.endswith("." + s)
+
+
+def _redirects_find_meta(body):
+    """Return the first <meta http-equiv=refresh> target URL ('' when none)."""
+    if not body or "<meta" not in body.lower():
+        return ""
+    for m in re.finditer(r"<meta\b[^>]*>", body, re.I | re.S):
+        tag = m.group(0)
+        if not re.search(r"http-equiv\s*=\s*['\"]?\s*refresh", tag, re.I):
+            continue
+        cm = re.search(r"content\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))", tag, re.I | re.S)
+        if not cm:
+            continue
+        content = next((g for g in cm.groups() if g is not None), "")
+        um = re.search(r"url\s*=\s*['\"]?([^'\"\s;>]+)", content, re.I)
+        if um and um.group(1).strip():
+            return um.group(1).strip()[:300]
+    return ""
+
+
+def _redirects_find_js(body):
+    """Return the first absolute / protocol-relative JS location redirect target."""
+    if not body or "location" not in body:
+        return ""
+    for rx in (REDIRECTS_JS_ASSIGN_RE, REDIRECTS_JS_CALL_RE):
+        for m in rx.finditer(body):
+            t = (m.group(1) or "").strip()
+            if t.startswith(("http://", "https://", "//")):
+                return t[:300]
+    return ""
+
+
+def _redirects_param_names(url):
+    """Query parameter names worth probing for open redirect (redirect-ish name or URL-ish value)."""
+    try:
+        q = urllib.parse.urlsplit(str(url or "")).query
+        pairs = urllib.parse.parse_qsl(q, keep_blank_values=True)
+    except Exception:
+        return []
+    out = []
+    for k, v in pairs:
+        if not k or k in out:
+            continue
+        lk = k.lower()
+        val = (v or "").strip().lower()
+        if REDIRECTS_PARAM_RE.match(lk) or val.startswith(("http://", "https://", "/", "//")):
+            out.append(k)
+        if len(out) >= REDIRECTS_MAX_PROBES:
+            break
+    return out
+
+
+def _redirects_trace(url, timeout=12, max_hops=REDIRECTS_MAX_HOPS, delay=0.0, scope=""):
+    """Follow a redirect chain hop-by-hop (no auto-follow, never leaves scope).
+
+    Returns (chain, loop, truncated, stopped, body). chain entries are dicts with
+    url/status/location/resolved; the last entry is the final response or the
+    redirect that stopped the walk (external/loop/max-hops/non-http/challenge/error).
+    body is the final non-redirect response body ('' otherwise).
+    """
+    cur = url
+    visited = {url}
+    chain = []
+    final_body = ""
+    hops = 0
+    loop = truncated = False
+    stopped = ""
+    max_hops = max(1, int(max_hops or REDIRECTS_MAX_HOPS))
+    while True:
+        if delay:
+            time.sleep(delay)
+        st, hdrs, body = http(cur, timeout=timeout, follow_redirects=False,
+                              maxbody=REDIRECTS_MAX_BODY)
+        if st == 0:
+            if not chain:
+                return None, False, False, "error", ""
+            stopped = "error"
+            break
+        if is_challenge_response(hdrs, body):
+            if not chain:
+                return None, False, False, "challenge", ""
+            chain.append({"url": cur, "status": st, "location": "", "resolved": ""})
+            stopped = "challenge"
+            break
+        loc = (hdrs.get("location") or "").strip()
+        entry = {"url": cur, "status": st, "location": loc[:300], "resolved": ""}
+        if st not in REDIRECTS_STATUS or not loc:
+            chain.append(entry)
+            final_body = body or ""
+            break
+        resolved = urllib.parse.urljoin(cur, loc)
+        rp = urllib.parse.urlparse(resolved)
+        rscheme = (rp.scheme or "").lower()
+        rhost = (rp.hostname or "").lower()
+        if rscheme not in ("http", "https") or not rhost:
+            entry["resolved"] = resolved[:500]
+            chain.append(entry)
+            stopped = "non-http"
+            break
+        entry["resolved"] = resolved[:500]
+        chain.append(entry)
+        hops += 1
+        if scope and not _redirects_related(rhost, scope):
+            stopped = "external"
+            break
+        if resolved in visited:
+            loop = True
+            stopped = "loop"
+            break
+        if hops >= max_hops:
+            truncated = True
+            stopped = "max-hops"
+            break
+        visited.add(resolved)
+        cur = resolved
+    return chain, loop, truncated, stopped, final_body
+
+
+def _redirects_probe_open(url, param, timeout=12, delay=0.0):
+    """Replace one query param with a neutral reserved-domain URL and check for reflection.
+
+    The probe target lives in the reserved .example TLD and is never requested
+    (redirects are not followed); only the Location header / meta / JS target is inspected.
+    """
+    token = "bhro%06x" % random.getrandbits(24)
+    host = token + ".example"
+    payload = "https://" + host + "/"
+    try:
+        sp = urllib.parse.urlsplit(str(url or ""))
+        pairs = urllib.parse.parse_qsl(sp.query, keep_blank_values=True)
+        new_pairs = [(k, payload if k == param else v) for k, v in pairs]
+        nq = urllib.parse.urlencode(new_pairs, doseq=True)
+        probe_url = urllib.parse.urlunsplit((sp.scheme, sp.netloc, sp.path or "/", nq, ""))
+    except Exception:
+        return None
+    if delay:
+        time.sleep(delay)
+    st, hdrs, body = http(probe_url, timeout=timeout, follow_redirects=False,
+                          maxbody=REDIRECTS_MAX_BODY)
+    if st == 0:
+        return None
+    loc = (hdrs.get("location") or "").strip()
+    resolved = urllib.parse.urljoin(probe_url, loc) if loc else ""
+    rhost = _redirects_host(resolved) if resolved else ""
+    open_ = False
+    where = ""
+    if loc and (rhost == host or host in loc):
+        open_ = True
+        where = "Location: " + loc[:200]
+    elif st < 400 and body and host in body:
+        meta = _redirects_find_meta(body)
+        js = _redirects_find_js(body)
+        cand = meta or js
+        if cand and host in cand:
+            open_ = True
+            where = ("meta refresh" if meta else "JS redirect") + " -> " + cand[:200]
+    return {"param": param, "payload": payload, "status": st,
+            "location": loc[:300], "open": open_, "evidence": where}
+
+
+def _redirects_build_record(url, chain, loop=False, truncated=False, stopped="",
+                            meta_refresh="", js_redirect="", probes=None,
+                            scope_domain=None):
+    """Build the stored record + findings for one traced redirect chain."""
+    chain = [c for c in (chain or []) if isinstance(c, dict)]
+    probes = [p for p in (probes or []) if isinstance(p, dict)]
+    start = chain[0].get("url") if chain else url
+    start = start or url
+    final_url = (chain[-1].get("url") if chain else url) or url
+    final_status = chain[-1].get("status", 0) if chain else 0
+    hops = sum(1 for c in chain if c.get("status") in REDIRECTS_STATUS and c.get("location"))
+    scope = str(scope_domain or _redirects_scope_of(start) or "").lower()
+    findings = []
+
+    def add(ftype, sev, ref, evidence):
+        findings.append({"type": ftype, "severity": sev, "ref": ref,
+                         "evidence": evidence})
+
+    for idx, c in enumerate(chain):
+        st = c.get("status")
+        loc = c.get("location") or ""
+        resolved = c.get("resolved") or ""
+        if not (st in REDIRECTS_STATUS and loc):
+            continue
+        scheme = _redirects_scheme(resolved)
+        if scheme in ("http", "https"):
+            res_host = _redirects_host(resolved)
+            if _redirects_scheme(c.get("url")) == "https" and scheme == "http":
+                add("redirect-downgrade", "medium", "redirect:hop:%d:downgrade" % idx,
+                    "hop %d: HTTPS -> HTTP (%s)" % (idx, resolved[:220]))
+            if res_host and scope and not _redirects_related(res_host, scope):
+                add("redirect-external", "info", "redirect:hop:%d:external" % idx,
+                    "hop %d: %s -> external host %s (%s)" % (
+                        idx, _redirects_host(c.get("url")) or "?", res_host, resolved[:180]))
+        elif scheme in REDIRECTS_DANGEROUS_SCHEMES:
+            add("redirect-to-non-http", "low", "redirect:hop:%d:non-http" % idx,
+                "hop %d: Location uses %s: scheme (%s)" % (idx, scheme, loc[:120]))
+    if loop:
+        add("redirect-loop", "low", "redirect:chain:loop",
+            "redirect loop detected after %d hop(s) at %s" % (hops, final_url[:200]))
+    if hops > REDIRECTS_LONG_CHAIN:
+        add("redirect-chain-long", "low", "redirect:chain:long",
+            "%d redirect hops before the final response" % hops)
+    if truncated:
+        add("redirect-chain-truncated", "low", "redirect:chain:truncated",
+            "still redirecting after %d hop(s) (max-hops reached)" % hops)
+    if meta_refresh:
+        add("redirect-meta-refresh", "low", "redirect:meta-refresh",
+            "HTML meta refresh -> %s" % str(meta_refresh)[:200])
+    js_target = ""
+    if js_redirect:
+        js_target = urllib.parse.urljoin(final_url, str(js_redirect))
+        jh = _redirects_host(js_target)
+        if jh and scope and not _redirects_related(jh, scope):
+            add("redirect-js-redirect", "low", "redirect:js-redirect",
+                "client-side JS redirect to external host %s (%s)" % (
+                    jh, str(js_redirect)[:160]))
+    for p in probes:
+        if p.get("open"):
+            add("redirect-open-param", "high", "redirect:param:%s" % p.get("param"),
+                "param=%s redirected to untrusted target: %s" % (
+                    p.get("param"), (p.get("evidence") or p.get("location") or "-")[:200]))
+    findings.sort(key=lambda f: (REDIRECTS_SEV_ORDER.get(f["severity"], 5),
+                                 f["type"], f["ref"]))
+    truncated_f = len(findings) > REDIRECTS_MAX_FINDINGS
+    if truncated_f:
+        findings = findings[:REDIRECTS_MAX_FINDINGS]
+    return {
+        "url": url,
+        "final_url": final_url,
+        "final_status": final_status,
+        "hops": hops,
+        "redirected": hops > 0,
+        "loop": bool(loop),
+        "truncated": bool(truncated),
+        "stopped": stopped or "",
+        "chain": chain,
+        "probes": probes,
+        "meta_refresh": meta_refresh or "",
+        "js_redirect": js_target or str(js_redirect or ""),
+        "findings_truncated": truncated_f,
+        "findings": findings,
+    }
+
+
+def audit_redirects_url(url, timeout=12, delay=0.0, max_hops=REDIRECTS_MAX_HOPS,
+                        probe_open=True, scope_domain=None):
+    """Trace one URL's redirect chain (read-only GET) and return a record or None."""
+    if not url or not str(url).lower().startswith(("http://", "https://")):
+        return None
+    scope = (scope_domain or _redirects_scope_of(url) or "").lower()
+    chain, loop, truncated, stopped, body = _redirects_trace(
+        url, timeout=timeout, max_hops=max_hops, delay=delay, scope=scope)
+    if chain is None:
+        return None
+    meta = ""
+    js = ""
+    final = chain[-1] if chain else {}
+    if stopped == "" and final.get("status") == 200 and body:
+        meta = _redirects_find_meta(body)
+        js = _redirects_find_js(body)
+    probes = []
+    if probe_open:
+        for name in _redirects_param_names(url):
+            try:
+                p = _redirects_probe_open(url, name, timeout=timeout, delay=delay)
+            except Exception:
+                p = None
+            if p:
+                probes.append(p)
+    return _redirects_build_record(
+        url, chain, loop=loop, truncated=truncated, stopped=stopped,
+        meta_refresh=meta, js_redirect=js, probes=probes, scope_domain=scope)
+
+
+def _redirects_candidates(domain, outdir, timeout=12, max_urls=10):
+    """Collect in-scope candidate URLs: cached urls.json -> hosts.json -> live discovery."""
+    domain = norm_host(domain)
+    out, seen = [], set()
+    stats = {"cached": 0, "hosts": 0, "live": 0}
+    limit = max(0, int(max_urls))
+
+    def add(u, bucket):
+        u = (u or "").strip()
+        if not u or u in seen or not u.lower().startswith(("http://", "https://")):
+            return False
+        if STATIC_ASSET_RE.search(u):
+            return False
+        h = _redirects_host(u)
+        if not h or not is_sub_of(h, domain):
+            return False
+        seen.add(u)
+        out.append(u)
+        if bucket:
+            stats[bucket] = stats.get(bucket, 0) + 1
+        return True
+
+    obj = _load_urls_obj(outdir)
+    for key in ("param_urls", "kw_urls", "urls"):
+        for u in (obj.get(key) or []):
+            add(u, "cached")
+            if len(out) >= limit:
+                break
+        if len(out) >= limit:
+            break
+    if len(out) < limit:
+        hp = os.path.join(outdir, "hosts.json")
+        hosts = _read_json_file(hp) if os.path.exists(hp) else None
+        if isinstance(hosts, list):
+            for h in hosts:
+                if not isinstance(h, dict) or not h.get("status"):
+                    continue
+                u = h.get("url") or (("https://%s/" % h["host"]) if h.get("host") else "")
+                add(u, "hosts")
+                if len(out) >= limit:
+                    break
+    if len(out) < limit:
+        try:
+            live, _stats = live_discover(domain, timeout=timeout)
+        except Exception:
+            live = set()
+        for u in sorted(live or []):
+            add(u, "live")
+            if len(out) >= limit:
+                break
+    if not out:
+        add("https://%s/" % domain, "live")
+        add("https://www.%s/" % domain, "live")
+    return out[:limit], stats
+
+
 # ----------------------------------------------------------------- commands
 
 def cmd_recon(args):
@@ -5916,6 +6356,109 @@ def cmd_headers(args):
     return data
 
 
+def cmd_redirects(args):
+    domain = norm_host(args.domain) if getattr(args, "domain", None) else None
+    url = getattr(args, "url", None)
+    if url:
+        host = urllib.parse.urlparse(url).hostname or "target"
+    else:
+        host = domain or "target"
+    outdir = getattr(args, "out", None) or os.path.join("bh_out", host)
+    timeout = getattr(args, "timeout", None) or 12
+    delay = getattr(args, "delay", None) or 0.0
+    max_urls = getattr(args, "max_urls", None) or 10
+    max_hops = getattr(args, "max_hops", None) or REDIRECTS_MAX_HOPS
+    probe_open = not bool(getattr(args, "no_probe", False))
+    banner("REDIRECT CHAIN: %s" % (url or domain))
+
+    if url:
+        candidates = [url]
+        cstats = {"cached": 0, "hosts": 0, "live": 0}
+    elif domain:
+        log("  [*] collecting candidate URLs from urls.json / hosts.json / live discovery...")
+        candidates, cstats = _redirects_candidates(domain, outdir, timeout=timeout,
+                                                   max_urls=max_urls)
+        log("  [*] cached urls: %d | hosts: %d | live: %d"
+            % (cstats.get("cached", 0), cstats.get("hosts", 0), cstats.get("live", 0)))
+        if not candidates:
+            log("  [!] no target URLs found (pass -u URL or run recon/urls -d %s first)" % domain)
+    else:
+        candidates = []
+
+    log("  [*] %d candidate URL(s), max %d, max hops %d, probe-open=%s, delay %.2fs"
+        % (len(candidates), max_urls, max_hops, "on" if probe_open else "off", delay))
+
+    results, probed, seen = [], 0, set()
+    for cand in candidates:
+        if probed >= max_urls:
+            break
+        if cand in seen:
+            continue
+        seen.add(cand)
+        probed += 1
+        try:
+            rec = audit_redirects_url(cand, timeout=timeout, delay=delay, max_hops=max_hops,
+                                      probe_open=probe_open, scope_domain=domain)
+        except Exception as e:
+            log("  [-] %s error: %s" % (cand, e))
+            continue
+        if not rec:
+            continue
+        results.append(rec)
+        log("  [+] %s | status %s | %d hop(s) -> %s | %d finding(s)" % (
+            rec["url"], rec["final_status"], rec["hops"],
+            rec["final_url"], len(rec["findings"])))
+        emit({"event": "redirect_audit", "module": "redirects", "url": rec["url"],
+              "final_url": rec["final_url"], "final_status": rec["final_status"],
+              "hops": rec["hops"], "redirected": rec["redirected"],
+              "loop": rec["loop"], "truncated": rec["truncated"],
+              "stopped": rec["stopped"], "probes": len(rec["probes"]),
+              "findings_count": len(rec["findings"])})
+        for f in rec["findings"]:
+            sev = f.get("severity", "info")
+            log("  [%s] %-5s %-30s %s | %s" % (
+                "!" if sev in ("critical", "high", "medium", "low") else "+",
+                sev.upper(), f["type"], rec["url"],
+                (f.get("evidence") or "")[:140]))
+            emit({"event": "finding", "module": "redirects", "url": rec["url"],
+                  "type": f["type"], "severity": sev,
+                  "ref": f.get("ref"), "evidence": f.get("evidence")})
+    if not results:
+        log("  [-] no redirect chains traced (%d candidate(s) checked)" % probed)
+
+    data = load_previous(outdir)
+    data.setdefault("domain", host)
+    prev = {a["url"]: a for a in (data.get("redirects") or [])
+            if isinstance(a, dict) and a.get("url")}
+    hit_urls = {r["url"] for r in results}
+    for r in results:
+        prev[r["url"]] = r
+    for k in list(prev.keys()):
+        row = prev[k]
+        if not isinstance(row, dict) or k in hit_urls:
+            continue
+        if k in seen:
+            prev.pop(k, None)
+    data["redirects"] = sorted(prev.values(), key=lambda x: str(x.get("url") or ""))
+    save_json(outdir, "redirects.json", data["redirects"])
+    rp = write_report(outdir, host, data)
+
+    all_f = [f for r in results for f in (r.get("findings") or [])]
+    medhigh = sum(1 for f in all_f if f.get("severity") in ("critical", "high", "medium"))
+    redir_n = sum(1 for r in results if r.get("redirected"))
+    open_n = sum(1 for f in all_f if f.get("type") == "redirect-open-param")
+    summary_box("REDIRECT CHAIN COMPLETE", [
+        ("checked", probed),
+        ("audited", len(results), YELLOW if results else GREEN),
+        ("redirected", redir_n),
+        ("open params", open_n, BRED if open_n else GREEN),
+        ("findings", "%d (%d med/high)" % (len(all_f), medhigh),
+         BRED if medhigh else (YELLOW if all_f else GREEN)),
+        ("report", rp),
+    ])
+    return data
+
+
 def cmd_params(args):
     domain = norm_host(args.domain) if args.domain else None
     if args.url:
@@ -6031,6 +6574,7 @@ def cmd_all(args):
         cmd_api(ns)
         cmd_sourcemaps(ns)
         cmd_headers(ns)
+        cmd_redirects(ns)
         d = load_previous(outdir)
         d["domain"] = norm_host(args.domain)
     rp = write_report(outdir, norm_host(args.domain), d)
@@ -6068,6 +6612,9 @@ def cmd_all(args):
         hdr_hi = sum(1 for a in (d.get("headers") or []) if isinstance(a, dict)
                      for f in (a.get("findings") or [])
                      if f.get("severity") in ("high", "medium"))
+        rdr_hi = sum(1 for a in (d.get("redirects") or []) if isinstance(a, dict)
+                     for f in (a.get("findings") or [])
+                     if f.get("severity") in ("high", "medium"))
         rows.append(("active hits", "fuzz %d | cors %d | takeover %d"
                      % (fuzz_hi, cors_hi, take_hi),
                      BRED if (fuzz_hi or cors_hi or take_hi) else GREEN))
@@ -6076,6 +6623,8 @@ def cmd_all(args):
                      BRED if (gql_hi or api_hi or sm_hi) else GREEN))
         rows.append(("active headers", "headers %d" % hdr_hi,
                      BRED if hdr_hi else GREEN))
+        rows.append(("active redirects", "redirects %d" % rdr_hi,
+                     BRED if rdr_hi else GREEN))
     rows.append(("report", rp))
     summary_box("FULL PIPELINE COMPLETE", rows)
     return d
@@ -6303,6 +6852,22 @@ def collect_outdir_findings(outdir):
                             "headers", f["type"], f.get("severity", "info"), u,
                             f.get("evidence", ""), key_extra=f.get("ref") or ""))
 
+    # redirects: redirect chain + open-redirect param findings
+    p = os.path.join(outdir, "redirects.json")
+    if os.path.exists(p):
+        obj = _read_json_file(p)
+        present.add("redirects")
+        if isinstance(obj, list):
+            for row in obj:
+                if not isinstance(row, dict):
+                    continue
+                u = row.get("url") or ""
+                for f in (row.get("findings") or []):
+                    if isinstance(f, dict) and f.get("type"):
+                        records.append(_norm_record(
+                            "redirects", f["type"], f.get("severity", "info"), u,
+                            f.get("evidence", ""), key_extra=f.get("ref") or ""))
+
     # params: hidden-param discovery findings (accepted params + probes)
     p = os.path.join(outdir, "params.json")
     if os.path.exists(p):
@@ -6442,7 +7007,7 @@ def cmd_diff(args):
     if summary["modules_new_only"]:
         log("  [*] new module(s) without baseline: %s" % ", ".join(summary["modules_new_only"]))
     if not summary["modules_compared"]:
-        log("  [!] no comparable findings (run recon/urls/secrets/dirs/fuzz/cors/takeover/graphql/api/jwt/sourcemaps/headers/params first)")
+        log("  [!] no comparable findings (run recon/urls/secrets/dirs/fuzz/cors/takeover/graphql/api/jwt/sourcemaps/headers/redirects/params first)")
 
     for change, rows in (("new", diff["new_findings"]),
                          ("resolved", diff["resolved_findings"])):
@@ -6483,7 +7048,8 @@ def cmd_diff(args):
 
 RUN_MODULE_FILES = ("hosts.json", "secrets.json", "dirs.json", "fuzz.json",
                     "cors.json", "takeover.json", "graphql.json", "api.json",
-                    "jwt.json", "sourcemaps.json", "headers.json", "params.json")
+                    "jwt.json", "sourcemaps.json", "headers.json", "redirects.json",
+                    "params.json")
 
 
 def _natural_key(name):
@@ -6762,7 +7328,7 @@ def cmd_history(args):
 # ------------------------------------------------------------------- watch
 
 WATCH_MODULES = ("recon", "urls", "secrets", "jwt", "takeover", "cors", "fuzz",
-                 "graphql", "api", "sourcemaps", "headers", "params")
+                 "graphql", "api", "sourcemaps", "headers", "redirects", "params")
 WATCH_URL_MODULES = ("cors", "fuzz", "graphql", "api", "params")
 WATCH_URL_DEFAULT = ("cors", "fuzz", "graphql", "params")
 
@@ -6772,8 +7338,8 @@ def normalize_watch_modules(spec, url_mode, include_params=False):
 
     URL mode (`watch -u URL`) only allows URL-capable modules (cors/fuzz/graphql/api/params)
     and defaults to cors,fuzz,graphql,params. Domain mode defaults to the full pipeline
-    (recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps,headers), plus params
-    when include_params is set. Explicit `spec` is comma-separated module names.
+    (recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps,headers,redirects),
+    plus params when include_params is set. Explicit `spec` is comma-separated module names.
     """
     if spec:
         raw = [m.strip().lower() for m in str(spec).split(",") if m.strip()]
@@ -6793,7 +7359,7 @@ def normalize_watch_modules(spec, url_mode, include_params=False):
     if url_mode:
         return list(WATCH_URL_DEFAULT), None
     base = ["recon", "urls", "secrets", "jwt", "takeover", "cors", "fuzz", "graphql",
-            "api", "sourcemaps", "headers"]
+            "api", "sourcemaps", "headers", "redirects"]
     if include_params:
         base.append("params")
     return base, None
@@ -6844,6 +7410,8 @@ def _watch_cycle_args(args, cycle_dir):
     ns.max_fuzz = getattr(args, "max_fuzz", 5)
     ns.max_files = getattr(args, "max_files", None) or 25
     ns.no_guess = bool(getattr(args, "no_guess", False))
+    ns.max_hops = getattr(args, "max_hops", None) or REDIRECTS_MAX_HOPS
+    ns.no_probe = bool(getattr(args, "no_probe", False))
     ns.ext = None
     return ns
 
@@ -6878,7 +7446,7 @@ def cmd_watch(args):
     cmds = {"recon": cmd_recon, "urls": cmd_urls, "secrets": cmd_secrets, "jwt": cmd_jwt,
             "takeover": cmd_takeover, "cors": cmd_cors, "fuzz": cmd_fuzz,
             "graphql": cmd_graphql, "api": cmd_api, "sourcemaps": cmd_sourcemaps,
-            "headers": cmd_headers, "params": cmd_params}
+            "headers": cmd_headers, "redirects": cmd_redirects, "params": cmd_params}
     cycles = []
     total_new = total_nhm = total_resolved = 0
     cyc = 0
@@ -7209,6 +7777,37 @@ FINDING_HINTS = (
     (r"^cookie-",
      "Verify the cookie attributes in the live Set-Cookie header and demonstrate impact with "
      "your own authorized session only; never use other users' cookies."),
+    (r"^redirect-open-param$",
+     "Confirm the open redirect manually with a neutral domain you control (never a real "
+     "attacker site), capture the 302 Location, and document the impact chain (OAuth code/token "
+     "theft, phishing, SSRF) before reporting."),
+    (r"^redirect-downgrade$",
+     "An HTTPS hop redirects to plain HTTP. Confirm the Location header with curl -sI and check "
+     "whether the HTTP target is reachable and exposes cookies/content before reporting."),
+    (r"^redirect-external$",
+     "Off-scope redirects are usually benign (SSO, CDN, payment pages). Verify the external host "
+     "is trusted/owned and only report when an attacker-controlled destination is reachable."),
+    (r"^redirect-loop$",
+     "A redirect loop is usually a misconfiguration/DoS nuisance; confirm with curl -sIL and "
+     "check whether it is reachable unauthenticated before reporting as low."),
+    (r"^redirect-chain-long$",
+     "Long redirect chains are a hygiene issue; note the hop count and check whether any hop "
+     "is attacker-influenced (open redirect, header injection) before reporting."),
+    (r"^redirect-chain-truncated$",
+     "The chain exceeded --max-hops; raise --max-hops and re-run to see the final destination "
+     "and whether the chain ends in a loop or an external host."),
+    (r"^redirect-to-non-http$",
+     "A Location header using javascript:/data:/vbscript: is suspicious; check the endpoint "
+     "response with curl -sI and whether user input reaches the Location before reporting."),
+    (r"^redirect-meta-refresh$",
+     "Meta-refresh redirects are common but can be abused if the target is user-controlled; "
+     "check whether the target reflects a request parameter before raising severity."),
+    (r"^redirect-js-redirect$",
+     "A client-side JS redirect to an external host may be intentional (SSO/analytics); confirm "
+     "the target is not user-controlled and check for a DOM-XSS/open-redirect chain."),
+    (r"^redirect-",
+     "Trace the chain with curl -sIL, capture each Location header, and only raise severity when "
+     "the redirect is attacker-influenced or crosses into untrusted hosts."),
     (r"^secret$",
      "Verify whether the key/token is live (read-only call within scope), do not abuse it, and "
      "recommend rotation; redact the value in reports."),
@@ -7867,6 +8466,8 @@ examples:
   python bh.py sourcemaps -d example.com --max-files 25
   python bh.py headers  -u https://example.com
   python bh.py headers  -d example.com --max-urls 10
+  python bh.py redirects -u https://example.com/login
+  python bh.py redirects -d example.com --max-urls 10 --max-hops 10
   python bh.py params   -u https://example.com/search --probe
   python bh.py params   -d example.com --max-urls 3 -w params.txt
   python bh.py diff     --old ./out_before --new ./out_after --fail-on-new
@@ -7893,7 +8494,7 @@ examples:
 
     def common(sp):
         sp.add_argument("-d", "--domain", help="target domain")
-        sp.add_argument("-u", "--url", help="single target URL (dirs/secrets/sourcemaps/headers/fuzz/cors/takeover/graphql/api/params)")
+        sp.add_argument("-u", "--url", help="single target URL (dirs/secrets/sourcemaps/headers/redirects/fuzz/cors/takeover/graphql/api/params)")
         sp.add_argument("-o", "--out", help="output directory")
         sp.add_argument("--proxy", help="http(s) proxy, e.g. http://127.0.0.1:8080")
         sp.add_argument("--timeout", type=int, default=None,
@@ -8007,6 +8608,16 @@ examples:
     sp.add_argument("--max-urls", type=int, default=None,
                     help="max candidate homepage URLs to audit when using -d (default 10)")
 
+    sp = sub.add_parser("redirects",
+                        help="redirect chain audit (hop-by-hop, no auto-follow) + open-redirect param probes")
+    common(sp)
+    sp.add_argument("--max-urls", type=int, default=None,
+                    help="max candidate URLs to trace when using -d (default 10)")
+    sp.add_argument("--max-hops", type=int, default=REDIRECTS_MAX_HOPS,
+                    help="max redirect hops to follow per URL (default %d)" % REDIRECTS_MAX_HOPS)
+    sp.add_argument("--no-probe", action="store_true",
+                    help="skip open-redirect query-parameter probes (passive chain trace only)")
+
     sp = sub.add_parser("params", help="hidden query-parameter discovery (baseline vs random control)")
     common(sp)
     sp.add_argument("-w", "--wordlist", help="param-name wordlist (default builtin common names)")
@@ -8060,7 +8671,7 @@ examples:
     sp.add_argument("--interval", type=float, default=0.0,
                     help="seconds to wait between cycles (default 0)")
     sp.add_argument("--modules", metavar="LIST",
-                    help="comma list: recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps,headers,params "
+                    help="comma list: recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps,headers,redirects,params "
                          "(default domain: full pipeline; -u: cors,fuzz,graphql,params)")
     sp.add_argument("--params", action="store_true",
                     help="include hidden-param discovery in the default domain pipeline")
@@ -8075,6 +8686,10 @@ examples:
                     help="sourcemaps module: max JS/map candidates per cycle (default 25)")
     sp.add_argument("--no-guess", action="store_true",
                     help="sourcemaps module: skip guessing <js>.map when undeclared")
+    sp.add_argument("--max-hops", type=int, default=None,
+                    help="redirects module: max redirect hops per URL (default 10)")
+    sp.add_argument("--no-probe", action="store_true",
+                    help="redirects module: skip open-redirect query-parameter probes")
     sp.add_argument("--max-probes", type=int, default=5,
                     help="max GraphQL root query fields to probe (default 5)")
     sp.add_argument("--no-query-probe", action="store_true",
@@ -8122,7 +8737,7 @@ examples:
     sp.add_argument("--limit", type=int, default=5000)
     sp.add_argument("--max-js", type=int, default=150)
     sp.add_argument("--active", action="store_true",
-                    help="also run takeover + cors + fuzz + graphql + api + sourcemaps + headers after recon/urls/secrets")
+                    help="also run takeover + cors + fuzz + graphql + api + sourcemaps + headers + redirects after recon/urls/secrets")
     sp.add_argument("--max-urls", type=int, default=None,
                     help="max URLs for cors/fuzz when --active (default 10)")
     sp.add_argument("--max-params", type=int, default=None,
@@ -8197,7 +8812,7 @@ def main():
                                          getattr(args, "user_agent", None))
 
     if args.cmd in ("recon", "urls", "secrets", "all", "fuzz", "cors", "takeover",
-                    "graphql", "api", "sourcemaps", "headers", "params", "watch") \
+                    "graphql", "api", "sourcemaps", "headers", "redirects", "params", "watch") \
             and not args.domain and not args.url:
         p.error("--domain or --url required")
     if args.cmd == "history" and not (getattr(args, "runs", None) or getattr(args, "root", None)):
@@ -8246,6 +8861,7 @@ def main():
                   "jwt": cmd_jwt, "dirs": cmd_dirs, "fuzz": cmd_fuzz, "cors": cmd_cors,
                   "takeover": cmd_takeover, "graphql": cmd_graphql, "api": cmd_api,
                   "sourcemaps": cmd_sourcemaps, "headers": cmd_headers,
+                  "redirects": cmd_redirects,
                   "params": cmd_params, "diff": cmd_diff,
                   "history": cmd_history, "watch": cmd_watch, "export": cmd_export,
                   "all": cmd_all}[args.cmd](args)
