@@ -10,6 +10,7 @@ Modules:
   urls     : wayback + commoncrawl + live HTML URL harvest -> param/extension/keyword triage
   secrets  : fetch JS bundles -> regex hunt API keys, tokens, endpoints
   jwt      : offline JWT audit (decode claims, alg=none, weak HMAC secret crack, risky headers/claims)
+  sourcemaps: JavaScript source map exposure (sourceMappingURL/SourceMap/.map) + source secret audit
   dirs     : directory brute force with soft-404 + WAF challenge handling
   fuzz     : parameter fuzzer (XSS reflect, SQL error, open redirect, traversal)
              + Host / X-Forwarded-Host injection probes
@@ -32,6 +33,8 @@ Usage:
   python bh.py secrets  -d example.com
   python bh.py jwt      -d example.com
   python bh.py jwt      --token eyJhbGciOiJIUzI1NiJ9...
+  python bh.py sourcemaps -d example.com
+  python bh.py sourcemaps -u https://example.com/app.js
   python bh.py dirs     -u https://example.com
   python bh.py fuzz     -d example.com --max-urls 20
   python bh.py fuzz     -u https://example.com/api --post-json '{"q":"x"}'
@@ -75,7 +78,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
-VERSION = "1.10"
+VERSION = "1.11"
 MAXBODY = 3 * 1024 * 1024
 
 # Runtime output mode (set from CLI before any command runs).
@@ -1359,6 +1362,11 @@ def load_previous(outdir):
     except Exception:
         pass
     try:
+        with open(os.path.join(outdir, "sourcemaps.json"), encoding="utf-8") as f:
+            d["sourcemaps"] = json.load(f)
+    except Exception:
+        pass
+    try:
         with open(os.path.join(outdir, "params.json"), encoding="utf-8") as f:
             d["params"] = json.load(f)
     except Exception:
@@ -1403,6 +1411,10 @@ def write_report(outdir, domain, data):
     a("| JWTs analyzed | %d |" % len([j for j in (data.get("jwt") or []) if isinstance(j, dict)]))
     a("| JWT findings | %d |" % sum(len(j.get("findings") or []) for j in (data.get("jwt") or [])
                                      if isinstance(j, dict)))
+    a("| Source maps found | %d |" % len([s for s in (data.get("sourcemaps") or [])
+                                           if isinstance(s, dict)]))
+    a("| Source map findings | %d |" % sum(len(s.get("findings") or []) for s in (data.get("sourcemaps") or [])
+                                            if isinstance(s, dict)))
     a("| Hidden params accepted | %d |" % sum(len(p.get("accepted") or []) for p in (data.get("params") or [])
                                                if isinstance(p, dict)))
     a("")
@@ -1669,6 +1681,47 @@ def write_report(outdir, domain, data):
               + ", ".join("`%s`" % (j.get("id") or "?") for j in weak_rows[:30]))
             a("")
 
+    sm_rows = [s for s in (data.get("sourcemaps") or []) if isinstance(s, dict)]
+    if sm_rows:
+        a("## Source Map Exposure")
+        a("")
+        a("| Map URL | JS asset | Via | Sources | With source | Size | Secrets | Findings |")
+        a("|---|---|---|---|---|---|---|---|")
+        for s in sm_rows:
+            a("| %s | %s | %s | %s%s | %s | %s B | %s | %d |" % (
+                str(s.get("url") or "-").replace("|", "\\|"),
+                str(s.get("js_url") or "-").replace("|", "\\|"),
+                "inline" if s.get("inline") else str(s.get("via") or "-").replace("|", "\\|"),
+                s.get("sources_count", 0),
+                " (truncated)" if s.get("sources_truncated") else "",
+                s.get("sources_content_count", 0), s.get("map_size") or 0,
+                len(s.get("secrets") or []), len(s.get("findings") or [])))
+        a("")
+        sm_findings = [(s.get("url") or "?", f) for s in sm_rows
+                       for f in (s.get("findings") or []) if isinstance(f, dict)]
+        if sm_findings:
+            a("| Severity | Type | Map | Evidence |")
+            a("|---|---|---|---|")
+            for surl, f in sm_findings:
+                a("| %s | %s | %s | %s |" % (
+                    f.get("severity", "-"), f.get("type", "-"),
+                    str(surl).replace("|", "\\|"),
+                    (f.get("evidence") or "-").replace("|", "\\|")[:180]))
+            a("")
+        sample_paths = []
+        for s in sm_rows:
+            for pth in (s.get("sources") or []):
+                if pth not in sample_paths:
+                    sample_paths.append(pth)
+                if len(sample_paths) >= 20:
+                    break
+            if len(sample_paths) >= 20:
+                break
+        if sample_paths:
+            a("**Sample exposed source paths:** "
+              + ", ".join("`%s`" % str(x).replace("`", "'") for x in sample_paths[:20]))
+            a("")
+
     params_res = [p for p in (data.get("params") or []) if isinstance(p, dict)]
     if params_res:
         a("## Hidden Parameter Discovery")
@@ -1706,7 +1759,8 @@ def write_report(outdir, domain, data):
     a("7. For GraphQL endpoints, test sensitive mutations/queries manually with an authorized account.")
     a("8. For exposed API specs, verify sensitive operations manually — the spec is documentation, not live proof.")
     a("9. For JWT findings, confirm server-side signature enforcement using an authorized test account only; rotate any cracked signing secret.")
-    a("10. Re-run later into a new directory and use `bh.py diff --old <prev> --new <cur>`.")
+    a("10. For exposed source maps, confirm the map is publicly reachable and not intended as public source; check leaked sources/secrets before reporting.")
+    a("11. Re-run later into a new directory and use `bh.py diff --old <prev> --new <cur>`.")
     a("")
 
     with open(path, "w", encoding="utf-8") as f:
@@ -3941,6 +3995,341 @@ def _jwt_hint(raw_token):
     return (t[:14] + "...") if len(t) > 17 else "jwt-..."
 
 
+# ------------------------------------------------------------- sourcemaps
+
+SOURCEMAP_MAX_JS_BYTES = 8 * 1024 * 1024
+SOURCEMAP_MAX_MAP_BYTES = 5 * 1024 * 1024
+SOURCEMAP_MAX_SOURCES = 300
+SOURCEMAP_MAX_SECRETS = 50
+SOURCEMAP_MAX_FINDINGS = 60
+SOURCEMAP_MAX_PATH = 220
+SOURCEMAP_MAX_DEPTH = 4
+
+SOURCEMAP_SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+
+SOURCEMAP_DIRECTIVE_RE = re.compile(
+    r"(?m)(?:^[ \t]*//[@#]\s*sourceMappingURL\s*=\s*([^\s'\"<>]+)|"
+    r"/\*[@#]\s*sourceMappingURL\s*=\s*([^\s*'\"<>]+)\s*\*/)")
+SOURCEMAP_JS_EXT_RE = re.compile(r"\.(?:js|mjs|cjs)(?:$|[?#])", re.I)
+SOURCEMAP_MAP_EXT_RE = re.compile(r"\.map(?:$|[?#])", re.I)
+
+
+def _sm_clean(s, maxlen=SOURCEMAP_MAX_PATH):
+    """Collapse control chars/whitespace and bound length for safe single-line output."""
+    t = re.sub(r"[\x00-\x1f\x7f]+", " ", str(s or ""))
+    t = re.sub(r"\s+", " ", t).strip()
+    return t[:maxlen]
+
+
+def _sm_display_source(source_root, src):
+    """Join a sourceRoot with a source path for display (bounded, single-line)."""
+    s = _sm_clean(src)
+    r = _sm_clean(source_root)
+    if r and s and not re.match(r"^(?:[a-z][a-z0-9+.-]*:|/)", s, re.I):
+        s = r.rstrip("/") + "/" + s.lstrip("/")
+    return _sm_clean(s)
+
+
+def _sourcemap_flatten(obj):
+    """Flatten a v3 source map (including index-map sections) -> sources + contents."""
+    out = {
+        "sources": [], "sources_count": 0, "sources_truncated": False,
+        "contents": [], "sources_content_count": 0, "sources_content_bytes": 0,
+        "file": None, "source_root": "",
+    }
+    seen = set()
+
+    def walk(m, depth):
+        if not isinstance(m, dict) or depth > SOURCEMAP_MAX_DEPTH:
+            return
+        root = m.get("sourceRoot") if isinstance(m.get("sourceRoot"), str) else ""
+        if depth == 0:
+            out["file"] = _sm_clean(m.get("file"), 160) if m.get("file") else None
+            out["source_root"] = _sm_clean(root, 160)
+        secs = m.get("sections")
+        if isinstance(secs, list):
+            for sec in secs[:200]:
+                if isinstance(sec, dict):
+                    walk(sec.get("map"), depth + 1)
+        srcs = m.get("sources")
+        if not isinstance(srcs, list):
+            return
+        contents = m.get("sourcesContent")
+        if not isinstance(contents, list):
+            contents = []
+        for i, s in enumerate(srcs):
+            if not isinstance(s, str) or not s.strip():
+                continue
+            out["sources_count"] += 1
+            disp = _sm_display_source(root, s)
+            if disp and disp not in seen:
+                seen.add(disp)
+                if len(out["sources"]) < SOURCEMAP_MAX_SOURCES:
+                    out["sources"].append(disp)
+                else:
+                    out["sources_truncated"] = True
+            c = contents[i] if i < len(contents) else None
+            if isinstance(c, str) and c.strip():
+                out["sources_content_count"] += 1
+                out["sources_content_bytes"] += len(c)
+                out["contents"].append((disp or ("source[%d]" % i), c))
+
+    walk(obj, 0)
+    return out
+
+
+def _sourcemap_parse_text(text):
+    """Parse source map JSON text -> (info, None) or (None, reason)."""
+    t = (text or "").lstrip("\ufeff \t\r\n")
+    if not t.startswith("{"):
+        return None, "not JSON"
+    try:
+        obj = json.loads(t)
+    except Exception:
+        return None, "invalid JSON"
+    if not isinstance(obj, dict):
+        return None, "not a JSON object"
+    if not (isinstance(obj.get("sources"), list) or isinstance(obj.get("sections"), list)):
+        return None, "no sources/sections"
+    info = _sourcemap_flatten(obj)
+    if info["sources_count"] <= 0 and info["sources_content_count"] <= 0:
+        return None, "empty sources"
+    return info, None
+
+
+def _sourcemap_decode_data_uri(ref):
+    """Decode a data: URI source map -> text (bounded) or None."""
+    if not isinstance(ref, str) or not ref.lower().startswith("data:"):
+        return None
+    head, sep, data = ref.partition(",")
+    if not sep:
+        return None
+    if ";base64" in head.lower():
+        b64 = re.sub(r"\s+", "", urllib.parse.unquote(data))
+        if len(b64) > (SOURCEMAP_MAX_MAP_BYTES * 4) // 3 + 8:
+            return None
+        pad = "=" * ((4 - len(b64) % 4) % 4)
+        try:
+            raw = base64.b64decode(b64 + pad, altchars=b"-_", validate=False)
+        except Exception:
+            return None
+        if len(raw) > SOURCEMAP_MAX_MAP_BYTES:
+            return None
+        return decode(raw)
+    try:
+        text = urllib.parse.unquote(data)
+    except Exception:
+        return None
+    if len(text) > SOURCEMAP_MAX_MAP_BYTES:
+        return None
+    return text
+
+
+def _sourcemap_find_ref(js_url, hdrs, body):
+    """Find the source map reference for a JS response -> (resolved_ref, via) or (None, None)."""
+    hdrs = hdrs or {}
+    for hname in ("sourcemap", "x-sourcemap"):
+        hv = hdrs.get(hname)
+        if isinstance(hv, str) and hv.strip():
+            ref = hv.strip().strip("'\"")
+            if ref.lower().startswith("data:"):
+                return ref, hname
+            return urllib.parse.urljoin(js_url, ref), hname
+    ref = None
+    for m in SOURCEMAP_DIRECTIVE_RE.finditer(body or ""):
+        cand = (m.group(1) or m.group(2) or "").strip()
+        if cand:
+            ref = cand
+    if not ref:
+        return None, None
+    if ref.lower().startswith("data:"):
+        return ref, "comment"
+    return urllib.parse.urljoin(js_url, ref), "comment"
+
+
+def _sourcemap_scan_secrets(info):
+    """Scan embedded sourcesContent for secret patterns -> bounded hit list (JWT redacted)."""
+    hits = []
+    seen = set()
+    for src, content in (info.get("contents") or []):
+        for name, val in scan_secrets(content):
+            sval = str(val)
+            is_jwt = str(name).upper() == "JWT" or sval.strip().startswith("eyJ")
+            digest = hashlib.sha1(sval.encode("utf-8", "replace")).hexdigest()[:12]
+            key = (name, digest, src)
+            if key in seen:
+                continue
+            seen.add(key)
+            shown = (_jwt_hint(sval) + " (redacted)") if is_jwt else sval
+            hits.append({
+                "name": name,
+                "value": _sm_clean(shown, 300),
+                "file": _sm_clean(src, 160),
+                "digest": digest,
+                "jwt": bool(is_jwt),
+            })
+            if len(hits) >= SOURCEMAP_MAX_SECRETS:
+                return hits
+    return hits
+
+
+def _sourcemap_build_record(url, js_url, map_url, inline, via, info, map_size, map_status):
+    """Build the stored record (metadata + bounded sources/secrets + findings)."""
+    secrets = _sourcemap_scan_secrets(info)
+    findings = []
+
+    def add(ftype, sev, ev, ref=None):
+        f = {"type": ftype, "severity": sev, "evidence": _sm_clean(ev, 280)}
+        if ref:
+            f["ref"] = ref
+        findings.append(f)
+
+    src_sample = ", ".join(info["sources"][:6])
+    if inline:
+        add("sourcemap-inline", "low",
+            "inline data: source map embedded in JS | %d byte(s) | %d source(s)%s"
+            % (map_size, info["sources_count"],
+               (" | sample: " + src_sample) if src_sample else ""))
+    else:
+        add("sourcemap-exposed", "low",
+            "status %d | %d byte(s) | %d source(s) | via %s%s"
+            % (map_status, map_size, info["sources_count"], via or "-",
+               (" | sample: " + src_sample) if src_sample else ""))
+    if info["sources_content_count"]:
+        cpaths = []
+        for pth, _content in (info["contents"] or []):
+            if pth not in cpaths:
+                cpaths.append(pth)
+            if len(cpaths) >= 6:
+                break
+        add("sourcemap-sources-content", "medium",
+            "original source embedded for %d source(s) (%d byte(s))%s"
+            % (info["sources_content_count"], info["sources_content_bytes"],
+               (" | sample: " + ", ".join(cpaths)) if cpaths else ""))
+    for h in secrets:
+        if len(findings) >= SOURCEMAP_MAX_FINDINGS:
+            break
+        shown = h["value"]
+        if len(shown) > 120:
+            shown = shown[:120] + "..."
+        add("sourcemap-secret", "high",
+            "%s = %s in %s" % (h["name"], shown, h["file"]),
+            ref="%s:%s" % (h["name"], h["digest"]))
+    findings.sort(key=lambda f: (SOURCEMAP_SEV_ORDER.get(f["severity"], 5), f["type"]))
+    return {
+        "url": url, "js_url": js_url or "", "map_url": map_url or "",
+        "inline": bool(inline), "via": via or "", "map_status": map_status,
+        "map_size": map_size, "file": info.get("file"),
+        "source_root": info.get("source_root") or "",
+        "sources_count": info["sources_count"],
+        "sources": info["sources"],
+        "sources_truncated": bool(info["sources_truncated"]),
+        "sources_content_count": info["sources_content_count"],
+        "sources_content_bytes": info["sources_content_bytes"],
+        "secrets": secrets,
+        "findings": findings,
+    }
+
+
+def _sourcemap_audit_map(map_url, js_url, via, timeout=12, delay=0.0):
+    """GET a source map URL and parse it; returns a record or None."""
+    if delay:
+        time.sleep(delay)
+    st, _hdrs, body = http(map_url, timeout=timeout, maxbody=SOURCEMAP_MAX_MAP_BYTES)
+    if st != 200 or not body or is_challenge_body(body):
+        return None
+    info, _err = _sourcemap_parse_text(body)
+    if info is None:
+        return None
+    return _sourcemap_build_record(
+        url=map_url, js_url=js_url, map_url=map_url, inline=False, via=via,
+        info=info, map_size=len(body), map_status=st)
+
+
+def _sourcemap_audit_inline(js_url, ref, via):
+    """Decode an inline data: URI source map from a JS bundle -> record or None."""
+    text = _sourcemap_decode_data_uri(ref)
+    if text is None:
+        return None
+    info, _err = _sourcemap_parse_text(text)
+    if info is None:
+        return None
+    return _sourcemap_build_record(
+        url=js_url, js_url=js_url, map_url="", inline=True, via=via,
+        info=info, map_size=len(text), map_status=0)
+
+
+def audit_sourcemap_url(url, timeout=12, delay=0.0, guess_map=True):
+    """Audit one JS or .map URL (read-only GET). Returns a record or None."""
+    if not url or not url.lower().startswith(("http://", "https://")):
+        return None
+    path = urllib.parse.urlparse(url).path or ""
+    if SOURCEMAP_MAP_EXT_RE.search(path):
+        return _sourcemap_audit_map(url, "", "direct", timeout=timeout, delay=delay)
+    if delay:
+        time.sleep(delay)
+    st, hdrs, body = http(url, timeout=timeout, maxbody=SOURCEMAP_MAX_JS_BYTES)
+    if st != 200 or not body or is_challenge_body(body):
+        return None
+    ref, via = _sourcemap_find_ref(url, hdrs, body)
+    if ref and ref.lower().startswith("data:"):
+        return _sourcemap_audit_inline(url, ref, via or "inline")
+    if ref:
+        return _sourcemap_audit_map(ref, url, via or "comment", timeout=timeout, delay=delay)
+    if not guess_map:
+        return None
+    ctype = (hdrs.get("content-type") or "").lower()
+    looks_js = bool(SOURCEMAP_JS_EXT_RE.search(path)) or "javascript" in ctype \
+        or "ecmascript" in ctype
+    if not looks_js:
+        return None
+    clean = urllib.parse.urlparse(url)
+    guessed = "%s://%s%s.map" % (clean.scheme, clean.netloc, clean.path or "/")
+    return _sourcemap_audit_map(guessed, url, "guess", timeout=timeout, delay=delay)
+
+
+def _sourcemap_candidates(domain, outdir, timeout=12):
+    """Collect in-scope JS + direct .map candidates from urls.json and live HTML."""
+    cached_js, cached_maps = [], []
+
+    def in_scope(u):
+        try:
+            p = urllib.parse.urlparse(u)
+        except Exception:
+            return None
+        if p.scheme not in ("http", "https") or not p.hostname:
+            return None
+        if not is_sub_of(p.hostname.lower(), domain):
+            return None
+        return p
+
+    obj = _load_urls_obj(outdir)
+    for key in ("js_files", "urls", "file_urls", "kw_urls", "param_urls"):
+        for u in (obj.get(key) or []):
+            if not isinstance(u, str):
+                continue
+            p = in_scope(u)
+            if p is None:
+                continue
+            if SOURCEMAP_MAP_EXT_RE.search(p.path or ""):
+                if u not in cached_maps:
+                    cached_maps.append(u)
+            elif SOURCEMAP_JS_EXT_RE.search(p.path or ""):
+                if u not in cached_js:
+                    cached_js.append(u)
+    live, _stats = live_discover(domain, timeout=timeout)
+    live_js = []
+    for u in sorted(collect_js(live)):
+        if in_scope(u) is not None and u not in live_js:
+            live_js.append(u)
+    out = []
+    for u in cached_js + live_js + cached_maps:
+        if u not in out:
+            out.append(u)
+    return out, {"cached_js": len(cached_js), "live_js": len(live_js),
+                 "cached_maps": len(cached_maps)}
+
+
 # ----------------------------------------------------------------- commands
 
 def cmd_recon(args):
@@ -4817,6 +5206,108 @@ def cmd_jwt(args):
     return data
 
 
+def cmd_sourcemaps(args):
+    domain = norm_host(args.domain) if getattr(args, "domain", None) else None
+    url = getattr(args, "url", None)
+    if url:
+        host = urllib.parse.urlparse(url).hostname or "target"
+    else:
+        host = domain or "target"
+    outdir = getattr(args, "out", None) or os.path.join("bh_out", host)
+    timeout = getattr(args, "timeout", None) or 12
+    delay = getattr(args, "delay", None) or 0.0
+    max_files = getattr(args, "max_files", None) or 25
+    guess = not getattr(args, "no_guess", False)
+    banner("SOURCE MAP AUDIT: %s" % (url or domain))
+
+    if url:
+        candidates = [url]
+    elif domain:
+        log("  [*] collecting JS/map candidates from urls.json + live HTML...")
+        candidates, cstats = _sourcemap_candidates(domain, outdir, timeout=timeout)
+        log("  [*] cached JS: %d | live JS: %d | direct .map: %d"
+            % (cstats["cached_js"], cstats["live_js"], cstats["cached_maps"]))
+        if not candidates:
+            log("  [!] no JS/map URLs found (pass -u URL or run recon/urls -d %s first)" % domain)
+    else:
+        candidates = []
+
+    log("  [*] %d candidate URL(s), max %d, delay %.2fs%s"
+        % (len(candidates), max_files, delay, "" if guess else ", .map guessing off"))
+
+    results, probed, seen = [], 0, set()
+    for cand in candidates:
+        if probed >= max_files:
+            break
+        if cand in seen:
+            continue
+        seen.add(cand)
+        probed += 1
+        try:
+            rec = audit_sourcemap_url(cand, timeout=timeout, delay=delay, guess_map=guess)
+        except Exception as e:
+            log("  [-] %s error: %s" % (cand, e))
+            continue
+        if not rec:
+            continue
+        results.append(rec)
+        log("  [+] %s | %s | %d source(s) | %d with source | %d secret(s) | %d finding(s)" % (
+            rec["url"], "inline map" if rec["inline"] else ("map via " + (rec["via"] or "?")),
+            rec["sources_count"], rec["sources_content_count"],
+            len(rec["secrets"]), len(rec["findings"])))
+        emit({"event": "sourcemap", "module": "sourcemaps", "url": rec["url"],
+              "js_url": rec["js_url"], "map_url": rec["map_url"],
+              "inline": rec["inline"], "via": rec["via"],
+              "map_status": rec["map_status"], "map_size": rec["map_size"],
+              "sources_count": rec["sources_count"],
+              "sources_content_count": rec["sources_content_count"],
+              "secret_count": len(rec["secrets"])})
+        for f in rec["findings"]:
+            sev = f.get("severity", "info")
+            log("  [%s] %-5s %-26s %s | %s" % (
+                "!" if sev in ("critical", "high", "medium", "low") else "+",
+                sev.upper(), f["type"], rec["url"], (f.get("evidence") or "")[:140]))
+            emit({"event": "finding", "module": "sourcemaps", "url": rec["url"],
+                  "type": f["type"], "severity": sev,
+                  "evidence": f.get("evidence")})
+    if not results:
+        log("  [-] no exposed source maps found (%d candidate(s) checked)" % probed)
+
+    data = load_previous(outdir)
+    data.setdefault("domain", host)
+    prev = {a["url"]: a for a in (data.get("sourcemaps") or [])
+            if isinstance(a, dict) and a.get("url")}
+    hit_urls = {r["url"] for r in results}
+    for r in results:
+        prev[r["url"]] = r
+    for k in list(prev.keys()):
+        row = prev[k]
+        if not isinstance(row, dict) or k in hit_urls:
+            continue
+        ju = row.get("js_url") or (row["url"] if row.get("inline") else "")
+        if k in seen or (ju and ju in seen):
+            prev.pop(k, None)
+    data["sourcemaps"] = sorted(prev.values(), key=lambda x: str(x.get("url") or ""))
+    save_json(outdir, "sourcemaps.json", data["sourcemaps"])
+    rp = write_report(outdir, host, data)
+
+    all_f = [f for r in results for f in (r.get("findings") or [])]
+    medhigh = sum(1 for f in all_f if f.get("severity") in ("critical", "high", "medium"))
+    exposed = sum(1 for r in results if not r.get("inline"))
+    inlined = sum(1 for r in results if r.get("inline"))
+    sec_n = sum(len(r.get("secrets") or []) for r in results)
+    summary_box("SOURCE MAP AUDIT COMPLETE", [
+        ("checked", probed),
+        ("maps", "%d exposed, %d inline" % (exposed, inlined),
+         YELLOW if results else GREEN),
+        ("secret hits", sec_n, BRED if sec_n else GREEN),
+        ("findings", "%d (%d med/high)" % (len(all_f), medhigh),
+         BRED if medhigh else (YELLOW if all_f else GREEN)),
+        ("report", rp),
+    ])
+    return data
+
+
 def cmd_params(args):
     domain = norm_host(args.domain) if args.domain else None
     if args.url:
@@ -4930,6 +5421,7 @@ def cmd_all(args):
         cmd_fuzz(ns)
         cmd_graphql(ns)
         cmd_api(ns)
+        cmd_sourcemaps(ns)
         d = load_previous(outdir)
         d["domain"] = norm_host(args.domain)
     rp = write_report(outdir, norm_host(args.domain), d)
@@ -4961,9 +5453,15 @@ def cmd_all(args):
         api_hi = sum(1 for a in (d.get("api") or []) if isinstance(a, dict)
                      for f in (a.get("findings") or [])
                      if f.get("severity") in ("high", "medium"))
-        rows.append(("active hits", "fuzz %d | cors %d | takeover %d | graphql %d | api %d"
-                     % (fuzz_hi, cors_hi, take_hi, gql_hi, api_hi),
-                     BRED if (fuzz_hi or cors_hi or take_hi or gql_hi or api_hi) else GREEN))
+        sm_hi = sum(1 for a in (d.get("sourcemaps") or []) if isinstance(a, dict)
+                    for f in (a.get("findings") or [])
+                    if f.get("severity") in ("high", "medium"))
+        rows.append(("active hits", "fuzz %d | cors %d | takeover %d"
+                     % (fuzz_hi, cors_hi, take_hi),
+                     BRED if (fuzz_hi or cors_hi or take_hi) else GREEN))
+        rows.append(("active specs", "graphql %d | api %d | sourcemaps %d"
+                     % (gql_hi, api_hi, sm_hi),
+                     BRED if (gql_hi or api_hi or sm_hi) else GREEN))
     rows.append(("report", rp))
     summary_box("FULL PIPELINE COMPLETE", rows)
     return d
@@ -5159,6 +5657,22 @@ def collect_outdir_findings(outdir):
                             f.get("url") or u, f.get("evidence", ""),
                             key_extra=tid))
 
+    # sourcemaps: exposed map + embedded-source secret findings
+    p = os.path.join(outdir, "sourcemaps.json")
+    if os.path.exists(p):
+        obj = _read_json_file(p)
+        present.add("sourcemaps")
+        if isinstance(obj, list):
+            for row in obj:
+                if not isinstance(row, dict):
+                    continue
+                u = row.get("url") or ""
+                for f in (row.get("findings") or []):
+                    if isinstance(f, dict) and f.get("type"):
+                        records.append(_norm_record(
+                            "sourcemaps", f["type"], f.get("severity", "info"), u,
+                            f.get("evidence", ""), key_extra=f.get("ref") or ""))
+
     # params: hidden-param discovery findings (accepted params + probes)
     p = os.path.join(outdir, "params.json")
     if os.path.exists(p):
@@ -5298,7 +5812,7 @@ def cmd_diff(args):
     if summary["modules_new_only"]:
         log("  [*] new module(s) without baseline: %s" % ", ".join(summary["modules_new_only"]))
     if not summary["modules_compared"]:
-        log("  [!] no comparable findings (run recon/urls/secrets/dirs/fuzz/cors/takeover/graphql/api/jwt/params first)")
+        log("  [!] no comparable findings (run recon/urls/secrets/dirs/fuzz/cors/takeover/graphql/api/jwt/sourcemaps/params first)")
 
     for change, rows in (("new", diff["new_findings"]),
                          ("resolved", diff["resolved_findings"])):
@@ -5339,7 +5853,7 @@ def cmd_diff(args):
 
 RUN_MODULE_FILES = ("hosts.json", "secrets.json", "dirs.json", "fuzz.json",
                     "cors.json", "takeover.json", "graphql.json", "api.json",
-                    "jwt.json", "params.json")
+                    "jwt.json", "sourcemaps.json", "params.json")
 
 
 def _natural_key(name):
@@ -5617,7 +6131,8 @@ def cmd_history(args):
 
 # ------------------------------------------------------------------- watch
 
-WATCH_MODULES = ("recon", "urls", "secrets", "jwt", "takeover", "cors", "fuzz", "graphql", "api", "params")
+WATCH_MODULES = ("recon", "urls", "secrets", "jwt", "takeover", "cors", "fuzz",
+                 "graphql", "api", "sourcemaps", "params")
 WATCH_URL_MODULES = ("cors", "fuzz", "graphql", "api", "params")
 WATCH_URL_DEFAULT = ("cors", "fuzz", "graphql", "params")
 
@@ -5627,8 +6142,8 @@ def normalize_watch_modules(spec, url_mode, include_params=False):
 
     URL mode (`watch -u URL`) only allows URL-capable modules (cors/fuzz/graphql/api/params)
     and defaults to cors,fuzz,graphql,params. Domain mode defaults to the full pipeline
-    (recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api), plus params when include_params
-    is set. Explicit `spec` is comma-separated module names.
+    (recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps), plus params when
+    include_params is set. Explicit `spec` is comma-separated module names.
     """
     if spec:
         raw = [m.strip().lower() for m in str(spec).split(",") if m.strip()]
@@ -5647,7 +6162,8 @@ def normalize_watch_modules(spec, url_mode, include_params=False):
         return sel, None
     if url_mode:
         return list(WATCH_URL_DEFAULT), None
-    base = ["recon", "urls", "secrets", "jwt", "takeover", "cors", "fuzz", "graphql", "api"]
+    base = ["recon", "urls", "secrets", "jwt", "takeover", "cors", "fuzz", "graphql",
+            "api", "sourcemaps"]
     if include_params:
         base.append("params")
     return base, None
@@ -5696,6 +6212,8 @@ def _watch_cycle_args(args, cycle_dir):
     ns.max_words = getattr(args, "max_words", 0) or 0
     ns.probe = bool(getattr(args, "probe", False))
     ns.max_fuzz = getattr(args, "max_fuzz", 5)
+    ns.max_files = getattr(args, "max_files", None) or 25
+    ns.no_guess = bool(getattr(args, "no_guess", False))
     ns.ext = None
     return ns
 
@@ -5729,7 +6247,8 @@ def cmd_watch(args):
 
     cmds = {"recon": cmd_recon, "urls": cmd_urls, "secrets": cmd_secrets, "jwt": cmd_jwt,
             "takeover": cmd_takeover, "cors": cmd_cors, "fuzz": cmd_fuzz,
-            "graphql": cmd_graphql, "api": cmd_api, "params": cmd_params}
+            "graphql": cmd_graphql, "api": cmd_api, "sourcemaps": cmd_sourcemaps,
+            "params": cmd_params}
     cycles = []
     total_new = total_nhm = total_resolved = 0
     cyc = 0
@@ -5984,6 +6503,22 @@ FINDING_HINTS = (
     (r"^jwt-",
      "Validate the JWT finding manually against the authorized service using your own test "
      "account; capture request/response and never forge tokens for other users."),
+    (r"^sourcemap-secret$",
+     "A secret pattern matched inside the exposed source map's embedded sourcesContent. Validate "
+     "the credential read-only within scope, do not abuse it, rotate it and redact the value in reports."),
+    (r"^sourcemap-sources-content$",
+     "The map embeds original source code (sourcesContent). Confirm the map is publicly reachable "
+     "without auth, capture the request/response, and note whether it exposes internal hosts, "
+     "feature flags or comments — source disclosure alone is usually lower severity than secrets."),
+    (r"^sourcemap-exposed$",
+     "A reachable source map is source disclosure; confirm it is production (not a public/staging "
+     "showcase), check which sources it reveals, and chain with any leaked secrets or internal endpoints."),
+    (r"^sourcemap-inline$",
+     "Inline data: source maps ship the original source inside the public JS bundle; treat as "
+     "source disclosure and check sourcesContent for secrets or internal endpoints."),
+    (r"^sourcemap-",
+     "Verify the exposed map is publicly reachable without authentication, summarize what source "
+     "paths/secrets it reveals, and redact secrets in reports."),
     (r"^secret$",
      "Verify whether the key/token is live (read-only call within scope), do not abuse it, and "
      "recommend rotation; redact the value in reports."),
@@ -6638,6 +7173,8 @@ examples:
   python bh.py graphql  -d example.com --max-urls 12
   python bh.py api      -u https://example.com/openapi.json
   python bh.py api      -d example.com --max-urls 16
+  python bh.py sourcemaps -u https://example.com/app.js
+  python bh.py sourcemaps -d example.com --max-files 25
   python bh.py params   -u https://example.com/search --probe
   python bh.py params   -d example.com --max-urls 3 -w params.txt
   python bh.py diff     --old ./out_before --new ./out_after --fail-on-new
@@ -6664,7 +7201,7 @@ examples:
 
     def common(sp):
         sp.add_argument("-d", "--domain", help="target domain")
-        sp.add_argument("-u", "--url", help="single target URL (dirs/secrets/fuzz/cors/takeover/graphql/api/params)")
+        sp.add_argument("-u", "--url", help="single target URL (dirs/secrets/sourcemaps/fuzz/cors/takeover/graphql/api/params)")
         sp.add_argument("-o", "--out", help="output directory")
         sp.add_argument("--proxy", help="http(s) proxy, e.g. http://127.0.0.1:8080")
         sp.add_argument("--timeout", type=int, default=None,
@@ -6764,6 +7301,14 @@ examples:
     sp.add_argument("--max-urls", type=int, default=None,
                     help="max candidate spec/UI URLs to probe (default 16)")
 
+    sp = sub.add_parser("sourcemaps",
+                        help="source map exposure audit (sourceMappingURL/SourceMap/.map) + embedded-source secret scan")
+    common(sp)
+    sp.add_argument("--max-files", type=int, default=None,
+                    help="max JS/map candidate URLs to audit (default 25)")
+    sp.add_argument("--no-guess", action="store_true",
+                    help="skip guessing <js>.map when no sourceMappingURL is declared")
+
     sp = sub.add_parser("params", help="hidden query-parameter discovery (baseline vs random control)")
     common(sp)
     sp.add_argument("-w", "--wordlist", help="param-name wordlist (default builtin common names)")
@@ -6817,7 +7362,7 @@ examples:
     sp.add_argument("--interval", type=float, default=0.0,
                     help="seconds to wait between cycles (default 0)")
     sp.add_argument("--modules", metavar="LIST",
-                    help="comma list: recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,params "
+                    help="comma list: recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps,params "
                          "(default domain: full pipeline; -u: cors,fuzz,graphql,params)")
     sp.add_argument("--params", action="store_true",
                     help="include hidden-param discovery in the default domain pipeline")
@@ -6828,6 +7373,10 @@ examples:
                     help="max URLs per module (default/config 10)")
     sp.add_argument("--max-params", type=int, default=None,
                     help="max params per URL for fuzz (default/config 8)")
+    sp.add_argument("--max-files", type=int, default=None,
+                    help="sourcemaps module: max JS/map candidates per cycle (default 25)")
+    sp.add_argument("--no-guess", action="store_true",
+                    help="sourcemaps module: skip guessing <js>.map when undeclared")
     sp.add_argument("--max-probes", type=int, default=5,
                     help="max GraphQL root query fields to probe (default 5)")
     sp.add_argument("--no-query-probe", action="store_true",
@@ -6875,11 +7424,15 @@ examples:
     sp.add_argument("--limit", type=int, default=5000)
     sp.add_argument("--max-js", type=int, default=150)
     sp.add_argument("--active", action="store_true",
-                    help="also run takeover + cors + fuzz + graphql + api after recon/urls/secrets")
+                    help="also run takeover + cors + fuzz + graphql + api + sourcemaps after recon/urls/secrets")
     sp.add_argument("--max-urls", type=int, default=None,
                     help="max URLs for cors/fuzz when --active (default 10)")
     sp.add_argument("--max-params", type=int, default=None,
                     help="max params per URL for fuzz when --active (default 8)")
+    sp.add_argument("--max-files", type=int, default=None,
+                    help="max JS/map candidates for sourcemaps when --active (default 25)")
+    sp.add_argument("--no-guess", action="store_true",
+                    help="skip guessing <js>.map when undeclared (sourcemaps)")
 
     sp = sub.add_parser("config", help="show / init config file and profiles")
     sp.add_argument("--config", help="config JSON path (default ~/.bh/config.json or $BH_CONFIG)")
@@ -6946,7 +7499,7 @@ def main():
                                          getattr(args, "user_agent", None))
 
     if args.cmd in ("recon", "urls", "secrets", "all", "fuzz", "cors", "takeover",
-                    "graphql", "api", "params", "watch") \
+                    "graphql", "api", "sourcemaps", "params", "watch") \
             and not args.domain and not args.url:
         p.error("--domain or --url required")
     if args.cmd == "history" and not (getattr(args, "runs", None) or getattr(args, "root", None)):
@@ -6994,8 +7547,9 @@ def main():
         result = {"recon": cmd_recon, "urls": cmd_urls, "secrets": cmd_secrets,
                   "jwt": cmd_jwt, "dirs": cmd_dirs, "fuzz": cmd_fuzz, "cors": cmd_cors,
                   "takeover": cmd_takeover, "graphql": cmd_graphql, "api": cmd_api,
-                  "params": cmd_params, "diff": cmd_diff, "history": cmd_history,
-                  "watch": cmd_watch, "export": cmd_export, "all": cmd_all}[args.cmd](args)
+                  "sourcemaps": cmd_sourcemaps, "params": cmd_params, "diff": cmd_diff,
+                  "history": cmd_history, "watch": cmd_watch, "export": cmd_export,
+                  "all": cmd_all}[args.cmd](args)
     except KeyboardInterrupt:
         log("\n[!] interrupted")
         sys.exit(130)

@@ -10,6 +10,7 @@ passive subdomain enum → DNS resolve → live probe → tech fingerprint
       → security header audit → URL harvest (archive + live HTML)
       → parameter/file triage → JS secret hunt → offline JWT audit
       → param fuzz / hidden params / CORS / takeover / GraphQL / OpenAPI
+      → source map exposure + embedded-source secret scan
       → report → diff vs baseline → multi-run history → scheduled watch
       → export (HTML/PDF report, checklist.md, findings.csv)
 ```
@@ -66,6 +67,14 @@ What it does differently:
   or over-long lifetimes, `kid`/`jku`/`x5u`/`jwk` headers, readable privileged claims and PII
   claim names, and dictionary-cracks weak HMAC (HS256/384/512) signing secrets offline. Raw
   tokens are never written to outputs — only an id/hash, short hint, metadata and bounded claims.
+- **Source map exposure audit** — `bh.py sourcemaps` collects in-scope JS/map URLs from cached
+  `urls.json` + live HTML (or checks a single `-u` JS/map URL) and finds each map through the
+  `SourceMap` / `X-SourceMap` response headers, `//# sourceMappingURL=` / `/*# sourceMappingURL= */`
+  directives (including inline `data:` URIs), or by guessing `<js>.map` (`--no-guess` disables).
+  Version-3 maps (including `sections` index maps) are parsed for source paths and embedded
+  `sourcesContent`, which is scanned with the 26 secret regexes: a reachable map is source
+  disclosure, embedded original source is a medium finding, and secrets inside it are high
+  findings (JWT values are redacted in outputs). Only GET requests to JS/map URLs.
 - **Retest diff mode** — `bh.py diff --old <prev> --new <cur>` compares two output directories
   and highlights **new** and **resolved** findings/modules, writes `diff.md` + `diff.json`, and
   `--fail-on-new` exits 2 when new medium/high/critical findings appear (CI-friendly).
@@ -116,6 +125,7 @@ python bh.py recon -d target.com
 | `urls`    | Harvest from Wayback (retry/backoff), CommonCrawl, OTX url_list, urlscan **plus live HTML** (scripts/links/robots/sitemap) → triage params, sensitive files, keywords |
 | `secrets` | Fetch JS bundles (from `urls.json`, live HTML discovery, or archive fallback) → 26 secret patterns + internal endpoint extraction |
 | `jwt`     | Offline JWT audit (reads `secrets.json`, `--token`, `--file`; no requests): decode claims, `alg=none`/unsigned, weak HMAC secret crack, risky headers/claims, `jwt.json` + report |
+| `sourcemaps` | Source map exposure audit: `SourceMap`/`X-SourceMap` headers, `sourceMappingURL` directives, inline `data:` maps, guessed `<js>.map`; parses v3 maps + scans embedded `sourcesContent` for secrets |
 | `dirs`    | Directory brute force with soft-404 detection, WAF/challenge filtering, redirect reporting, adaptive retry and `--delay` throttling |
 | `fuzz`    | Parameter fuzzer: raw XSS reflection, SQL error strings, open redirect, path traversal + `Host` / `X-Forwarded-Host` injection probes; opt-in `--post-json` / `--post-form` body fuzzing |
 | `cors`    | CORS check: arbitrary-origin reflection, `null` origin, wildcard, credentialed preflight |
@@ -128,7 +138,7 @@ python bh.py recon -d target.com
 | `watch`   | Monitor cycles into `ROOT/run-<timestamp>`: full/selected modules per cycle, diff vs accumulated state, auto history, `--fail-on-new` exits 2 |
 | `export`  | Export a run dir to self-contained `report.html`, native `report.pdf`, `checklist.md`, formula-safe `findings.csv`, `export.json` (filters, hints, finding IDs) |
 | `config`  | Show resolved config/profile (secrets redacted), print path, or write an example `--init` |
-| `all`     | `recon` + `urls` + `secrets` + offline `jwt` in one pass; add `--active` to chain `takeover` + `cors` + `fuzz` + `graphql` + `api` |
+| `all`     | `recon` + `urls` + `secrets` + offline `jwt` in one pass; add `--active` to chain `takeover` + `cors` + `fuzz` + `graphql` + `api` + `sourcemaps` |
 
 ## Usage
 
@@ -194,6 +204,13 @@ python bh.py jwt --token eyJhbGciOiJIUzI1NiJ9...
 python bh.py jwt --file tokens.txt -w secret-candidates.txt
 python bh.py jwt --token "$JWT" --json --quiet | jq -c 'select(.event=="finding")'
 
+# 10f. Source map exposure audit (SourceMap header / sourceMappingURL / data: map / guessed .map)
+python bh.py sourcemaps -u https://target.com/static/app.js
+python bh.py sourcemaps -u https://target.com/static/app.js.map
+python bh.py sourcemaps -d target.com --max-files 25
+python bh.py sourcemaps -d target.com --max-files 25 --no-guess
+python bh.py sourcemaps -d target.com --json --quiet | jq -c 'select(.event=="finding")'
+
 # 11. NDJSON for jq / CI (logs stay on stderr)
 python bh.py fuzz -d target.com --json --quiet | jq -c 'select(.severity=="high")'
 
@@ -233,7 +250,7 @@ python bh.py history --root ./bh_runs --only fuzz,params,graphql
 # 13f. Continuous monitoring / scheduled regression cycles
 python bh.py watch -d target.com --root ./bh_runs                 # one full cycle
 python bh.py watch -d target.com --root ./bh_runs --params        # full cycle + hidden params
-python bh.py watch -d target.com --root ./bh_runs --modules takeover,cors,fuzz,graphql,api,params
+python bh.py watch -d target.com --root ./bh_runs --modules takeover,cors,fuzz,graphql,api,sourcemaps,params
 python bh.py watch -d target.com --root ./bh_runs --iterations 6 --interval 3600
 python bh.py watch -u https://target.com/api/me --root ./bh_runs --modules params,fuzz,cors,graphql,api
 python bh.py watch -d target.com --root ./bh_runs --fail-on-new   # exit 2 on new med/high
@@ -479,6 +496,73 @@ from `secrets.json` (entries named `JWT` or values starting with `eyJ`; the JS f
   forge tokens for other users, and recommend immediate key rotation + session invalidation for
   any cracked signing secret.
 
+## Source map exposure (`sourcemaps`)
+
+```bash
+# single JS bundle (finds the map via SourceMap/X-SourceMap headers, sourceMappingURL or <js>.map)
+python bh.py sourcemaps -u https://target.com/static/app.js
+
+# direct .map URL (no JS fetch)
+python bh.py sourcemaps -u https://target.com/static/app.js.map
+
+# domain mode: cached urls.json JS/map URLs + live HTML JS discovery
+python bh.py sourcemaps -d target.com --max-files 25
+python bh.py sourcemaps -d target.com --max-files 25 --no-guess
+
+# NDJSON findings
+python bh.py sourcemaps -u https://target.com/static/app.js --json --quiet | jq -c 'select(.event=="finding")'
+```
+
+`sourcemaps` is a read-only GET audit of publicly reachable JavaScript source maps and the
+original source / secrets they embed.
+
+- **Candidates** (`-d`): in-scope JS URLs (`.js`, `.mjs`, `.cjs`) and direct `.map` URLs from
+  cached `urls.json` (`js_files`, `urls`, `file_urls`, `kw_urls`, `param_urls`), plus JS found by
+  live HTML discovery; out-of-scope hosts are dropped. Capped by `--max-files` (default 25) and
+  emitted in the canonical order cached JS → live JS → direct `.map`. `-u URL` audits exactly one
+  JS or `.map` URL.
+- **Source map lookup** — for a JS response the first match wins:
+  1. `SourceMap` then `X-SourceMap` response header (relative refs resolved against the JS URL);
+  2. a `//# sourceMappingURL=` line directive (or `/*# sourceMappingURL=... */` block comment);
+     the last directive wins;
+  3. an inline `data:` URI source map (base64 with `;charset=...`, URL-safe base64 and unpadded
+     base64 tolerated, or URL-encoded JSON) decoded in memory;
+  4. `<js path>.map` on the same origin when no reference was declared (skipped for non-JS
+     content and disabled with `--no-guess`).
+  A direct `.map` URL is fetched and parsed as-is.
+- **Parsing** — only HTTP 200 JSON objects with `sources` or `sections` lists are accepted
+  (challenge/interstitial bodies and invalid JSON are ignored). Version-3 maps are flattened,
+  including index maps with `sections` (nested up to 4 levels); `sourceRoot` is joined to relative
+  source paths, duplicates are collapsed, and stored source paths are capped at 300 per map
+  (`sources_truncated`). Stored `sourcesContent` entries are counted and sized.
+- **Secret scan** — every embedded `sourcesContent` string runs through the same 26 secret
+  regexes as `secrets` (`AIza…`, `sk_live_…`, GitHub/Slack tokens, JWT, private key blocks,
+  generic `api_key = "..."`, …), deduplicated per `(pattern, value digest, source path)` and
+  capped at 50 hits. **JWT values are redacted** as `<hint> (redacted)`; other secret values are
+  stored raw locally in `sourcemaps.json` only (evidence in `report.md` shows the matched value,
+  so treat outputs as sensitive).
+- **Finding types** — sorted by severity, then type:
+  - `sourcemap-secret` (**high**) — secret pattern inside embedded `sourcesContent`; evidence is
+    `<pattern> = <value-or-redacted-hint> in <source path>` and `ref` is `<pattern>:<sha1[:12]>`;
+  - `sourcemap-sources-content` (**medium**) — the map embeds original source
+    (`sourcesContent`); evidence lists count, bytes and sample source paths;
+  - `sourcemap-exposed` (**low**) — a reachable external source map (status, size, source count,
+    how it was found: `sourcemap`/`x-sourcemap` header, `comment` directive, `guess` or `direct`);
+  - `sourcemap-inline` (**low**) — a `data:` URI source map embedded in the public JS bundle.
+- **Output** — `sourcemaps.json` holds one record per exposed map keyed by map URL (or JS URL
+  for inline maps): `url`, `js_url`, `map_url`, `inline`, `via`, `map_status`, `map_size`,
+  `file`, `source_root`, `sources_count`, `sources`, `sources_truncated`,
+  `sources_content_count`, `sources_content_bytes`, `secrets`, `findings`. Re-runs into the same
+  `-o` merge by URL; records for assets that were re-probed and no longer expose a map are
+  dropped. `report.md` gets a Source Map Exposure section (map table, findings table, sample
+  exposed source paths) plus summary rows; NDJSON emits `event: "sourcemap"` per map and
+  `event: "finding"` per finding. `export`, `diff`, `history`, `watch` and `all --active`
+  understand the `sourcemaps` module (`sourcemaps.json`).
+- **Read-only** — only GET requests to JS/`.map` URLs. An exposed map is source disclosure, not
+  proof of account takeover: confirm it is intentionally public (not a showcase/open-source
+  bundle), summarize what it reveals, verify any leaked secret read-only within scope and
+  recommend rotation. Do not use leaked credentials against other systems.
+
 ## Retest / diff mode
 
 ```bash
@@ -492,7 +576,7 @@ python bh.py diff --old ./out_before --new ./out_after
 `secrets.json` → secrets with a value digest so key rotation registers as new, `dirs.json` →
 paths with status, `fuzz.json` → fuzz findings + reflected host headers, `cors.json`,
 `takeover.json` → confirmed/dangling/potential, `graphql.json`, `api.json`, `jwt.json` → offline
-token findings, `params.json`) and compares
+token findings, `sourcemaps.json` → source map exposure + embedded-source secrets, `params.json`) and compares
 by stable keys, so wording/token changes in evidence don't create false "new" findings.
 
 - Outputs `diff.md` and `diff.json` into `-o DIR` (default `<new>/diff`).
@@ -557,7 +641,7 @@ across them.
 - **Run selection** — `--runs DIR [DIR...]` uses the directories in the order given. `--root DIR`
   takes every immediate subdirectory containing a known module JSON file (`hosts.json`,
   `secrets.json`, `dirs.json`, `fuzz.json`, `cors.json`, `takeover.json`, `graphql.json`,
-  `api.json`, `jwt.json`, `params.json`), sorted naturally (`run2` before `run10`); if the root itself is a run dir it is
+  `api.json`, `jwt.json`, `sourcemaps.json`, `params.json`), sorted naturally (`run2` before `run10`); if the root itself is a run dir it is
   used directly.
 - **Per-module state** — each module is compared against its latest known state, so a module
   that was skipped in an intermediate run is carried over (listed under `skipped_modules`) and is
@@ -576,14 +660,14 @@ across them.
 ## Continuous monitoring (`watch`)
 
 ```bash
-# one full cycle (recon → urls → secrets → jwt → takeover → cors → fuzz → graphql → api)
+# one full cycle (recon → urls → secrets → jwt → takeover → cors → fuzz → graphql → api → sourcemaps)
 python bh.py watch -d target.com --root ./bh_runs
 
 # include hidden-param discovery, then monitor hourly for 6 cycles
 python bh.py watch -d target.com --root ./bh_runs --params --iterations 6 --interval 3600
 
 # active-only cycle on cached runs (fast; needs a previous run or --seed)
-python bh.py watch -d target.com --root ./bh_runs --modules takeover,cors,fuzz,graphql,api,params
+python bh.py watch -d target.com --root ./bh_runs --modules takeover,cors,fuzz,graphql,api,sourcemaps,params
 
 # monitor one endpoint (URL mode: cors,fuzz,graphql,api,params)
 python bh.py watch -u https://target.com/api/me --root ./bh_runs --modules params,fuzz,cors,api
@@ -596,12 +680,15 @@ python bh.py watch -d target.com --root ./bh_runs --fail-on-new --color never
 
 - **Cycles** — each cycle writes `ROOT/run-<timestamp>/` and runs the selected modules into it.
   `--iterations N` (default 1, `0` = until Ctrl+C) and `--interval SECONDS` control the loop.
-- **Module selection** — `--modules recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,params`
+- **Module selection** — `--modules recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps,params`
   (canonical order is always used). Defaults: domain mode = full pipeline without `params`
-  (add `--params`), i.e. `recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api`; URL mode (`-u`)
+  (add `--params`), i.e. `recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps`;
+  URL mode (`-u`)
   = `cors,fuzz,graphql,params` (`api` is URL-capable and allowed when selected explicitly).
-  Domain-only modules (`recon`, `urls`, `secrets`, `jwt`, `takeover`) are rejected with `-u`.
-  `-w/--wordlist` is passed to `params` (param names) and to `jwt` (HMAC secret candidates).
+  Domain-only modules (`recon`, `urls`, `secrets`, `jwt`, `takeover`, `sourcemaps`) are rejected
+  with `-u`.
+  `-w/--wordlist` is passed to `params` (param names) and to `jwt` (HMAC secret candidates);
+  `--max-files` (default 25) and `--no-guess` are passed to `sourcemaps`.
 - **Cache seeding** — when a cycle skips `recon`/`urls`/`secrets`, `hosts.json`/`urls.json`/
   `secrets.json` are copied from `--seed DIR` or the newest previous run dir that has them, so
   active-only cycles (including `jwt`-only cycles) work across invocations. The seeded files
@@ -710,7 +797,7 @@ box at the end of every command.
 
 ```
   ────────────────────────────────────────────────────────────────
-  ◆ bh.py v1.10  · Bug Hunter Lite  · zero-dep recon
+  ◆ bh.py v1.11  · Bug Hunter Lite  · zero-dep recon
   ────────────────────────────────────────────────────────────────
 
   ╭────────────────────────────────────────────────────────────────╮
@@ -755,6 +842,7 @@ bh_out/<domain>/
 ├── graphql_schemas.json  # raw introspection schemas when enabled
 ├── api.json       # per-URL OpenAPI/Swagger specs: endpoints, auth schemes, sensitive ops, findings
 ├── jwt.json       # offline JWT audit: token metadata, bounded claims, weak-secret crack, findings
+├── sourcemaps.json  # exposed source maps: sources, embedded-source counts, secrets, findings
 ├── params.json    # per-URL hidden-param discovery: baseline/control, accepted params, findings
 └── report.md      # cumulative report
 ```
@@ -771,8 +859,8 @@ but-dead hosts, parameterized URLs, sensitive files, JS secrets/endpoints, direc
 results (with redirect targets), parameter fuzzing, host-header injection, CORS
 misconfiguration, takeover candidates, GraphQL endpoints/findings, OpenAPI/Swagger specs
 (sensitive operations + declared auth), offline JWT analysis (token metadata, claims keys,
-findings), hidden parameter discovery (accepted params + follow-up findings), and a
-next-steps checklist.
+findings), source map exposure (map table, findings, sample source paths), hidden parameter
+discovery (accepted params + follow-up findings), and a next-steps checklist.
 
 ## How detection works
 
@@ -880,6 +968,19 @@ privileged/PII claim names are evaluated into severity-sorted findings. Stored c
 bounded (100 top-level keys, strings ≤300 chars, nested values ≤600 chars); raw tokens are never
 written — only `jwt-<sha256[:12]>`, a 14-char hint and decoded metadata.
 
+**Source maps** (`sourcemaps`) — GETs JS bundles and `.map` URLs only. For a JS response the map
+reference comes from the `SourceMap`/`X-SourceMap` header, a `//# sourceMappingURL=` line or
+`/*# sourceMappingURL= */` block directive (last one wins), an inline `data:` URI (base64 or
+URL-encoded JSON, decoded in memory) or, when nothing is declared, the guessed `<js path>.map`
+on the same origin (`--no-guess` turns guessing off, non-JS content is never guessed). Maps must
+be HTTP 200 JSON objects with `sources` or `sections`; index-map `sections` are flattened up to 4
+levels, `sourceRoot` is joined to relative paths, duplicates are collapsed and paths are capped
+at 300 per map. Each embedded `sourcesContent` string is scanned with the 26 secret regexes
+(deduped by pattern + value digest + source path, capped at 50 hits); JWT matches are redacted
+as `<hint> (redacted)`. Findings: `sourcemap-secret` (high, embedded secret),
+`sourcemap-sources-content` (medium, original source embedded), `sourcemap-exposed` (low,
+reachable external map) and `sourcemap-inline` (low, inline `data:` map).
+
 **Diff** (`diff`) — loads module files from the baseline and current directories, normalizes
 each finding to a stable key (module, type, URL, param, location, plus status/digest where it
 matters: dirs status, secret value hash, host name), and compares. Modules absent from the new
@@ -910,7 +1011,7 @@ dirs. No extra requests beyond the selected modules' normal behavior.
 
 **Export** (`export`) — collects the same normalized findings as `diff`/`history` from a local
 run directory (no network requests), deduplicates by key, clamps severities, sorts by severity
-and assigns `F-NNN` IDs. Each item gets a verification hint matched from its type (42 specific
+and assigns `F-NNN` IDs. Each item gets a verification hint matched from its type (47 specific
 patterns plus a generic fallback) and a fixed 5-step checklist. The HTML report is generated
 from escaped strings with inline CSS/JS only; the PDF is assembled directly (PDF 1.4 objects,
 Helvetica/Bold/Courier base-14 fonts, simple word wrapping using the standard AFM widths, xref
@@ -935,8 +1036,8 @@ table and trailer); CSV cells are passed through formula-injection neutralizatio
   credentialed cross-origin read to be high impact.
 - `takeover` only checks CNAME-based candidates; NS/MX delegation and wildcard DNS
   takeovers are out of scope.
-- `--active` on `all` chains `takeover` → `cors` → `fuzz` → `graphql` → `api` after
-  `recon`/`urls`/`secrets`; it sends active probes, so use it only on assets inside your
+- `--active` on `all` chains `takeover` → `cors` → `fuzz` → `graphql` → `api` → `sourcemaps`
+  after `recon`/`urls`/`secrets`; it sends active probes, so use it only on assets inside your
   written scope. `params` is intentionally not part of `all --active` — run it separately on
   URLs worth the extra requests.
 - `graphql` sends POST queries (introspection + minimal root-query probes) but never mutations;
@@ -963,6 +1064,15 @@ table and trailer); CSV cells are passed through formula-injection neutralizatio
   previously sourced from it are dropped if no longer found; `--token`/`--file` records merge by
   id and survive re-runs. Without `secrets.json`, direct input or a previous `jwt.json`,
   `jwt -d/-u/--dir` writes no `jwt.json` (the module stays absent for `diff`/`history`/`watch`).
+- `sourcemaps` findings are exposure leads, not proof of impact: a reachable map may be an
+  intentional public/open-source bundle, `sourcemap-exposed` is low by itself, and
+  `sourcemap-sources-content` only proves original source is embedded. Secrets inside
+  `sourcesContent` are stored raw in `sourcemaps.json` (JWT values are redacted) and shown in
+  `report.md` evidence — treat outputs as sensitive; verify credentials read-only within scope
+  and recommend rotation. Only `.js`/`.mjs`/`.cjs` candidates are collected in domain mode
+  (inline maps on HTML or non-JS assets are not discovered automatically — pass `-u`), `.map`
+  guessing only applies to JS-looking responses, maps larger than 5 MB and JS responses larger
+  than 8 MB are truncated/rejected, and challenge pages count as "no map".
 - `diff` compares only the files present in both output directories; modules missing in the
   new run are ignored rather than marked fixed. Evidence wording changes don't count as new
   findings (keys are structural), except secret values whose digest changed (rotation).
@@ -1015,6 +1125,7 @@ table and trailer); CSV cells are passed through formula-injection neutralizatio
 - [x] Report export (self-contained HTML, native PDF, checklist.md, formula-safe CSV) + per-finding hints — v1.8
 - [x] OpenAPI/Swagger spec discovery + sensitive endpoint extraction (`api`) — v1.9
 - [x] Offline JWT audit + weak HMAC secret cracking (`jwt`) — v1.10
+- [x] JS source map exposure audit + embedded-source secret scan (`sourcemaps`) — v1.11
 
 ## Legal
 
