@@ -11,6 +11,7 @@ passive subdomain enum → DNS resolve → live probe → tech fingerprint
       → parameter/file triage → JS secret hunt
       → param fuzz / hidden params / CORS / takeover / GraphQL
       → report → diff vs baseline → multi-run history → scheduled watch
+      → export (HTML/PDF report, checklist.md, findings.csv)
 ```
 
 ## Why another recon tool?
@@ -69,6 +70,11 @@ What it does differently:
   into timestamped run dirs, diffs each cycle against the accumulated state, writes the history
   report automatically, and `--fail-on-new` exits 2 on new medium/high/critical findings. The
   baseline-seeding cycle never fails. A scheduled GitHub Actions workflow is included.
+- **Self-contained export** — `bh.py export --dir ./bh_out/target.com` turns any run directory
+  into a print-ready `report.html` (inline CSS/JS: severity cards, search, interactive finding
+  checklist, print styles), a native dependency-free `report.pdf`, `checklist.md`,
+  formula-safe `findings.csv` and `export.json`. Every finding gets an ID (`F-001`…), a manual
+  verification hint, and a 5-step checklist. No new requests to the target.
 - **Cumulative report** — run `recon`, then `urls`, then `dirs` into the same output dir and
   every section lands in one `report.md`.
 - **Readable terminal UI** — colored header, boxed section banners, TTY-only progress bar and
@@ -107,6 +113,7 @@ python bh.py recon -d target.com
 | `diff`    | Retest mode: compare two output dirs, list new/resolved findings, write `diff.md` + `diff.json`; `--fail-on-new` exits 2 |
 | `history` | Multi-run timeline from run dirs (`--runs` or `--root`): new/resolved per run, open findings with first-seen/age, `history.md` + `history.json` |
 | `watch`   | Monitor cycles into `ROOT/run-<timestamp>`: full/selected modules per cycle, diff vs accumulated state, auto history, `--fail-on-new` exits 2 |
+| `export`  | Export a run dir to self-contained `report.html`, native `report.pdf`, `checklist.md`, formula-safe `findings.csv`, `export.json` (filters, hints, finding IDs) |
 | `config`  | Show resolved config/profile (secrets redacted), print path, or write an example `--init` |
 | `all`     | `recon` + `urls` + `secrets` in one pass; add `--active` to chain `takeover` + `cors` + `fuzz` + `graphql` |
 
@@ -205,6 +212,12 @@ python bh.py watch -d target.com --root ./bh_runs --modules takeover,cors,fuzz,g
 python bh.py watch -d target.com --root ./bh_runs --iterations 6 --interval 3600
 python bh.py watch -u https://target.com/api/me --root ./bh_runs --modules params,fuzz,cors,graphql
 python bh.py watch -d target.com --root ./bh_runs --fail-on-new   # exit 2 on new med/high
+
+# 13g. Export a run dir to HTML/PDF/checklist/CSV
+python bh.py export --dir ./bh_out/target.com
+python bh.py export -d target.com --min-severity medium --format html,pdf
+python bh.py export --dir ./bh_runs/run-20261220-060000 --only fuzz,cors,graphql --title "Retest report"
+python bh.py export --dir ./bh_out/target.com --format csv --json --quiet | jq -c 'select(.event=="export_summary")'
 
 # 14. Through Burp / mitmproxy
 python bh.py recon -d target.com --proxy http://127.0.0.1:8080
@@ -473,6 +486,60 @@ history between jobs with `actions/cache`:
    Add auth headers by extending the `Run monitor cycle` step (e.g. `-H "Authorization: ..."`
    from a repository secret) if the target requires a session.
 
+## Export (`export`)
+
+```bash
+# default: HTML + PDF + checklist.md + findings.csv (+ export.json)
+python bh.py export --dir ./bh_out/target.com
+
+# -d / -u resolve the source dir to bh_out/<host>
+python bh.py export -d target.com
+python bh.py export -u https://target.com/api/me
+
+# filter + custom title + output dir
+python bh.py export --dir ./bh_out/target.com --min-severity medium --only fuzz,cors,graphql
+python bh.py export --dir ./bh_runs/run-20261220-060000 --format html,pdf --title "Q4 retest" -o ./deliverable
+
+# machine-readable stream
+python bh.py export --dir ./bh_out/target.com --format csv --json --quiet | jq -c 'select(.event=="export_summary")'
+```
+
+`export` turns a previous run directory into a deliverable without making any network requests:
+
+- **Source** — `--dir DIR` directly, or `-d DOMAIN` / `-u URL` to resolve `bh_out/<host>`.
+  Missing source dirs warn but still produce a valid empty export.
+- **Selectors** — `--min-severity info|low|medium|high|critical` (default `info`) and
+  `--only fuzz,cors,...` narrow the set before IDs and summary are built.
+- **Normalization** — findings are collected with the same module-aware normalizer as
+  `diff`/`history`, deduplicated by key, severity clamped to the five known levels, sorted by
+  severity → module → type → URL → param, and numbered `F-001`, `F-002`, ….
+- **Finding hints** — each type gets a short manual-verification hint (e.g. raw XSS → confirm
+  execution in a browser; `origin-reflect` → prove a credentialed cross-origin read; secret →
+  verify liveness read-only and rotate). Every finding carries the same 5-step checklist:
+  *In scope · Reproduced manually · Impact confirmed · Evidence captured (secrets/PII redacted) ·
+  Reported*.
+- **Outputs** (`-o DIR`, default `<source>/export/`):
+  - `report.html` — single self-contained print-ready page: inline CSS/JS, severity summary
+    cards (click to filter), text search, per-finding interactive checkboxes with a progress
+    counter, Print / Save as PDF button, `@media print` + `@page` rules. All finding data is
+    HTML-escaped; no external fonts, scripts or requests.
+  - `report.pdf` — native PDF 1.4 written with stdlib only (Helvetica / Helvetica-Bold /
+    Courier base-14 fonts), wrapped text, severity colors and a `Page N of M` footer. Text is
+    ASCII/Latin-1; characters outside that range render as `?`.
+  - `checklist.md` — Markdown checkbox checklist (5 `- [ ]` items per finding) with module
+    counts and verification hints.
+  - `findings.csv` — one row per finding (`id`, `severity`, `module`, `type`, `url`, `param`,
+    `location`, `evidence`, `verify_hint`, `checklist_done`, `checklist_total`). Cells starting
+    with `=`, `+`, `-`, `@`, tab or CR are prefixed with `'` to neutralize spreadsheet formula
+    injection.
+  - `export.json` — always written: generated timestamp, tool version, target, source dir,
+    summary (by severity/module, checklist item count), checklist labels and full finding items.
+- **Formats** — `--format html,pdf,md,csv` (default all four); `export.json` is always emitted.
+  Unknown format names are ignored with a warning.
+- **NDJSON** — `--json` emits one `export_finding` per item plus one `export_summary` on stdout
+  (logs on stderr). `--quiet`, `--color`, `--config`/`--profile` behave like other commands.
+- **No new target requests** — export only reads local run JSON files.
+
 ## Terminal output
 
 `bh.py` renders a colored header, boxed section banners, a live progress bar and a summary
@@ -495,7 +562,7 @@ box at the end of every command.
 
 ```
   ────────────────────────────────────────────────────────────────
-  ◆ bh.py v1.7  · Bug Hunter Lite  · zero-dep recon
+  ◆ bh.py v1.8  · Bug Hunter Lite  · zero-dep recon
   ────────────────────────────────────────────────────────────────
 
   ╭────────────────────────────────────────────────────────────────╮
@@ -546,6 +613,8 @@ bh_out/<domain>/
 `history` writes `history.md` and `history.json` to `-o DIR` (default `bh_out/history/`).
 `watch` writes each cycle to `ROOT/run-<timestamp>/` and the trend report to
 `ROOT/history/history.md` + `history.json`.
+`export` writes `report.html`, `report.pdf`, `checklist.md`, `findings.csv` and `export.json`
+to `-o DIR` (default `<source>/export/`).
 
 `report.md` contains: summary table, live hosts table, missing security headers, resolving-
 but-dead hosts, parameterized URLs, sensitive files, JS secrets/endpoints, directory brute
@@ -666,6 +735,14 @@ and is not counted as a regression. `--fail-on-new` stops the loop and exits 2 o
 medium/high/critical findings. After the loop, the history report is regenerated from all run
 dirs. No extra requests beyond the selected modules' normal behavior.
 
+**Export** (`export`) — collects the same normalized findings as `diff`/`history` from a local
+run directory (no network requests), deduplicates by key, clamps severities, sorts by severity
+and assigns `F-NNN` IDs. Each item gets a verification hint matched from its type (26 specific
+patterns plus a generic fallback) and a fixed 5-step checklist. The HTML report is generated
+from escaped strings with inline CSS/JS only; the PDF is assembled directly (PDF 1.4 objects,
+Helvetica/Bold/Courier base-14 fonts, simple word wrapping using the standard AFM widths, xref
+table and trailer); CSV cells are passed through formula-injection neutralization.
+
 ## Notes and limits
 
 - TLS verification is disabled on purpose (recon targets often have broken certs). Never
@@ -710,6 +787,14 @@ dirs. No extra requests beyond the selected modules' normal behavior.
   designed for cron/CI; the baseline-seeding cycle is exempt so a fresh cache doesn't go red.
   Domain-mode active-only cycles need a previous run or `--seed` (otherwise modules fall back to
   live discovery, which is slower and noisier).
+- `export` reads only local run JSON files — no requests to the target. `report.html` escapes
+  all finding data and makes no external requests (safe to open offline / attach to a report);
+  `report.pdf` is a minimal native PDF (no images, Arabic/CJK/other non-Latin-1 characters
+  become `?` — use the HTML report's Print → Save as PDF for full Unicode). The checklist tick
+  state in `report.html` is browser-side only and is not persisted back to disk; `checklist_done`
+  in CSV/JSON is `0` at export time. `findings.csv` neutralizes leading `= + - @`, tab and CR
+  with a `'` prefix, but always review exported evidence before sharing: secrets in evidence are
+  truncated/digested by the normalizer, yet PII can still appear — redact before reporting.
 - Body fuzzing (`--post-json` / `--post-form`) sends state-changing `POST` requests. It is
   opt-in and requires an explicit `-u` endpoint — only use it on endpoints within scope and
   never against production write paths (e.g. create/delete/transfer) unless authorized.
@@ -735,7 +820,7 @@ dirs. No extra requests beyond the selected modules' normal behavior.
 - [x] Hidden parameter discovery (baseline vs random control) — v1.6
 - [x] Multi-run trend tracking / history — v1.6
 - [x] Continuous `watch` monitor + scheduled regression workflow — v1.7
-- [ ] Report export (HTML/PDF) and finding checklist (roadmap)
+- [x] Report export (self-contained HTML, native PDF, checklist.md, formula-safe CSV) + per-finding hints — v1.8
 
 ## Legal
 

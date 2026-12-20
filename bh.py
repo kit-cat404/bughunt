@@ -19,6 +19,7 @@ Modules:
   params   : hidden query-parameter discovery (baseline vs random control, optional probes)
   history  : multi-run trend/timeline of new/resolved findings + open findings first-seen
   watch    : monitor cycles into a run root, diff each cycle vs previous state, auto history
+  export   : export findings to self-contained HTML, native PDF, checklist.md and CSV
   diff     : retest mode — compare two output dirs, highlight new & resolved findings
   config   : show / init config file (defaults + profiles), secrets redacted
   all      : recon + urls + secrets in one shot -> report.md
@@ -38,6 +39,7 @@ Usage:
   python bh.py diff     --old ./bh_out_before --new ./bh_out_after
   python bh.py history  --root ./bh_runs
   python bh.py watch    -d example.com --root ./bh_runs --fail-on-new
+  python bh.py export   --dir ./bh_out/example.com
   python bh.py config   --init
   python bh.py takeover -d example.com --profile bugcrowd
   python bh.py all      -d example.com --json --quiet | jq
@@ -46,7 +48,9 @@ Author: operator tooling. Use only on assets inside your scope.
 """
 
 import argparse
+import csv
 import hashlib
+import html
 import json
 import os
 import random
@@ -63,7 +67,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
-VERSION = "1.7"
+VERSION = "1.8"
 MAXBODY = 3 * 1024 * 1024
 
 # Runtime output mode (set from CLI before any command runs).
@@ -4412,6 +4416,715 @@ def cmd_watch(args):
             "history_report": hist_md, "history_json": hist_js}
 
 
+# ------------------------------------------------------------------ export
+
+EXPORT_CHECKLIST = ("In scope", "Reproduced manually", "Impact confirmed",
+                    "Evidence captured (secrets/PII redacted)", "Reported")
+EXPORT_SEVERITIES = ("critical", "high", "medium", "low", "info")
+
+FINDING_HINTS = (
+    (r"^xss-reflected-raw$",
+     "Confirm the raw <tag> executes in a browser (alert/document.domain), note any CSP or "
+     "output context, and capture the request + rendered response."),
+    (r"^reflection-encoded$",
+     "Encoded reflection is usually informational; test context-specific bypasses "
+     "(attribute/JS string/URL) before reporting."),
+    (r"^sql-error$",
+     "Confirm with a harmless boolean or time-based differential, identify DBMS/version, and "
+     "stop at proof (no data extraction beyond what is authorized)."),
+    (r"^open-redirect$",
+     "Show the Location/body redirect with a neutral external domain; document impact "
+     "(OAuth token theft, phishing chain) to justify severity."),
+    (r"^path-traversal$",
+     "Confirm with a harmless readable file, record the exact payload and response snippet; "
+     "do not read sensitive data beyond proof."),
+    (r"^param-found$",
+     "Document what changes when the hidden parameter is present; test authorization/data "
+     "exposure (IDOR) with an authorized account."),
+    (r"^json-error$",
+     "Malformed-JSON errors are informational; check whether the error leaks stack traces, "
+     "framework details or internal paths before reporting."),
+    (r"^host-header$",
+     "Check whether the reflected Host/X-Forwarded-Host reaches password-reset links, cache "
+     "keys or routing; lower severity if impact is only reflection."),
+    (r"^origin-reflect",
+     "Prove a credentialed cross-origin read of sensitive data in a browser (fetch with "
+     "credentials). A single reflected origin is lower impact unless it is attacker-controllable "
+     "(check ACAC)."),
+    (r"^null-origin$",
+     "Prove a credentialed read from a sandboxed iframe/null origin in a browser; check ACAC "
+     "and sensitive response data."),
+    (r"^preflight",
+     "Confirm the preflight reflects arbitrary origins with credentials and that the actual "
+     "request returns sensitive data."),
+    (r"^wildcard$",
+     "ACAO * without credentials is usually informational; verify whether credentials or "
+     "sensitive unauthenticated data make it exploitable."),
+    (r"^takeover-",
+     "Verify the dangling provider resource can actually be claimed (provider dashboard/CLI) "
+     "before claiming impact; capture the CNAME chain + provider response."),
+    (r"^graphql-introspection",
+     "Schema exposure is informational by itself; use it to find sensitive queries/mutations "
+     "and test them manually with an authorized account."),
+    (r"^graphql-mutations-exposed$",
+     "Names visible without auth do not prove execution; test only non-destructive read/resolve "
+     "paths or authorized test mutations."),
+    (r"^graphql-query-unauthenticated$",
+     "Confirm the returned data is sensitive and not public by design; capture the query and "
+     "response."),
+    (r"^graphql-ide-exposed$",
+     "Check whether the IDE allows arbitrary queries with the current session; otherwise note "
+     "as low/info."),
+    (r"^graphql-verbose-errors$",
+     "Verbose GraphQL errors are low/info by themselves; check whether messages leak stack "
+     "traces, internal paths or field hints that enable a deeper query."),
+    (r"^graphql-field-suggestions$",
+     "Field suggestions disclose schema names even with introspection disabled; use them to map "
+     "types and test sensitive queries manually with an authorized account."),
+    (r"^graphql-batch-enabled$",
+     "Batching can amplify queries; check for rate-limit/auth gaps and whether batched operations "
+     "bypass controls — do not run DoS tests."),
+    (r"^graphql-get-query-enabled$",
+     "GET queries are cacheable/CSRF-able; confirm only queries (no state-changing mutations) work "
+     "via GET before reporting."),
+    (r"^graphql-endpoint$",
+     "Endpoint discovery only; enumerate operations via introspection or field suggestions and "
+     "test sensitive queries manually."),
+    (r"^graphql-",
+     "Validate manually against the live endpoint with an authorized account; capture "
+     "request/response and assess data sensitivity."),
+    (r"^secret$",
+     "Verify whether the key/token is live (read-only call within scope), do not abuse it, and "
+     "recommend rotation; redact the value in reports."),
+    (r"^live-host$",
+     "Recon context only; map interesting services/versions to known CVEs before reporting."),
+    (r"^path$",
+     "Confirm the exposed path is intentional and check for sensitive content or source "
+     "disclosure; exclude soft-404 noise."),
+)
+
+EXPORT_FALLBACK_HINT = ("Reproduce manually (Burp Repeater/curl), capture request + response, "
+                        "confirm real impact and that the asset is in scope before reporting.")
+
+EXPORT_CSS = """
+:root{--bg:#f4f6fb;--card:#ffffff;--ink:#151a24;--muted:#5d6678;--line:#dfe4ee;
+--crit:#8b0d0d;--high:#b42318;--med:#b54708;--low:#175cd3;--info:#475467;--accent:#1f3a8a;}
+*{box-sizing:border-box}
+body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;background:var(--bg);color:var(--ink);line-height:1.45}
+.wrap{max-width:1040px;margin:0 auto;padding:0 22px}
+.hero{background:linear-gradient(135deg,#0f172a,#1e3a8a);color:#fff;padding:30px 0 26px;margin-bottom:22px}
+.brand{font-size:12px;letter-spacing:.12em;text-transform:uppercase;opacity:.75;margin-bottom:6px}
+.hero h1{margin:0 0 8px;font-size:26px;line-height:1.2}
+.hero .sub{margin:0;font-size:13px;opacity:.85;word-break:break-word}
+.hero code{background:rgba(255,255,255,.14);padding:1px 5px;border-radius:4px}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px;margin-bottom:16px}
+.card{appearance:none;border:1px solid var(--line);background:var(--card);border-radius:10px;padding:12px 10px;cursor:pointer;text-align:left;display:flex;flex-direction:column;gap:2px}
+.card .num{font-size:22px;font-weight:700}
+.card .lbl{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+.card.active{outline:2px solid var(--accent);outline-offset:1px}
+.card[data-filter="critical"] .num{color:var(--crit)}
+.card[data-filter="high"] .num{color:var(--high)}
+.card[data-filter="medium"] .num{color:var(--med)}
+.card[data-filter="low"] .num{color:var(--low)}
+.card[data-filter="info"] .num{color:var(--info)}
+.toolbar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:16px}
+.toolbar input[type=search]{flex:1 1 260px;padding:9px 12px;border:1px solid var(--line);border-radius:8px;font-size:14px;background:var(--card)}
+.toolbar button{padding:8px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card);cursor:pointer;font-size:13px}
+#shown,.chk{font-size:12px;color:var(--muted)}
+.finding{background:var(--card);border:1px solid var(--line);border-left:5px solid var(--info);border-radius:10px;padding:14px 16px;margin-bottom:12px}
+.finding.sev-critical{border-left-color:var(--crit)}
+.finding.sev-high{border-left-color:var(--high)}
+.finding.sev-medium{border-left-color:var(--med)}
+.finding.sev-low{border-left-color:var(--low)}
+.fhead{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px}
+.badge{font-size:11px;font-weight:700;letter-spacing:.06em;padding:2px 8px;border-radius:999px;color:#fff;background:var(--info)}
+.b-critical{background:var(--crit)}
+.b-high{background:var(--high)}
+.b-medium{background:var(--med)}
+.b-low{background:var(--low)}
+.fid{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;color:var(--muted)}
+.ftype{font-weight:600;font-size:14px;word-break:break-word}
+.meta{margin:0 0 8px;display:grid;gap:4px}
+.meta div{display:flex;gap:8px;flex-wrap:wrap}
+.meta dt{font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);min-width:64px;padding-top:2px}
+.meta dd{margin:0;flex:1 1 300px;word-break:break-word}
+code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12.5px;background:#f1f3f9;border-radius:4px;padding:1px 5px;word-break:break-word}
+.hint{font-size:13px;color:#3b4354;margin:6px 0 8px}
+.checklist{list-style:none;padding:0;margin:8px 0 0;display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:6px 14px}
+.checklist label{font-size:13px;display:flex;gap:7px;align-items:flex-start;cursor:pointer}
+.checklist input{margin-top:3px}
+.empty{background:var(--card);border:1px dashed var(--line);border-radius:10px;padding:28px;text-align:center;color:var(--muted)}
+footer{font-size:12px;color:var(--muted);padding:18px 0 34px;text-align:center}
+@media print{
+  body{background:#fff;color:#111}
+  .wrap{max-width:none;padding:0}
+  .no-print,.toolbar{display:none!important}
+  .hero{background:#fff;color:#111;border-bottom:2px solid #111;padding:0 0 10px}
+  .hero .brand{color:#333}
+  .hero code{background:#eee}
+  .cards{grid-template-columns:repeat(6,1fr)}
+  .card{cursor:default}
+  .finding{break-inside:avoid;page-break-inside:avoid;box-shadow:none;background:#fff}
+  footer{display:none}
+}
+@page{margin:13mm}
+"""
+
+EXPORT_JS = """
+(function(){
+  var cards=[].slice.call(document.querySelectorAll('.finding'));
+  var buttons=[].slice.call(document.querySelectorAll('[data-filter]'));
+  var q=document.getElementById('q');
+  var sev='all';
+  function apply(){
+    var term=(q&&q.value?q.value:'').trim().toLowerCase();
+    var shown=0;
+    cards.forEach(function(c){
+      var okSev=(sev==='all'||c.getAttribute('data-severity')===sev);
+      var okQ=(!term||c.textContent.toLowerCase().indexOf(term)!==-1);
+      var vis=okSev&&okQ;
+      c.style.display=vis?'':'none';
+      if(vis){shown++;}
+    });
+    var sn=document.getElementById('shown');
+    if(sn){sn.textContent=shown+' / '+cards.length+' shown';}
+    buttons.forEach(function(b){b.classList.toggle('active',b.getAttribute('data-filter')===sev);});
+    var st=document.getElementById('fnd');
+    if(st){st.style.display=(cards.length&&!shown)?'':'none';}
+  }
+  buttons.forEach(function(b){b.addEventListener('click',function(){sev=b.getAttribute('data-filter');apply();});});
+  if(q){q.addEventListener('input',apply);}
+  var chk=[].slice.call(document.querySelectorAll('input[data-chk]'));
+  var out=document.getElementById('chk');
+  function upd(){var d=0;chk.forEach(function(x){if(x.checked){d++;}});if(out){out.textContent='Checklist: '+d+' / '+chk.length+' done';}}
+  chk.forEach(function(x){x.addEventListener('change',upd);});
+  var pr=document.getElementById('print');
+  if(pr){pr.addEventListener('click',function(){window.print();});}
+  apply();upd();
+})();
+"""
+
+
+def finding_hint(ftype):
+    """Return a short verification hint for a finding type."""
+    t = str(ftype or "").strip().lower()
+    for pat, hint in FINDING_HINTS:
+        if re.search(pat, t):
+            return hint
+    return EXPORT_FALLBACK_HINT
+
+
+def _csv_safe(value):
+    """Neutralize spreadsheet formula injection on CSV export."""
+    s = str(value if value is not None else "")
+    if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + s
+    return s
+
+
+def _md_code(value):
+    """Inline code span safe for Markdown (newlines collapsed, backticks neutralized)."""
+    s = re.sub(r"\s+", " ", str(value if value is not None else "")).strip()
+    if "`" in s:
+        s = s.replace("`", "'")
+    return "`" + s + "`"
+
+
+def build_export_items(source_dir, only=None, min_severity="info"):
+    """Collect normalized findings for export, filter/sort, assign IDs + hints + checklist."""
+    wanted = None
+    if only:
+        wanted = {m.strip() for m in str(only).split(",") if m.strip()}
+    ms = str(min_severity or "info").lower()
+    min_rank = SEV_ORDER[ms] if ms in SEV_ORDER else SEV_ORDER["info"]
+    recs, present = collect_outdir_findings(source_dir)
+    seen, kept = set(), []
+    for r in recs:
+        if wanted is not None and r["module"] not in wanted:
+            continue
+        sev = r["severity"] if r["severity"] in SEV_ORDER else "info"
+        if _sev_rank(sev) > min_rank:
+            continue
+        if r["key"] in seen:
+            continue
+        seen.add(r["key"])
+        item = dict(r)
+        item["severity"] = sev
+        item["hint"] = finding_hint(r["type"])
+        item["checklist"] = list(EXPORT_CHECKLIST)
+        kept.append(item)
+    kept.sort(key=lambda r: (_sev_rank(r["severity"]), r["module"], r["type"], r["url"],
+                             str(r.get("param") or ""), r["key"]))
+    for i, item in enumerate(kept, 1):
+        item["id"] = "F-%03d" % i
+    by_sev = {s: 0 for s in EXPORT_SEVERITIES}
+    by_mod = {}
+    for it in kept:
+        by_sev[it["severity"]] += 1
+        by_mod[it["module"]] = by_mod.get(it["module"], 0) + 1
+    present_out = sorted((present & wanted) if wanted is not None else present)
+    summary = {
+        "total": len(kept), "by_severity": by_sev,
+        "by_module": dict(sorted(by_mod.items())),
+        "modules_present": present_out,
+        "filtered": {"only": sorted(wanted) if wanted is not None else None,
+                     "min_severity": ms if ms in SEV_ORDER else "info"},
+        "checklist_items": len(kept) * len(EXPORT_CHECKLIST),
+    }
+    return {"items": kept, "summary": summary}
+
+
+def write_export_html(outdir, target, items, summary, generated, title=None, source_dir=""):
+    title = title or ("Bug Hunter Report — %s" % target)
+    esc = lambda s: html.escape(str(s if s is not None else ""), quote=True)
+    bs = summary["by_severity"]
+    L = []
+    a = L.append
+    a("<!doctype html>")
+    a('<html lang="en"><head><meta charset="utf-8">')
+    a('<meta name="viewport" content="width=device-width, initial-scale=1">')
+    a("<title>%s</title>" % esc(title))
+    a("<style>%s</style></head><body>" % EXPORT_CSS)
+    a('<header class="hero"><div class="wrap">')
+    a('<div class="brand">bh.py v%s · Bug Hunter Lite</div>' % esc(VERSION))
+    a("<h1>%s</h1>" % esc(title))
+    a('<p class="sub">Generated %s · Source <code>%s</code> · %d finding(s)</p>' % (
+        esc(generated), esc(source_dir or "-"), summary["total"]))
+    a('</div></header><main class="wrap">')
+    a('<section class="cards" aria-label="Severity summary">')
+    a('<button type="button" class="card active" data-filter="all"><span class="num">%d</span>'
+      '<span class="lbl">Total</span></button>' % summary["total"])
+    for sev in EXPORT_SEVERITIES:
+        a('<button type="button" class="card" data-filter="%s"><span class="num">%d</span>'
+          '<span class="lbl">%s</span></button>' % (sev, bs.get(sev, 0), sev))
+    a("</section>")
+    a('<section class="toolbar no-print">')
+    a('<input id="q" type="search" placeholder="Search findings (type, URL, param, evidence...)" '
+      'aria-label="Search findings">')
+    a('<button type="button" id="print">Print / Save as PDF</button>')
+    a('<span id="shown"></span><span id="chk" class="chk"></span>')
+    a("</section>")
+    a('<div id="fnd" class="empty no-print" style="display:none">No findings match the current filter.</div>')
+    a('<section id="findings">')
+    if not items:
+        a('<div class="empty">No findings to export for this filter/source.</div>')
+    for it in items:
+        sev = it["severity"]
+        a('<article class="finding sev-%s" data-severity="%s" data-module="%s" data-id="%s">' % (
+            esc(sev), esc(sev), esc(it["module"]), esc(it["id"])))
+        a('<div class="fhead"><span class="badge b-%s">%s</span><span class="fid">%s</span>'
+          '<span class="ftype">%s / %s</span></div>' % (
+              esc(sev), esc(sev.upper()), esc(it["id"]), esc(it["module"]), esc(it["type"])))
+        a('<dl class="meta">')
+        a("<div><dt>URL</dt><dd><code>%s</code></dd></div>" % esc(it.get("url") or "-"))
+        if it.get("param"):
+            loc = (" (%s)" % esc(it["location"])) if it.get("location") else ""
+            a("<div><dt>Param</dt><dd><code>%s</code>%s</dd></div>" % (esc(it["param"]), loc))
+        if it.get("evidence"):
+            a("<div><dt>Evidence</dt><dd><code>%s</code></dd></div>" % esc(it["evidence"]))
+        a("</dl>")
+        a('<p class="hint"><strong>Verify:</strong> %s</p>' % esc(it["hint"]))
+        a('<ul class="checklist">')
+        for c in it["checklist"]:
+            a('<li><label><input type="checkbox" data-chk="1"> %s</label></li>' % esc(c))
+        a("</ul></article>")
+    a("</section></main>")
+    a("<footer>Generated by bh.py v%s · %s · self-contained report (inline CSS/JS, no external requests)</footer>"
+      % (esc(VERSION), esc(generated)))
+    a("<script>%s</script>" % EXPORT_JS)
+    a("</body></html>")
+    path = os.path.join(outdir, "report.html")
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(L))
+    return path
+
+
+def write_export_checklist(outdir, target, source_dir, items, summary, generated, title=None):
+    title = title or ("Finding Checklist — %s" % target)
+    bs = summary["by_severity"]
+    L = []
+    a = L.append
+    a("# %s" % title)
+    a("")
+    a("- Generated: %s" % generated)
+    a("- Tool: bh.py v%s" % VERSION)
+    a("- Source: %s" % _md_code(source_dir or "-"))
+    a("- Findings: %d (critical %d · high %d · medium %d · low %d · info %d)" % (
+        summary["total"], bs["critical"], bs["high"], bs["medium"], bs["low"], bs["info"]))
+    a("- Checklist progress: 0 / %d items" % summary["checklist_items"])
+    if summary["filtered"].get("only") or summary["filtered"].get("min_severity") != "info":
+        a("- Filters: min-severity=%s, only=%s" % (
+            summary["filtered"].get("min_severity"),
+            ",".join(summary["filtered"].get("only") or []) or "-"))
+    a("")
+    a("## By module")
+    a("")
+    if summary["by_module"]:
+        a("| Module | Findings |")
+        a("|---|---|")
+        for mod, n in summary["by_module"].items():
+            a("| %s | %d |" % (mod, n))
+    else:
+        a("_none_")
+    a("")
+    a("## Findings")
+    a("")
+    if not items:
+        a("_No findings to export for this filter/source._")
+        a("")
+    for it in items:
+        a("### %s · %s · %s / %s" % (it["id"], it["severity"].upper(), it["module"], it["type"]))
+        a("")
+        a("- **URL:** %s" % _md_code(it.get("url") or "-"))
+        if it.get("param"):
+            loc = (" (%s)" % it["location"]) if it.get("location") else ""
+            a("- **Param:** %s%s" % (_md_code(it["param"]), loc))
+        if it.get("evidence"):
+            a("- **Evidence:** %s" % _md_code(it["evidence"]))
+        a("- **How to verify:** %s" % it["hint"])
+        a("")
+        for c in it["checklist"]:
+            a("- [ ] %s" % c)
+        a("")
+    path = os.path.join(outdir, "checklist.md")
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(L))
+    return path
+
+
+def write_export_csv(outdir, items):
+    path = os.path.join(outdir, "findings.csv")
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["id", "severity", "module", "type", "url", "param", "location",
+                    "evidence", "verify_hint", "checklist_done", "checklist_total"])
+        for it in items:
+            w.writerow([_csv_safe(it["id"]), _csv_safe(it["severity"]), _csv_safe(it["module"]),
+                        _csv_safe(it["type"]), _csv_safe(it.get("url")),
+                        _csv_safe(it.get("param")), _csv_safe(it.get("location")),
+                        _csv_safe(it.get("evidence")), _csv_safe(it.get("hint")),
+                        0, len(it["checklist"])])
+    return path
+
+
+def write_export_json(outdir, target, source_dir, items, summary, generated, title=None):
+    return save_json(outdir, "export.json", {
+        "generated": generated, "tool_version": VERSION, "target": target,
+        "title": title or ("Bug Hunter Report — %s" % target),
+        "source_dir": source_dir, "summary": summary,
+        "checklist_items": list(EXPORT_CHECKLIST), "findings": items,
+    })
+
+
+# ---- minimal dependency-free PDF writer (PDF 1.4, base-14 fonts, wrapped text)
+
+PDF_PAGE_W = 595.0
+PDF_PAGE_H = 842.0
+PDF_MARGIN = 42.0
+
+# Helvetica / Helvetica-Bold widths per 1000 units for ASCII 32..126
+PDF_HELV = (
+    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278,
+    556, 556, 556, 556, 556, 556, 556, 556, 556, 556,
+    278, 278, 584, 584, 584, 556, 1015,
+    667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667,
+    778, 722, 667, 611, 722, 667, 944, 667, 667, 611,
+    278, 278, 278, 469, 556, 333,
+    556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556, 556,
+    556, 333, 500, 278, 556, 500, 722, 500, 500, 500,
+    334, 260, 334, 584,
+)
+PDF_BOLD = (
+    278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584, 278, 333, 278, 278,
+    556, 556, 556, 556, 556, 556, 556, 556, 556, 556,
+    333, 333, 584, 584, 584, 611, 975,
+    722, 722, 722, 722, 667, 611, 778, 722, 278, 556, 722, 611, 833, 722, 778, 667,
+    778, 722, 667, 611, 722, 667, 944, 667, 667, 611,
+    333, 278, 333, 584, 556, 333,
+    556, 611, 556, 611, 556, 333, 611, 611, 278, 278, 556, 278, 889, 611, 611, 611,
+    611, 389, 556, 333, 611, 556, 778, 556, 556, 500,
+    389, 280, 389, 584,
+)
+
+
+def _pdf_clean(text):
+    s = str(text if text is not None else "")
+    s = s.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    return "".join(ch if (32 <= ord(ch) <= 126 or 160 <= ord(ch) <= 255) else "?" for ch in s)
+
+
+def _pdf_width(text, size, font="F1"):
+    if font == "F3":
+        return len(text) * size * 0.6
+    table = PDF_BOLD if font == "F2" else PDF_HELV
+    total = 0
+    for ch in text:
+        o = ord(ch)
+        total += table[o - 32] if 32 <= o <= 126 else 556
+    return total * size / 1000.0
+
+
+def _pdf_escape(text):
+    return text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+
+def _pdf_wrap(text, size, font, max_w):
+    text = _pdf_clean(text).strip()
+    if not text:
+        return [""]
+    lines, cur = [], ""
+    for word in text.split(" "):
+        if word == "":
+            continue
+        while _pdf_width(word, size, font) > max_w:
+            if cur:
+                lines.append(cur)
+                cur = ""
+            n = max(1, int(max_w / (size * (0.6 if font == "F3" else 0.62))))
+            while n > 1 and _pdf_width(word[:n], size, font) > max_w:
+                n -= 1
+            lines.append(word[:n])
+            word = word[n:]
+        if not word:
+            continue
+        cand = word if not cur else cur + " " + word
+        if _pdf_width(cand, size, font) <= max_w:
+            cur = cand
+        else:
+            if cur:
+                lines.append(cur)
+            cur = word
+    if cur or not lines:
+        lines.append(cur)
+    return lines
+
+
+class _PdfWriter:
+    def __init__(self):
+        self.pages = []
+        self.cur = None
+        self.y = 0.0
+        self.new_page()
+
+    def new_page(self):
+        self.cur = []
+        self.pages.append(self.cur)
+        self.y = PDF_PAGE_H - PDF_MARGIN
+
+    def ensure(self, h):
+        if self.y - h < PDF_MARGIN + 22:
+            self.new_page()
+
+    def draw(self, x, text, font="F1", size=10, color=None):
+        t = _pdf_escape(_pdf_clean(text))
+        op = "BT /%s %.2f Tf 1 0 0 1 %.2f %.2f Tm (%s) Tj ET" % (font, size, x, self.y, t)
+        if color:
+            op = "%.2f %.2f %.2f rg " % color + op + " 0 g"
+        self.cur.append(op)
+
+    def block(self, text, font="F1", size=10, leading=None, x=PDF_MARGIN, color=None,
+              indent=0.0, before=0.0, after=0.0, max_w=None):
+        leading = leading or (size * 1.38)
+        if before:
+            self.y -= before
+        max_w = max_w or (PDF_PAGE_W - PDF_MARGIN - x - indent)
+        lines = []
+        for ln in _pdf_clean(text).split("\n"):
+            lines.extend(_pdf_wrap(ln, size, font, max_w))
+        for ln in lines:
+            self.ensure(leading)
+            self.draw(x + indent, ln, font, size, color)
+            self.y -= leading
+        if after:
+            self.y -= after
+
+    def rule(self, gray=0.82, width=0.6, before=2.0, after=4.0):
+        if before:
+            self.y -= before
+        self.ensure(4)
+        self.cur.append("%.2f G %.2f w %.2f %.2f m %.2f %.2f l S 0 G" % (
+            gray, width, PDF_MARGIN, self.y, PDF_PAGE_W - PDF_MARGIN, self.y))
+        if after:
+            self.y -= after
+
+
+def _build_pdf_bytes(writer, title, target, generated):
+    total = len(writer.pages)
+    for i, ops in enumerate(writer.pages, 1):
+        ops.append("0.55 G 0.5 w %.2f 30.00 m %.2f 30.00 l S 0 G" % (
+            PDF_MARGIN, PDF_PAGE_W - PDF_MARGIN))
+        left = "%s · bh.py v%s · %s" % (target, VERSION, generated)
+        ops.append("BT /F1 8.00 Tf 0.45 0.45 0.45 rg 1 0 0 1 %.2f 20.00 Tm (%s) Tj ET 0 g" % (
+            PDF_MARGIN, _pdf_escape(_pdf_clean(left))))
+        pgtxt = "Page %d of %d" % (i, total)
+        pw = _pdf_width(pgtxt, 8, "F1")
+        ops.append("BT /F1 8.00 Tf 0.45 0.45 0.45 rg 1 0 0 1 %.2f 20.00 Tm (%s) Tj ET 0 g" % (
+            PDF_PAGE_W - PDF_MARGIN - pw, _pdf_escape(pgtxt)))
+
+    first_page = 6
+    objs = [None]
+    objs.append(b"<< /Type /Catalog /Pages 2 0 R >>")
+    kids = " ".join("%d 0 R" % (first_page + 2 * i) for i in range(total))
+    objs.append(("<< /Type /Pages /Kids [%s] /Count %d >>" % (kids, total)).encode("ascii"))
+    objs.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    objs.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>")
+    objs.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>")
+    for i, ops in enumerate(writer.pages):
+        page_num = first_page + 2 * i
+        content_num = page_num + 1
+        page = ("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.0f %.0f] "
+                "/Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents %d 0 R >>"
+                % (PDF_PAGE_W, PDF_PAGE_H, content_num))
+        objs.append(page.encode("ascii"))
+        stream = ("q\n" + "\n".join(ops) + "\nQ\n").encode("latin-1", "replace")
+        objs.append(("<< /Length %d >>\nstream\n" % len(stream)).encode("ascii") + stream + b"endstream")
+    info_num = len(objs)
+    info = ("<< /Title (%s) /Producer (bh.py v%s) /Creator (bh.py Bug Hunter Lite) "
+            "/CreationDate (D:%s) >>" % (_pdf_escape(_pdf_clean(title)), VERSION,
+                                         datetime.now().strftime("%Y%m%d%H%M%S")))
+    objs.append(info.encode("latin-1", "replace"))
+
+    out = bytearray()
+    out += b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n"
+    offsets = [0]
+    for i in range(1, len(objs)):
+        offsets.append(len(out))
+        out += ("%d 0 obj\n" % i).encode("ascii")
+        out += objs[i] if isinstance(objs[i], bytes) else objs[i].encode("latin-1", "replace")
+        out += b"\nendobj\n"
+    xref_pos = len(out)
+    out += ("xref\n0 %d\n" % len(objs)).encode("ascii")
+    out += b"0000000000 65535 f \n"
+    for i in range(1, len(objs)):
+        out += ("%010d 00000 n \n" % offsets[i]).encode("ascii")
+    out += ("trailer\n<< /Size %d /Root 1 0 R /Info %d 0 R >>\nstartxref\n%d\n%%%%EOF\n"
+            % (len(objs), info_num, xref_pos)).encode("ascii")
+    return bytes(out)
+
+
+def write_export_pdf(outdir, target, items, summary, generated, title=None):
+    title = title or ("Bug Hunter Report — %s" % target)
+    w = _PdfWriter()
+    w.block(title, "F2", 18, leading=22)
+    w.block("Generated %s  |  bh.py v%s  |  %d finding(s)  |  source: %s" % (
+        generated, VERSION, summary["total"], target),
+        "F1", 8.5, leading=11.5, color=(0.35, 0.35, 0.35), after=4)
+    w.rule(after=8)
+    w.block("Summary", "F2", 12.5, leading=16, after=3)
+    bs = summary["by_severity"]
+    w.block("Total %d     Critical %d   High %d   Medium %d   Low %d   Info %d" % (
+        summary["total"], bs["critical"], bs["high"], bs["medium"], bs["low"], bs["info"]),
+        "F1", 9.5, leading=13, after=3)
+    if summary["by_module"]:
+        w.block("By module: " + ", ".join("%s=%d" % (k, v) for k, v in summary["by_module"].items()),
+                "F1", 9, leading=12.5, color=(0.2, 0.2, 0.2), after=4)
+    w.block("Checklist: 0 / %d items done. Tick boxes in report.html / checklist.md or print this report."
+            % summary["checklist_items"],
+            "F1", 8.5, leading=11.5, color=(0.35, 0.35, 0.35), after=8)
+    w.rule(after=8)
+    w.block("Findings", "F2", 13, leading=17, after=6)
+    if not items:
+        w.block("No findings to export.", "F1", 10, leading=14)
+    sev_colors = {"critical": (0.55, 0.05, 0.05), "high": (0.72, 0.12, 0.1),
+                  "medium": (0.62, 0.36, 0.02), "low": (0.15, 0.32, 0.55),
+                  "info": (0.3, 0.3, 0.3)}
+    for idx, it in enumerate(items):
+        w.ensure(70)
+        w.block("%s  %s  %s / %s" % (it["id"], it["severity"].upper(), it["module"], it["type"]),
+                "F2", 10.5, leading=14, color=sev_colors.get(it["severity"], (0, 0, 0)))
+        w.block("URL: " + (it.get("url") or "-"), "F1", 9, leading=12, color=(0.12, 0.12, 0.12))
+        if it.get("param"):
+            loc = it.get("location")
+            w.block("Param: %s%s" % (it.get("param"), (" (%s)" % loc) if loc else ""),
+                    "F1", 9, leading=12, color=(0.12, 0.12, 0.12))
+        if it.get("evidence"):
+            w.block("Evidence: " + it["evidence"], "F3", 8, leading=10.5, indent=8)
+        w.block("Verify: " + it["hint"], "F1", 8.5, leading=11.5, color=(0.3, 0.3, 0.3), after=2)
+        w.block("  ".join("[ ] " + c for c in it["checklist"]), "F1", 8.5, leading=11.5, after=4)
+        if idx < len(items) - 1:
+            w.rule(gray=0.88, before=1, after=7)
+    data = _build_pdf_bytes(w, title, target, generated)
+    path = os.path.join(outdir, "report.pdf")
+    with open(path, "wb") as f:
+        f.write(data)
+    return path
+
+
+def cmd_export(args):
+    url = getattr(args, "url", None)
+    domain = norm_host(args.domain) if getattr(args, "domain", None) else None
+    source = getattr(args, "dir", None)
+    target = None
+    if not source:
+        if url:
+            target = urllib.parse.urlparse(url).hostname or "target"
+            source = os.path.join("bh_out", target)
+        elif domain:
+            target = domain
+            source = os.path.join("bh_out", domain)
+    if not source:
+        log("  [!] export requires --dir DIR (or -d/-u to resolve bh_out/<host>)")
+        return {"items": [], "summary": {"total": 0, "new_high_medium": 0}, "files": {}}
+    if not target:
+        target = domain or os.path.basename(os.path.normpath(source)) or "target"
+    outdir = args.out or os.path.join(source, "export")
+    title = getattr(args, "title", None)
+    banner("EXPORT: %s" % source)
+    if not os.path.isdir(source):
+        log("  [!] source dir not found: %s" % source)
+    data = build_export_items(source, only=getattr(args, "only", None),
+                              min_severity=getattr(args, "min_severity", "info") or "info")
+    items, summary = data["items"], data["summary"]
+    raw_formats = str(getattr(args, "format", None) or "html,pdf,md,csv")
+    req = [f.strip().lower() for f in raw_formats.split(",") if f.strip()]
+    bad = [f for f in req if f not in ("html", "pdf", "md", "csv")]
+    if bad:
+        log("  [!] unknown format(s) ignored: %s (allowed: html,pdf,md,csv)" % ", ".join(bad))
+    formats = [f for f in ("html", "pdf", "md", "csv") if f in req] or ["html"]
+    os.makedirs(outdir, exist_ok=True)
+    generated = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    files = {}
+    if "html" in formats:
+        files["html"] = write_export_html(outdir, target, items, summary, generated,
+                                          title=title, source_dir=source)
+    if "pdf" in formats:
+        files["pdf"] = write_export_pdf(outdir, target, items, summary, generated, title=title)
+    if "md" in formats:
+        files["md"] = write_export_checklist(outdir, target, source, items, summary,
+                                             generated, title=title)
+    if "csv" in formats:
+        files["csv"] = write_export_csv(outdir, items)
+    files["json"] = write_export_json(outdir, target, source, items, summary,
+                                      generated, title=title)
+
+    for it in items:
+        emit({"event": "export_finding", "id": it["id"], "severity": it["severity"],
+              "module": it["module"], "type": it["type"], "url": it["url"],
+              "param": it.get("param"), "location": it.get("location"),
+              "evidence": it["evidence"], "hint": it["hint"]})
+    emit({"event": "export_summary", "module": "export", "target": target,
+          "total": summary["total"], "by_severity": summary["by_severity"],
+          "by_module": summary["by_module"], "formats": formats, "outdir": outdir})
+    bs = summary["by_severity"]
+    sev_hi = bs["critical"] + bs["high"]
+    sev_mid = bs["medium"] + bs["low"]
+    log("  [*] exported %d finding(s) to %s" % (summary["total"], outdir))
+    summary_box("EXPORT COMPLETE", [
+        ("findings", summary["total"],
+         BRED if sev_hi else (YELLOW if sev_mid else GREEN)),
+        ("severity", "crit %d | high %d | med %d | low %d | info %d" % (
+            bs["critical"], bs["high"], bs["medium"], bs["low"], bs["info"])),
+        ("checklist", "%d item(s)" % summary["checklist_items"]),
+        ("html", files.get("html", "-")),
+        ("pdf", files.get("pdf", "-")),
+        ("checklist.md", files.get("md", "-")),
+        ("csv", files.get("csv", "-")),
+        ("json", files.get("json", "-")),
+    ])
+    return {"items": items, "summary": summary, "files": files, "outdir": outdir,
+            "target": target, "formats": formats}
+
+
 # --------------------------------------------------------------------- cli
 
 def build_parser():
@@ -4439,6 +5152,8 @@ examples:
   python bh.py history  --runs ./run1 ./run2 ./run3 --json --quiet
   python bh.py watch    -d example.com --root ./bh_runs --fail-on-new
   python bh.py watch    -u https://example.com/api/me --root ./bh_runs --modules params,fuzz,cors,graphql
+  python bh.py export   --dir ./bh_out/example.com
+  python bh.py export   -d example.com --min-severity medium --format html,pdf
   python bh.py all      -d example.com -o ./out_example
   python bh.py all      -d example.com --active
   python bh.py fuzz     -d example.com --json --quiet | jq -c .
@@ -4607,6 +5322,27 @@ examples:
     sp.add_argument("--no-history", action="store_true",
                     help="skip writing ROOT/history/history.md + history.json at the end")
 
+    sp = sub.add_parser("export", help="export findings to self-contained HTML, native PDF, checklist.md and CSV")
+    sp.add_argument("--dir", metavar="SOURCE",
+                    help="output dir from a previous run (or use -d/-u to resolve bh_out/<host>)")
+    sp.add_argument("-d", "--domain", help="target domain (resolves source bh_out/<domain>)")
+    sp.add_argument("-u", "--url", help="target URL (resolves source bh_out/<host>)")
+    sp.add_argument("-o", "--out", help="export output dir (default: <source>/export)")
+    sp.add_argument("--format", default="html,pdf,md,csv",
+                    help="comma list of formats: html,pdf,md,csv (default: html,pdf,md,csv)")
+    sp.add_argument("--title", help="custom report title")
+    sp.add_argument("--min-severity", choices=["info", "low", "medium", "high", "critical"],
+                    default="info", help="minimum severity to include (default: info)")
+    sp.add_argument("--only", help="comma list of modules to include, e.g. fuzz,cors,graphql,params")
+    sp.add_argument("--color", choices=["auto", "always", "never"], default=None,
+                    help="ANSI color mode (default: auto, off when piped)")
+    sp.add_argument("--json", action="store_true", default=None,
+                    help="emit NDJSON export_finding/export_summary records on stdout (logs to stderr)")
+    sp.add_argument("--quiet", action="store_true", default=None,
+                    help="suppress banners/summary/info lines, keep finding lines")
+    sp.add_argument("--config", help="config JSON path (default ~/.bh/config.json or $BH_CONFIG)")
+    sp.add_argument("--profile", help="config profile name to apply")
+
     sp = sub.add_parser("all", help="recon + urls + secrets (+ active checks with --active)")
     common(sp)
     sp.add_argument("--limit", type=int, default=5000)
@@ -4685,6 +5421,8 @@ def main():
         p.error("--domain or --url required")
     if args.cmd == "history" and not (getattr(args, "runs", None) or getattr(args, "root", None)):
         p.error("history requires --runs DIR [DIR...] or --root DIR")
+    if args.cmd == "export" and not (getattr(args, "dir", None) or args.domain or args.url):
+        p.error("export requires --dir DIR (or -d/-u to resolve bh_out/<host>)")
     if args.cmd == "watch":
         _wm, _werr = normalize_watch_modules(getattr(args, "modules", None),
                                              bool(getattr(args, "url", None)),
@@ -4723,7 +5461,7 @@ def main():
                   "dirs": cmd_dirs, "fuzz": cmd_fuzz, "cors": cmd_cors,
                   "takeover": cmd_takeover, "graphql": cmd_graphql,
                   "params": cmd_params, "diff": cmd_diff, "history": cmd_history,
-                  "watch": cmd_watch, "all": cmd_all}[args.cmd](args)
+                  "watch": cmd_watch, "export": cmd_export, "all": cmd_all}[args.cmd](args)
     except KeyboardInterrupt:
         log("\n[!] interrupted")
         sys.exit(130)

@@ -39,6 +39,7 @@ jobs:
           python bh.py diff -h
           python bh.py history -h
           python bh.py watch -h
+          python bh.py export -h
           python bh.py config -h
 
       - name: Offline logic test
@@ -316,6 +317,111 @@ jobs:
               for attr in ("threads", "timeout", "delay", "color", "json", "quiet",
                            "header", "cookie", "user_agent", "proxy"):
                   assert hasattr(ns, attr), attr
+
+          # v1.8: export hints, CSV formula neutralization, items, HTML/PDF/CSV/MD output
+          import csv as _csv, re as _re
+          assert bh.finding_hint("xss-reflected-raw").startswith("Confirm the raw")
+          assert bh.finding_hint("origin-reflect-single").startswith("Prove a credentialed")
+          assert bh.finding_hint("wildcard").startswith("ACAO *")
+          assert bh.finding_hint("graphql-verbose-errors").startswith("Verbose GraphQL")
+          assert bh.finding_hint("nope-unknown") == bh.EXPORT_FALLBACK_HINT
+          for _t in ("sql-error", "open-redirect", "path-traversal", "param-found", "host-header",
+                     "null-origin", "preflight-reflect-credentials", "takeover-confirmed", "secret",
+                     "live-host", "path", "json-error", "graphql-introspection-enabled",
+                     "graphql-mutations-exposed", "graphql-query-unauthenticated", "graphql-ide-exposed",
+                     "graphql-field-suggestions", "graphql-batch-enabled", "graphql-get-query-enabled",
+                     "graphql-endpoint", "reflection-encoded", "origin-reflect"):
+              assert bh.finding_hint(_t) != bh.EXPORT_FALLBACK_HINT, _t
+          assert bh._csv_safe("=1+1") == "'=1+1"
+          assert bh._csv_safe("+SUM(A1)") == "'+SUM(A1)"
+          assert bh._csv_safe("-2") == "'-2"
+          assert bh._csv_safe("@cmd") == "'@cmd"
+          assert bh._csv_safe(chr(9) + "x") == "'" + chr(9) + "x"
+          assert bh._csv_safe(chr(13) + "x") == "'" + chr(13) + "x"
+          assert bh._csv_safe("plain") == "plain" and bh._csv_safe(None) == ""
+          assert bh._md_code("a`b" + chr(10) + "c") == "`a'b c`"
+          with _tempfile.TemporaryDirectory() as td:
+              src = _os.path.join(td, "src")
+              _os.makedirs(src)
+              payload = "<script>alert(1)</script>"
+              def _wj8(d, n, o):
+                  with open(_os.path.join(d, n), "w", encoding="utf-8") as f:
+                      _json.dump(o, f)
+              _wj8(src, "fuzz.json", {"findings": [
+                  {"url": "https://x/a?q=1", "param": "q", "type": "xss-reflected-raw",
+                   "severity": "high", "evidence": "raw " + payload + " reflected"},
+                  {"url": "https://x/b?p=1", "param": "@p", "type": "open-redirect",
+                   "severity": "medium", "evidence": "+SUM(A1:A2)"},
+                  {"url": "https://x/c?p=1", "param": "p", "type": "odd", "severity": "urgent",
+                   "evidence": "weird"},
+                  {"url": "https://x/a?q=1", "param": "q", "type": "xss-reflected-raw",
+                   "severity": "high", "evidence": "dup"}]})
+              ex = bh.build_export_items(src, min_severity="medium")
+              assert ex["summary"]["total"] == 2 and len(ex["items"]) == 2, ex["summary"]
+              assert ex["summary"]["by_severity"] == {"critical": 0, "high": 1, "medium": 1, "low": 0, "info": 0}, ex["summary"]
+              assert [it["id"] for it in ex["items"]] == ["F-001", "F-002"], ex["items"]
+              assert all(it["checklist"] == list(bh.EXPORT_CHECKLIST) and it["hint"] for it in ex["items"])
+              ex_all = bh.build_export_items(src)
+              assert ex_all["summary"]["total"] == 3 and ex_all["summary"]["checklist_items"] == 15
+              assert any(it["severity"] == "info" and it["type"] == "odd" for it in ex_all["items"])
+              assert bh.build_export_items(src, only="fuzz")["summary"]["total"] == 3
+              assert bh.build_export_items(src, only="cors")["summary"]["total"] == 0
+              out = _os.path.join(td, "out")
+              _os.makedirs(out)
+              items, summ = ex_all["items"], ex_all["summary"]
+              gen = "2026-12-20 00:00:00"
+              hp = bh.write_export_html(out, "x.test", items, summ, gen, title='T "q" </title>' + payload)
+              h = open(hp, encoding="utf-8").read()
+              assert payload not in h and "&lt;script&gt;alert(1)&lt;/script&gt;" in h, "html escaping"
+              assert h.count("<script") == 1 and "@media print" in h and "@page" in h, "html self-contained"
+              assert "T &quot;q&quot; &lt;/title&gt;" in h
+              assert h.count('type="checkbox"') == 15, h.count('type="checkbox"')
+              cp = bh.write_export_checklist(out, "x.test", src, items, summ, gen)
+              md = open(cp, encoding="utf-8").read()
+              assert md.count("- [ ] ") == 15, md.count("- [ ] ")
+              cvp = bh.write_export_csv(out, items)
+              with open(cvp, encoding="utf-8", newline="") as f:
+                  rows = list(_csv.reader(f))
+              assert rows[0][0] == "id" and len(rows) == 4, rows
+              cells = [c for r in rows[1:] for c in r]
+              assert all(not (c and c[0] in "=+-@" + chr(9) + chr(13)) for c in cells), cells
+              assert "'@p" in cells and "'+SUM(A1:A2)" in cells, cells
+              pp = bh.write_export_pdf(out, "x.test", items, summ, gen, title="Report")
+              pdf = open(pp, "rb").read()
+              assert pdf.startswith(b"%PDF-1.4") and pdf.rstrip().endswith(b"%%EOF")
+              assert b"F-001" in pdf and b"F-003" in pdf and b"Page 1 of " in pdf
+              _sx = _re.search(rb"startxref\n(\d+)\n%%EOF\s*$", pdf)
+              assert _sx is not None and pdf[int(_sx.group(1)):int(_sx.group(1)) + 5] == b"xref\n"
+              _c1 = _re.search(rb"/Type /Pages /Kids \[([^\]]*)\] /Count (\d+)", pdf)
+              _p1 = len(_re.findall(rb"/Type /Page /Parent 2 0 R", pdf))
+              assert _c1 is not None and int(_c1.group(2)) == _p1 == 1 and len(_c1.group(1).split()) == 3
+              # multi-page PDF with many findings
+              many = []
+              for i in range(40):
+                  many.append({"module": "fuzz", "key": "k%d" % i, "type": "xss-reflected-raw",
+                               "severity": "high", "url": "https://x/" + ("seg-" * 20) + str(i),
+                               "param": "q", "location": "query", "evidence": "e%d" % i,
+                               "hint": bh.finding_hint("xss-reflected-raw"), "checklist": list(bh.EXPORT_CHECKLIST),
+                               "id": "F-%03d" % (i + 1)})
+              ms = {"total": 40, "by_severity": {"critical": 0, "high": 40, "medium": 0, "low": 0, "info": 0},
+                    "by_module": {"fuzz": 40}, "modules_present": ["fuzz"], "filtered": {"only": None, "min_severity": "info"},
+                    "checklist_items": 200}
+              pp2 = bh.write_export_pdf(out, "x.test", many, ms, gen, title="Many")
+              pdf2 = open(pp2, "rb").read()
+              _cnt = _re.search(rb"/Type /Pages /Kids \[([^\]]*)\] /Count (\d+)", pdf2)
+              _pg = len(_re.findall(rb"/Type /Page /Parent 2 0 R", pdf2))
+              assert _cnt is not None and int(_cnt.group(2)) == _pg and _pg >= 2, (_cnt and _cnt.groups(), _pg)
+              assert b"F-040" in pdf2 and ("Page 1 of %d" % _pg).encode("ascii") in pdf2
+              for _m in _re.finditer(rb"<< /Length (\d+) >>\nstream\n", pdf2):
+                  _end = _m.end() + int(_m.group(1))
+                  assert pdf2[_end:_end + 9] == b"endstream"
+              # builder / parser wiring
+              _ea = bh.build_parser().parse_args(["export", "-d", "example.com", "--min-severity", "high",
+                                                  "--format", "html,md", "--title", "T"])
+              assert _ea.cmd == "export" and _ea.dir is None and _ea.domain == "example.com"
+              assert _ea.min_severity == "high" and _ea.format == "html,md" and _ea.title == "T"
+              _eb = bh.build_parser().parse_args(["export", "--dir", "out", "--only", "fuzz,cors"])
+              assert _eb.dir == "out" and _eb.url is None
 
           print("offline logic tests passed")
           PY
