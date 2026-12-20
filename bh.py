@@ -16,6 +16,7 @@ Modules:
   cors     : CORS misconfiguration check (origin reflection, null origin, credentials)
   takeover : subdomain takeover detector (DoH CNAME chain + dangling fingerprints)
   graphql  : GraphQL endpoint discovery, introspection, IDE/suggestions/batch/query probes
+  api      : OpenAPI/Swagger spec discovery (JSON/YAML), endpoint + sensitive-op extraction
   params   : hidden query-parameter discovery (baseline vs random control, optional probes)
   history  : multi-run trend/timeline of new/resolved findings + open findings first-seen
   watch    : monitor cycles into a run root, diff each cycle vs previous state, auto history
@@ -35,6 +36,8 @@ Usage:
   python bh.py takeover -d example.com
   python bh.py graphql  -u https://example.com/graphql
   python bh.py graphql  -d example.com
+  python bh.py api      -u https://example.com/openapi.json
+  python bh.py api      -d example.com --max-urls 16
   python bh.py params   -u https://example.com/search --probe
   python bh.py diff     --old ./bh_out_before --new ./bh_out_after
   python bh.py history  --root ./bh_runs
@@ -67,7 +70,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
-VERSION = "1.8"
+VERSION = "1.9"
 MAXBODY = 3 * 1024 * 1024
 
 # Runtime output mode (set from CLI before any command runs).
@@ -1341,6 +1344,11 @@ def load_previous(outdir):
     except Exception:
         pass
     try:
+        with open(os.path.join(outdir, "api.json"), encoding="utf-8") as f:
+            d["api"] = json.load(f)
+    except Exception:
+        pass
+    try:
         with open(os.path.join(outdir, "params.json"), encoding="utf-8") as f:
             d["params"] = json.load(f)
     except Exception:
@@ -1378,6 +1386,10 @@ def write_report(outdir, domain, data):
                                              if t.get("verdict") in ("confirmed", "dangling-dns", "potential")]))
     a("| GraphQL findings | %d |" % sum(len(g.get("findings") or []) for g in (data.get("graphql") or [])
                                         if isinstance(g, dict)))
+    a("| OpenAPI specs exposed | %d |" % len([s for s in (data.get("api") or [])
+                                              if isinstance(s, dict) and s.get("is_spec")]))
+    a("| API spec findings | %d |" % sum(len(s.get("findings") or []) for s in (data.get("api") or [])
+                                         if isinstance(s, dict)))
     a("| Hidden params accepted | %d |" % sum(len(p.get("accepted") or []) for p in (data.get("params") or [])
                                                if isinstance(p, dict)))
     a("")
@@ -1560,6 +1572,53 @@ def write_report(outdir, domain, data):
               + ", ".join("`%s`" % m for m in sus_all[:40]))
             a("")
 
+    api_specs = [s for s in (data.get("api") or []) if isinstance(s, dict) and s.get("is_spec")]
+    if api_specs:
+        a("## OpenAPI / Swagger")
+        a("")
+        a("| Spec | Version | Title | Base URL | Endpoints | Sensitive | Unauth | Auth schemes |")
+        a("|---|---|---|---|---|---|---|---|")
+        for s in api_specs:
+            ep = str(s.get("endpoints_total", 0))
+            if s.get("endpoints_truncated"):
+                ep += " (truncated)"
+            a("| `%s` | %s | %s | `%s` | %s | %s | %s | %s |" % (
+                s.get("url", "?"), s.get("spec_version") or "-",
+                (s.get("title") or "-").replace("|", "\\|")[:60],
+                s.get("base_url") or "-", ep, s.get("sensitive_count", 0),
+                s.get("unauth_total", 0),
+                ", ".join(s.get("auth_schemes") or []) or "none"))
+        a("")
+        api_rows = [(s.get("url", "?"), f) for s in api_specs
+                    for f in (s.get("findings") or []) if isinstance(f, dict)]
+        if api_rows:
+            a("| Severity | Type | Spec | Evidence |")
+            a("|---|---|---|---|")
+            for url, f in api_rows:
+                a("| %s | %s | %s | %s |" % (
+                    f.get("severity", "-"), f.get("type", "-"), url,
+                    (f.get("evidence") or "-").replace("|", "\\|")[:160]))
+            a("")
+        sens_eps = [(s, e) for s in api_specs for e in (s.get("endpoints") or [])
+                    if isinstance(e, dict) and e.get("sensitive")]
+        if sens_eps:
+            a("**Sensitive-looking operations to review manually:**")
+            a("")
+            a("| Method | Path | Auth declared | Operation | Parameters |")
+            a("|---|---|---|---|---|")
+            for s, e in sens_eps[:60]:
+                params = ", ".join(
+                    "%s%s" % (p.get("name"), "" if p.get("required") else "?")
+                    for p in (e.get("parameters") or []) if isinstance(p, dict))
+                a("| %s | `%s` | %s | %s | %s |" % (
+                    e.get("method"), e.get("path"),
+                    "yes" if e.get("auth") else "**no**",
+                    e.get("operation_id") or "-", params[:120] or "-"))
+            if len(sens_eps) > 60:
+                a("")
+                a("_... and %d more sensitive operation(s) (see api.json)_" % (len(sens_eps) - 60))
+            a("")
+
     params_res = [p for p in (data.get("params") or []) if isinstance(p, dict)]
     if params_res:
         a("## Hidden Parameter Discovery")
@@ -1595,7 +1654,8 @@ def write_report(outdir, domain, data):
     a("5. Fingerprint outdated versions -> map to CVE (nuclei, searchsploit).")
     a("6. For takeover candidates, verify the provider dashboard before claiming impact.")
     a("7. For GraphQL endpoints, test sensitive mutations/queries manually with an authorized account.")
-    a("8. Re-run later into a new directory and use `bh.py diff --old <prev> --new <cur>`.")
+    a("8. For exposed API specs, verify sensitive operations manually — the spec is documentation, not live proof.")
+    a("9. Re-run later into a new directory and use `bh.py diff --old <prev> --new <cur>`.")
     a("")
 
     with open(path, "w", encoding="utf-8") as f:
@@ -2828,6 +2888,702 @@ def graphql_candidates(domain, outdir, timeout=12, max_urls=10):
     return targets[:max_urls]
 
 
+# --------------------------------------------------------------- openapi / api
+
+OPENAPI_PATHS = [
+    "/openapi.json", "/swagger.json", "/v3/api-docs", "/v2/api-docs",
+    "/api-docs", "/swagger/v1/swagger.json", "/api/openapi.json",
+    "/api/swagger.json", "/openapi.yaml", "/swagger-ui.html",
+    "/swagger-ui/", "/swagger-ui/index.html", "/docs", "/redoc",
+    "/api/v1/openapi.json", "/api-docs/swagger.json",
+]
+OPENAPI_UI_RE = re.compile(
+    r"(?i)(swagger[-_ ]?ui|redoc|rapidoc|openapi[-_ ]?explorer|api[-_ ]?docs|"
+    r"swagger[-_ ]?docs|scalar\.js|swaggeruibundle)")
+OPENAPI_SPEC_PATH_RE = re.compile(
+    r"(?i)(openapi|swagger|api[-_]?docs|api[-_]?spec|\.json$|\.ya?ml$)")
+OPENAPI_CACHE_HINT_RE = re.compile(
+    r"(?i)(openapi|swagger|api[-_]?docs|api[-_]?spec|api/spec|"
+    r"(?:^|/)(?:spec|docs?)[^?#]*\.(?:json|ya?ml)(?:$|[?#]))")
+OPENAPI_ASSET_RE = re.compile(
+    r"(?i)\.(?:js|mjs|css|map|png|jpe?g|gif|svg|ico|webp|bmp|woff2?|ttf|eot|otf|"
+    r"mp4|webm|mp3)(?:$|[?#])")
+OPENAPI_STATIC_RE = re.compile(
+    r"(?i)\.(?:js|mjs|css|map|png|jpe?g|gif|svg|ico|webp|bmp|woff2?|ttf|eot|otf|"
+    r"mp4|webm|mp3|pdf|html?|txt|xml|zip|gz)(?:$|[?#])")
+OPENAPI_REF_PATTERNS = (
+    re.compile(r"""(?i)["']?url["']?\s*[:=]\s*["']([^"'\s<>]{2,600})["']"""),
+    re.compile(r"""(?i)["']?spec[-_]?url["']?\s*[:=]\s*["']([^"'\s<>]{2,600})["']"""),
+    re.compile(r"""(?i)["']?configUrl["']?\s*[:=]\s*["']([^"'\s<>]{2,600})["']"""),
+    re.compile(r"""(?i)(?:href|src)\s*=\s*["']([^"'\s<>]{2,600})["']"""),
+    re.compile(r"""(?i)["']([^"'\s<>]{1,500}?(?:openapi|swagger|api[-_]?docs|api[-_]?spec)[^"'\s<>]{0,500}?\.(?:json|ya?ml)(?:\?[^"'\s<>]*)?)["']"""),
+)
+OPENAPI_METHODS = ("get", "put", "post", "delete", "options", "head", "patch", "trace")
+OPENAPI_SENSITIVE_RE = re.compile(
+    r"(?i)(admin|internal|debug|export|backup|dump|secret|token|password|passwd|"
+    r"reset|transfer|impersonat|role|billing|payment|invoice|webhook|credential|"
+    r"sudo|privilege|permission|api[_-]?key|apikey|delete|remove|disable|grant|"
+    r"revoke|private|config)")
+OPENAPI_MAXBODY = 3 * 1024 * 1024
+OPENAPI_MAX_ENDPOINTS = 500
+OPENAPI_MAX_FINDINGS = 25
+OPENAPI_MAX_PARAMS = 15
+OPENAPI_MAX_REFS = 20
+
+
+def _openapi_kind(obj):
+    """Return (kind, version) with kind 'openapi3'/'swagger2'/None for a parsed spec."""
+    if not isinstance(obj, dict):
+        return None, ""
+    for key, kind in (("openapi", "openapi3"), ("swagger", "swagger2")):
+        v = obj.get(key)
+        if v is None or isinstance(v, bool):
+            continue
+        if isinstance(v, (str, int, float)):
+            s = str(v).strip()
+            if re.match(r"^\d+(?:\.\d+)+", s):
+                return kind, s
+    return None, ""
+
+
+def _openapi_join_base(spec_url, base):
+    """Resolve an absolute or spec-relative base URL into a clean URL without trailing slash."""
+    base = (base or "").strip() or "/"
+    try:
+        joined = urllib.parse.urljoin(spec_url, base)
+    except Exception:
+        joined = base
+    if not joined.lower().startswith(("http://", "https://")):
+        try:
+            p = urllib.parse.urlparse(spec_url)
+        except Exception:
+            p = None
+        if p and p.netloc:
+            joined = "%s://%s%s" % (p.scheme or "https", p.netloc,
+                                    joined if joined.startswith("/") else "/" + joined)
+    return joined.rstrip("/") or joined
+
+
+def _openapi_base_url(obj, spec_url):
+    """Resolve the API base URL advertised by the spec (servers/host/basePath) or its origin."""
+    try:
+        p = urllib.parse.urlparse(spec_url)
+    except Exception:
+        p = None
+    origin = "%s://%s" % (p.scheme, p.netloc) if (p and p.scheme and p.netloc) else ""
+    if not isinstance(obj, dict):
+        return origin + "/" if origin else ""
+    kind, _ver = _openapi_kind(obj)
+    if kind == "openapi3":
+        servers = obj.get("servers")
+        if isinstance(servers, list) and servers and isinstance(servers[0], dict):
+            s = servers[0]
+            u = s.get("url")
+            if isinstance(u, str) and u.strip():
+                u = u.strip()
+                vars_ = s.get("variables")
+                if isinstance(vars_, dict):
+                    def sub(m):
+                        v = vars_.get(m.group(1))
+                        if isinstance(v, dict) and v.get("default") is not None:
+                            return str(v.get("default"))
+                        return m.group(0)
+                    u = re.sub(r"\{([^{}]+)\}", sub, u)
+                return _openapi_join_base(spec_url, u)
+        return _openapi_join_base(spec_url, "/")
+    if kind == "swagger2":
+        host = obj.get("host") if isinstance(obj.get("host"), str) else ""
+        base_path = obj.get("basePath") if isinstance(obj.get("basePath"), str) else ""
+        schemes = obj.get("schemes") if isinstance(obj.get("schemes"), list) else []
+        scheme = ""
+        for s in schemes:
+            if isinstance(s, str) and s.lower() in ("https", "http"):
+                if s.lower() == "https":
+                    scheme = "https"
+                    break
+                scheme = scheme or "http"
+        if not scheme:
+            scheme = (p.scheme if p else "") or "https"
+        bp = base_path.strip("/")
+        if host:
+            return "%s://%s%s" % (scheme, host.strip().strip("/"), ("/" + bp) if bp else "")
+        if bp:
+            return _openapi_join_base(spec_url, "/" + bp)
+        return _openapi_join_base(spec_url, "/")
+    return origin + "/" if origin else ""
+
+
+def _openapi_param_type(p):
+    """Best-effort parameter type label for a Swagger2 or OpenAPI3 parameter object."""
+    t = p.get("type")
+    if isinstance(t, str) and t.strip():
+        return t.strip()[:30]
+    sc = p.get("schema")
+    if isinstance(sc, dict):
+        t = sc.get("type")
+        if isinstance(t, str) and t.strip():
+            return t.strip()[:30]
+        if "$ref" in sc:
+            return "ref"
+        if isinstance(sc.get("oneOf"), list) or isinstance(sc.get("anyOf"), list):
+            return "union"
+    if isinstance(p.get("content"), dict):
+        return "content"
+    return ""
+
+
+def _openapi_auth_schemes(obj):
+    """Sorted declared security scheme names (components.securitySchemes / securityDefinitions)."""
+    names = []
+    kind, _ver = _openapi_kind(obj)
+    if kind == "openapi3":
+        comps = obj.get("components")
+        schemes = comps.get("securitySchemes") if isinstance(comps, dict) else None
+        if isinstance(schemes, dict):
+            names = sorted(str(k) for k in schemes.keys())
+    elif kind == "swagger2":
+        defs = obj.get("securityDefinitions")
+        if isinstance(defs, dict):
+            names = sorted(str(k) for k in defs.keys())
+    return names[:30]
+
+
+def _openapi_obj_to_record(obj, spec_url):
+    """Turn a parsed OpenAPI/Swagger object into a finding-rich result record (None if not a spec)."""
+    kind, ver = _openapi_kind(obj)
+    if not kind:
+        return None
+    paths = obj.get("paths")
+    if not isinstance(paths, dict):
+        return None
+    info = obj.get("info") if isinstance(obj.get("info"), dict) else {}
+    title = str(info.get("title") or "").strip()[:160] or None
+    base_url = _openapi_base_url(obj, spec_url)
+    schemes = _openapi_auth_schemes(obj)
+    global_sec = obj.get("security") if isinstance(obj.get("security"), list) else None
+
+    total = sensitive_count = unauth_total = unauth_sensitive_count = 0
+    shown, sens_eps = [], []
+    for path, item in paths.items():
+        if not isinstance(path, str) or not isinstance(item, dict):
+            continue
+        path_params = item.get("parameters") if isinstance(item.get("parameters"), list) else []
+        for method in OPENAPI_METHODS:
+            op = item.get(method)
+            if not isinstance(op, dict):
+                continue
+            op_id = str(op.get("operationId") or "").strip()[:120] or None
+            summary = str(op.get("summary") or "").strip()[:160] or None
+            if isinstance(op.get("security"), list):
+                sec = op.get("security")
+            elif global_sec is not None:
+                sec = global_sec
+            else:
+                sec = []
+            auth = bool(sec)
+            blob = " ".join([path, op_id or "", summary or ""])
+            matches = sorted({m.group(0).lower() for m in OPENAPI_SENSITIVE_RE.finditer(blob)})
+            sensitive = bool(matches)
+            op_params = op.get("parameters") if isinstance(op.get("parameters"), list) else []
+            pmap = {}
+            for p in path_params + op_params:
+                if isinstance(p, dict) and p.get("name"):
+                    pmap[(str(p.get("name")), str(p.get("in") or "query"))] = p
+            params = []
+            for p in list(pmap.values())[:OPENAPI_MAX_PARAMS]:
+                params.append({
+                    "name": str(p.get("name"))[:80],
+                    "in": str(p.get("in") or "query")[:20],
+                    "required": bool(p.get("required")),
+                    "type": _openapi_param_type(p),
+                })
+            ep = {"method": method.upper(), "path": path, "operation_id": op_id,
+                  "summary": summary, "auth": auth, "sensitive": sensitive,
+                  "deprecated": bool(op.get("deprecated")), "parameters": params}
+            total += 1
+            if sensitive:
+                sensitive_count += 1
+                sens_eps.append((ep, matches))
+            if not auth:
+                unauth_total += 1
+                if sensitive:
+                    unauth_sensitive_count += 1
+            if len(shown) < OPENAPI_MAX_ENDPOINTS:
+                shown.append(ep)
+
+    ranked = []
+    for ep, matches in sens_eps:
+        ev = "%s %s | op=%s | matched=%s | %s" % (
+            ep["method"], ep["path"], ep["operation_id"] or "-",
+            ",".join(matches) or "-",
+            "auth declared" if ep["auth"] else "no auth declared")
+        if ep.get("summary"):
+            ev += " | %s" % ep["summary"]
+        if ep["auth"]:
+            ranked.append((1, ep["path"], ep["method"], {
+                "url": spec_url, "type": "openapi-sensitive-endpoint",
+                "severity": "info", "evidence": ev}))
+        else:
+            ranked.append((0, ep["path"], ep["method"], {
+                "url": spec_url, "type": "openapi-sensitive-unauth-endpoint",
+                "severity": "medium", "evidence": ev}))
+    ranked.sort(key=lambda x: (x[0], x[1], x[2]))
+
+    ev = ("spec v%s exposed | title=%s | %d endpoint(s) | %d sensitive | %d unauth | "
+          "auth schemes: %s" % (ver, title or "-", total, sensitive_count, unauth_total,
+                                ", ".join(schemes) or "none"))
+    if len(shown) < total:
+        ev += " | endpoints stored %d/%d" % (len(shown), total)
+    findings = [{"url": spec_url, "type": "openapi-spec-exposed", "severity": "low",
+                 "evidence": ev}]
+    findings.extend(x[3] for x in ranked[:max(0, OPENAPI_MAX_FINDINGS - 1)])
+    return {
+        "is_spec": True, "format": None, "parsed": True, "spec_version": ver,
+        "title": title, "base_url": base_url, "endpoints_total": total,
+        "endpoints_truncated": len(shown) < total, "endpoints": shown,
+        "sensitive_count": sensitive_count, "unauth_total": unauth_total,
+        "unauth_sensitive_count": unauth_sensitive_count,
+        "auth_schemes": schemes, "findings": findings,
+    }
+
+
+# ---- conservative YAML-lite reader (enough for OpenAPI/Swagger; no anchors/schemas)
+
+def _yaml_strip_comment(line):
+    quote = None
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if quote:
+            if quote == '"' and ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                if quote == "'" and i + 1 < n and line[i + 1] == "'":
+                    i += 2
+                    continue
+                quote = None
+        else:
+            if ch in ("'", '"'):
+                quote = ch
+            elif ch == "#" and (i == 0 or line[i - 1] in " \t"):
+                return line[:i]
+        i += 1
+    return line
+
+
+def _yaml_lines(text):
+    out = []
+    for raw in (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        raw = raw.replace("\t", "  ")
+        s = _yaml_strip_comment(raw).rstrip()
+        if not s.strip():
+            continue
+        stripped = s.lstrip(" ")
+        if stripped in ("---", "..."):
+            continue
+        out.append((len(s) - len(stripped), stripped))
+        if len(out) >= 60000:
+            break
+    return out
+
+
+def _yaml_unquote(s):
+    s = (s or "").strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        inner = s[1:-1]
+        if s[0] == '"':
+            try:
+                return json.loads(s)
+            except Exception:
+                return inner
+        return inner.replace("''", "'")
+    return s
+
+
+def _yaml_split_kv(text):
+    """Split 'key: value' at the first unquoted top-level colon followed by space/EOL."""
+    quote = None
+    depth = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote:
+            if quote == '"' and ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                if quote == "'" and i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                quote = None
+        else:
+            if ch in ("'", '"'):
+                quote = ch
+            elif ch in "[{":
+                depth += 1
+            elif ch in "]}":
+                depth = max(0, depth - 1)
+            elif ch == ":" and depth == 0:
+                if i + 1 >= n or text[i + 1] in " \t":
+                    return text[:i], text[i + 1:].strip()
+        i += 1
+    return None, None
+
+
+def _yaml_split_flow(text):
+    parts, cur = [], []
+    quote = None
+    depth = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote:
+            cur.append(ch)
+            if quote == '"' and ch == "\\" and i + 1 < n:
+                cur.append(text[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                if quote == "'" and i + 1 < n and text[i + 1] == "'":
+                    cur.append(text[i + 1])
+                    i += 2
+                    continue
+                quote = None
+        else:
+            if ch in ("'", '"'):
+                quote = ch
+                cur.append(ch)
+            elif ch in "[{":
+                depth += 1
+                cur.append(ch)
+            elif ch in "]}":
+                depth = max(0, depth - 1)
+                cur.append(ch)
+            elif ch == "," and depth == 0:
+                parts.append("".join(cur).strip())
+                cur = []
+            else:
+                cur.append(ch)
+        i += 1
+    tail = "".join(cur).strip()
+    if tail or parts:
+        parts.append(tail)
+    return [p for p in parts if p != ""]
+
+
+def _yaml_scalar(val):
+    v = (val or "").strip()
+    if not v:
+        return ""
+    if v in ("null", "Null", "NULL", "~"):
+        return None
+    if v in ("true", "True", "TRUE"):
+        return True
+    if v in ("false", "False", "FALSE"):
+        return False
+    if v.startswith("[") and v.endswith("]"):
+        inner = v[1:-1].strip()
+        if not inner:
+            return []
+        return [_yaml_scalar(x) for x in _yaml_split_flow(inner)]
+    if v.startswith("{") and v.endswith("}"):
+        inner = v[1:-1].strip()
+        if not inner:
+            return {}
+        d = {}
+        for part in _yaml_split_flow(inner):
+            k, r = _yaml_split_kv(part)
+            if k is not None:
+                d[_yaml_unquote(k)] = _yaml_scalar(r) if r else None
+        return d
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+        return _yaml_unquote(v)
+    if re.match(r"^-?\d+$", v):
+        return int(v)
+    if re.match(r"^-?\d+\.\d+$", v):
+        return float(v)
+    return v
+
+
+def _yaml_parse_block(lines, i, indent):
+    if i >= len(lines) or lines[i][0] < indent:
+        return None, i
+    if lines[i][1] == "-" or lines[i][1].startswith("- "):
+        return _yaml_parse_seq(lines, i, indent)
+    return _yaml_parse_map(lines, i, indent)
+
+
+def _yaml_parse_map(lines, i, indent):
+    d = {}
+    while i < len(lines):
+        ind, content = lines[i]
+        if ind < indent:
+            break
+        if ind > indent:
+            i += 1
+            continue
+        if content == "-" or content.startswith("- "):
+            break
+        key, rest = _yaml_split_kv(content)
+        if key is None:
+            i += 1
+            continue
+        key = _yaml_unquote(key.strip())
+        i += 1
+        if rest in ("|", ">", "|-", ">-", "|+", ">+"):
+            style = rest[0]
+            chunks, base_ind = [], None
+            while i < len(lines) and lines[i][0] > indent:
+                ci, cc = lines[i]
+                if base_ind is None:
+                    base_ind = ci
+                chunks.append(" " * max(0, ci - base_ind) + cc)
+                i += 1
+            d[key] = ("\n" if style == "|" else " ").join(chunks)
+            continue
+        if rest == "":
+            if i < len(lines) and (lines[i][0] > indent or
+                                   (lines[i][0] == indent and
+                                    (lines[i][1] == "-" or lines[i][1].startswith("- ")))):
+                val, i = _yaml_parse_block(lines, i, lines[i][0])
+                d[key] = val
+            else:
+                d[key] = None
+        else:
+            d[key] = _yaml_scalar(rest)
+    return d, i
+
+
+def _yaml_parse_seq(lines, i, indent):
+    arr = []
+    while i < len(lines):
+        ind, content = lines[i]
+        if ind < indent:
+            break
+        if ind > indent:
+            i += 1
+            continue
+        if not (content == "-" or content.startswith("- ")):
+            break
+        rest = content[1:].strip() if content != "-" else ""
+        if rest == "":
+            i += 1
+            if i < len(lines) and lines[i][0] > ind:
+                val, i = _yaml_parse_block(lines, i, lines[i][0])
+                arr.append(val)
+            else:
+                arr.append(None)
+            continue
+        raw_after = content[1:]
+        key_indent = ind + 1 + (len(raw_after) - len(raw_after.lstrip(" ")))
+        k, r = _yaml_split_kv(rest)
+        if k is not None:
+            item = {}
+            key = _yaml_unquote(k.strip())
+            i += 1
+            if r == "":
+                if i < len(lines) and (lines[i][0] > key_indent or
+                                       (lines[i][0] == key_indent and
+                                        (lines[i][1] == "-" or lines[i][1].startswith("- ")))):
+                    val, i = _yaml_parse_block(lines, i, lines[i][0])
+                    item[key] = val
+                else:
+                    item[key] = None
+            else:
+                item[key] = _yaml_scalar(r)
+            if i < len(lines) and lines[i][0] == key_indent and \
+                    not (lines[i][1] == "-" or lines[i][1].startswith("- ")):
+                extra, i = _yaml_parse_map(lines, i, key_indent)
+                if isinstance(extra, dict):
+                    item.update(extra)
+            arr.append(item)
+        else:
+            arr.append(_yaml_scalar(rest))
+            i += 1
+            while i < len(lines) and lines[i][0] > ind:
+                i += 1
+    return arr, i
+
+
+def _openapi_parse_yaml(text):
+    """Parse an OpenAPI/Swagger YAML document with a small indentation-based reader.
+
+    Supports the common spec subset (info/title, servers/variables, host/basePath/schemes,
+    security, securityDefinitions names, paths + operations + parameters). Schema bodies,
+    anchors/aliases and advanced YAML features are intentionally not resolved.
+    """
+    try:
+        lines = _yaml_lines(text)
+        if not lines:
+            return None
+        doc, _ = _yaml_parse_block(lines, 0, lines[0][0])
+    except Exception:
+        return None
+    if not isinstance(doc, dict):
+        return None
+    kind, _ver = _openapi_kind(doc)
+    if not kind:
+        return None
+    return doc
+
+
+def _openapi_spec_like(url):
+    """True if a URL path looks like a spec/doc endpoint (not a static asset/HTML page)."""
+    try:
+        path = urllib.parse.urlparse(str(url or "")).path or ""
+    except Exception:
+        path = ""
+    low = path.lower()
+    if OPENAPI_STATIC_RE.search(low):
+        return False
+    if re.search(r"(openapi|swagger|api[-_]?docs|api[-_]?spec)", low):
+        return True
+    return bool(re.search(r"\.(json|ya?ml)$", low))
+
+
+def _openapi_extract_refs(body, base_url, max_refs=OPENAPI_MAX_REFS):
+    """Extract spec URLs referenced by an HTML API-docs page (swagger-ui/redoc/rapidoc...)."""
+    text = body or ""
+    out = []
+
+    def add(raw):
+        raw = html.unescape(str(raw or "")).strip().strip("'\"")
+        if not raw or len(raw) > 800:
+            return
+        if raw.lower().startswith(("data:", "javascript:", "mailto:", "tel:", "#")):
+            return
+        try:
+            full = urllib.parse.urljoin(base_url, raw)
+            p = urllib.parse.urlparse(full)
+        except Exception:
+            return
+        if p.scheme not in ("http", "https") or not p.netloc:
+            return
+        if not _openapi_spec_like(full):
+            return
+        full = urllib.parse.urlunparse((p.scheme, p.netloc, p.path, "", p.query, ""))
+        if full not in out:
+            out.append(full)
+
+    for pat in OPENAPI_REF_PATTERNS:
+        for m in pat.finditer(text):
+            add(m.group(1))
+            if len(out) >= max_refs:
+                return out
+    return out[:max_refs]
+
+
+def probe_openapi(url, timeout=12, delay=0.0):
+    """GET one candidate URL; detect JSON/YAML OpenAPI specs or HTML API-docs pages.
+
+    Returns a result record. HTML docs pages carry private `_refs` (spec URLs to enqueue);
+    callers pop `_refs` before saving. Never raises for HTTP errors.
+    """
+    res = {
+        "url": url, "status": 0, "is_spec": False, "format": None,
+        "parsed": False, "spec_version": None, "title": None,
+        "base_url": None, "endpoints_total": 0,
+        "endpoints_truncated": False, "endpoints": [],
+        "sensitive_count": 0, "unauth_total": 0, "unauth_sensitive_count": 0,
+        "auth_schemes": [], "findings": [], "_refs": [],
+    }
+    if delay:
+        time.sleep(delay)
+    st, hdrs, body = http(url, timeout=timeout, maxbody=OPENAPI_MAXBODY,
+                          follow_redirects=True)
+    res["status"] = st
+    if st == 0 or not body:
+        return res
+    ctype = (hdrs.get("content-type") or "").lower()
+    text = body.lstrip("\ufeff \t\r\n")
+
+    obj, fmt = None, None
+    if text.startswith("{"):
+        try:
+            cand = json.loads(body)
+            if isinstance(cand, dict) and _openapi_kind(cand)[0] and \
+                    isinstance(cand.get("paths"), dict):
+                obj, fmt = cand, "json"
+        except Exception:
+            obj = None
+    if obj is None and re.search(r"(?im)^[ \t]*(?:openapi|swagger)[ \t]*:", body[:8192]):
+        cand = _openapi_parse_yaml(body)
+        if isinstance(cand, dict) and _openapi_kind(cand)[0] and \
+                isinstance(cand.get("paths"), dict):
+            obj, fmt = cand, "yaml"
+    if obj is not None:
+        rec = _openapi_obj_to_record(obj, url)
+        if rec is not None:
+            rec["format"] = fmt
+            rec["url"] = url
+            rec["status"] = st
+            res.update(rec)
+            return res
+
+    html_like = ("html" in ctype or "xml" in ctype or
+                 re.search(r"(?i)<(?:!doctype\s+html|html|head|body|script|redoc|rapi-doc)\b",
+                           body[:20000]))
+    if html_like and OPENAPI_UI_RE.search(body[:300000]):
+        res["format"] = "ui"
+        res["_refs"] = _openapi_extract_refs(body[:500000], url)
+    return res
+
+
+def openapi_candidates(domain=None, outdir=None, url=None, timeout=12, max_urls=16):
+    """Build bounded OpenAPI/Swagger spec + docs-UI candidate URLs for a URL or domain."""
+    targets = []
+
+    def add(u):
+        u = (u or "").strip()
+        if u and u not in targets and u.lower().startswith(("http://", "https://")):
+            targets.append(u)
+
+    if url:
+        add(url)
+        path = urllib.parse.urlparse(url).path or "/"
+        if not _openapi_spec_like(path):
+            p = urllib.parse.urlparse(url)
+            origin = "%s://%s" % (p.scheme, p.netloc)
+            for sp in OPENAPI_PATHS:
+                add(origin.rstrip("/") + sp)
+        return targets[:max_urls]
+
+    if not domain:
+        return []
+    if outdir:
+        obj = _load_urls_obj(outdir)
+        for key in ("urls", "param_urls", "kw_urls", "file_urls"):
+            for u in obj.get(key) or []:
+                if not isinstance(u, str) or OPENAPI_ASSET_RE.search(u):
+                    continue
+                if OPENAPI_CACHE_HINT_RE.search(u):
+                    add(u)
+    bases = []
+
+    def add_base(b):
+        if b and b not in bases:
+            bases.append(b)
+
+    add_base("https://%s" % domain)
+    add_base("https://www.%s" % domain)
+    try:
+        live, _ = live_discover(domain, timeout=timeout)
+        for u in sorted(live):
+            p = urllib.parse.urlparse(u)
+            if p.scheme and p.netloc and len(bases) < 7:
+                add_base("%s://%s" % (p.scheme, p.netloc))
+    except Exception:
+        pass
+    for path in OPENAPI_PATHS:
+        for base in bases:
+            add(base.rstrip("/") + path)
+    return targets[:max_urls]
+
+
 # ----------------------------------------------------------------- commands
 
 def cmd_recon(args):
@@ -3425,6 +4181,103 @@ def cmd_graphql(args):
     return data
 
 
+def cmd_api(args):
+    domain = norm_host(args.domain) if args.domain else None
+    if args.url:
+        host = urllib.parse.urlparse(args.url).hostname or "target"
+    else:
+        host = domain or "target"
+    outdir = args.out or os.path.join("bh_out", host)
+    banner("OPENAPI / SWAGGER CHECK: %s" % (args.url or domain))
+    max_urls = getattr(args, "max_urls", None) or 16
+    pending = openapi_candidates(domain=domain, outdir=outdir, url=args.url,
+                                 timeout=args.timeout, max_urls=max_urls)
+    log("  [*] %d candidate URL(s), max %d, delay %.2fs"
+        % (len(pending), max_urls, args.delay))
+    if not pending:
+        log("  [!] no candidate URLs found (pass -u URL or run recon/urls -d %s first)"
+            % (domain or "target"))
+
+    seen = set()
+    probed, results, specs = [], [], []
+    while pending and len(probed) < max_urls:
+        u = pending.pop(0)
+        if u in seen:
+            continue
+        seen.add(u)
+        try:
+            r = probe_openapi(u, timeout=args.timeout, delay=args.delay)
+        except Exception as e:
+            log("  [-] %s error: %s" % (u, e))
+            probed.append(u)
+            continue
+        refs = r.pop("_refs", None) or []
+        probed.append(u)
+        ui = r.get("format") == "ui"
+        if not r.get("is_spec") and not ui:
+            continue
+        if ui:
+            log("  [*] API docs UI %s | spec refs: %d" % (u, len(refs)))
+        results.append(r)
+        if refs:
+            fresh = [x for x in refs if x not in seen and x not in pending]
+            pending = fresh + pending
+        if not r.get("is_spec"):
+            continue
+        specs.append(r)
+        log("  [+] OpenAPI spec %s | v%s | %s | %d endpoint(s) | %d sensitive | %d unauth"
+            % (u, r.get("spec_version") or "?", r.get("title") or "-",
+               r.get("endpoints_total") or 0, r.get("sensitive_count") or 0,
+               r.get("unauth_total") or 0))
+        emit({"event": "api_spec", "module": "api", "url": u,
+              "format": r.get("format"),
+              "spec_version": r.get("spec_version"),
+              "title": r.get("title"), "base_url": r.get("base_url"),
+              "endpoints_total": r.get("endpoints_total"),
+              "sensitive_count": r.get("sensitive_count"),
+              "unauth_total": r.get("unauth_total"),
+              "unauth_sensitive_count": r.get("unauth_sensitive_count"),
+              "auth_schemes": r.get("auth_schemes") or []})
+        for f in (r.get("findings") or []):
+            sev = f.get("severity", "info")
+            log("  [%s] %-5s %-36s %s | %s" % (
+                "!" if sev in ("high", "medium", "low") else "+",
+                sev.upper(), f["type"], u, f.get("evidence", "")))
+            emit({"event": "finding", "module": "api", "url": u,
+                  "type": f["type"], "severity": sev,
+                  "evidence": f.get("evidence")})
+    if not specs:
+        log("  [-] no OpenAPI/Swagger spec found (%d URL(s) probed)" % len(probed))
+
+    data = load_previous(outdir)
+    data.setdefault("domain", host)
+    prev = {a["url"]: a for a in (data.get("api") or [])
+            if isinstance(a, dict) and a.get("url")}
+    for r in results:
+        prev[r["url"]] = r
+    hit_urls = {r["url"] for r in results}
+    for u in probed:
+        if u not in hit_urls:
+            prev.pop(u, None)
+    data["api"] = list(prev.values())
+    save_json(outdir, "api.json", data["api"])
+    rp = write_report(outdir, host, data)
+    all_f = [f for s in specs for f in (s.get("findings") or [])]
+    medhigh = sum(1 for f in all_f if f.get("severity") in ("high", "medium"))
+    sens = sum(s.get("sensitive_count") or 0 for s in specs)
+    unauth_sens = sum(s.get("unauth_sensitive_count") or 0 for s in specs)
+    summary_box("OPENAPI / SWAGGER CHECK COMPLETE", [
+        ("probed", len(probed)),
+        ("specs", len(specs), YELLOW if specs else ""),
+        ("sensitive", "%d (%d unauth)" % (sens, unauth_sens),
+         BRED if unauth_sens else (YELLOW if sens else GREEN)),
+        ("findings", "%d (%d med/high)" % (len(all_f), medhigh),
+         BRED if medhigh else (YELLOW if all_f else GREEN)),
+        ("report", rp),
+    ])
+    return data
+
+
 def cmd_params(args):
     domain = norm_host(args.domain) if args.domain else None
     if args.url:
@@ -3534,6 +4387,7 @@ def cmd_all(args):
         cmd_cors(ns)
         cmd_fuzz(ns)
         cmd_graphql(ns)
+        cmd_api(ns)
         d = load_previous(outdir)
         d["domain"] = norm_host(args.domain)
     rp = write_report(outdir, norm_host(args.domain), d)
@@ -3556,9 +4410,12 @@ def cmd_all(args):
         gql_hi = sum(1 for g in (d.get("graphql") or []) if isinstance(g, dict)
                      for f in (g.get("findings") or [])
                      if f.get("severity") in ("high", "medium"))
-        rows.append(("active hits", "fuzz %d | cors %d | takeover %d | graphql %d"
-                     % (fuzz_hi, cors_hi, take_hi, gql_hi),
-                     BRED if (fuzz_hi or cors_hi or take_hi or gql_hi) else GREEN))
+        api_hi = sum(1 for a in (d.get("api") or []) if isinstance(a, dict)
+                     for f in (a.get("findings") or [])
+                     if f.get("severity") in ("high", "medium"))
+        rows.append(("active hits", "fuzz %d | cors %d | takeover %d | graphql %d | api %d"
+                     % (fuzz_hi, cors_hi, take_hi, gql_hi, api_hi),
+                     BRED if (fuzz_hi or cors_hi or take_hi or gql_hi or api_hi) else GREEN))
     rows.append(("report", rp))
     summary_box("FULL PIPELINE COMPLETE", rows)
     return d
@@ -3720,6 +4577,22 @@ def collect_outdir_findings(outdir):
                             "graphql", f["type"], f.get("severity", "info"), u,
                             f.get("evidence", "")))
 
+    # api: OpenAPI / Swagger spec findings
+    p = os.path.join(outdir, "api.json")
+    if os.path.exists(p):
+        obj = _read_json_file(p)
+        present.add("api")
+        if isinstance(obj, list):
+            for row in obj:
+                if not isinstance(row, dict):
+                    continue
+                u = row.get("url") or ""
+                for f in (row.get("findings") or []):
+                    if isinstance(f, dict) and f.get("type"):
+                        records.append(_norm_record(
+                            "api", f["type"], f.get("severity", "info"), u,
+                            f.get("evidence", "")))
+
     # params: hidden-param discovery findings (accepted params + probes)
     p = os.path.join(outdir, "params.json")
     if os.path.exists(p):
@@ -3859,7 +4732,7 @@ def cmd_diff(args):
     if summary["modules_new_only"]:
         log("  [*] new module(s) without baseline: %s" % ", ".join(summary["modules_new_only"]))
     if not summary["modules_compared"]:
-        log("  [!] no comparable findings (run recon/urls/secrets/dirs/fuzz/cors/takeover/graphql/params first)")
+        log("  [!] no comparable findings (run recon/urls/secrets/dirs/fuzz/cors/takeover/graphql/api/params first)")
 
     for change, rows in (("new", diff["new_findings"]),
                          ("resolved", diff["resolved_findings"])):
@@ -3899,7 +4772,7 @@ def cmd_diff(args):
 # ------------------------------------------------------------- run history
 
 RUN_MODULE_FILES = ("hosts.json", "secrets.json", "dirs.json", "fuzz.json",
-                    "cors.json", "takeover.json", "graphql.json", "params.json")
+                    "cors.json", "takeover.json", "graphql.json", "api.json", "params.json")
 
 
 def _natural_key(name):
@@ -4177,16 +5050,18 @@ def cmd_history(args):
 
 # ------------------------------------------------------------------- watch
 
-WATCH_MODULES = ("recon", "urls", "secrets", "takeover", "cors", "fuzz", "graphql", "params")
-WATCH_URL_MODULES = ("cors", "fuzz", "graphql", "params")
+WATCH_MODULES = ("recon", "urls", "secrets", "takeover", "cors", "fuzz", "graphql", "api", "params")
+WATCH_URL_MODULES = ("cors", "fuzz", "graphql", "api", "params")
+WATCH_URL_DEFAULT = ("cors", "fuzz", "graphql", "params")
 
 
 def normalize_watch_modules(spec, url_mode, include_params=False):
     """Return (modules, error) for the watch command.
 
-    URL mode (`watch -u URL`) only allows URL-capable modules (cors/fuzz/graphql/params).
-    Domain mode defaults to the full pipeline (recon,urls,secrets,takeover,cors,fuzz,graphql),
-    plus params when include_params is set. Explicit `spec` is comma-separated module names.
+    URL mode (`watch -u URL`) only allows URL-capable modules (cors/fuzz/graphql/api/params)
+    and defaults to cors,fuzz,graphql,params. Domain mode defaults to the full pipeline
+    (recon,urls,secrets,takeover,cors,fuzz,graphql,api), plus params when include_params is set.
+    Explicit `spec` is comma-separated module names.
     """
     if spec:
         raw = [m.strip().lower() for m in str(spec).split(",") if m.strip()]
@@ -4204,8 +5079,8 @@ def normalize_watch_modules(spec, url_mode, include_params=False):
                     ", ".join(domain_only))
         return sel, None
     if url_mode:
-        return list(WATCH_URL_MODULES), None
-    base = ["recon", "urls", "secrets", "takeover", "cors", "fuzz", "graphql"]
+        return list(WATCH_URL_DEFAULT), None
+    base = ["recon", "urls", "secrets", "takeover", "cors", "fuzz", "graphql", "api"]
     if include_params:
         base.append("params")
     return base, None
@@ -4287,7 +5162,7 @@ def cmd_watch(args):
 
     cmds = {"recon": cmd_recon, "urls": cmd_urls, "secrets": cmd_secrets,
             "takeover": cmd_takeover, "cors": cmd_cors, "fuzz": cmd_fuzz,
-            "graphql": cmd_graphql, "params": cmd_params}
+            "graphql": cmd_graphql, "api": cmd_api, "params": cmd_params}
     cycles = []
     total_new = total_nhm = total_resolved = 0
     cyc = 0
@@ -4493,6 +5368,18 @@ FINDING_HINTS = (
     (r"^graphql-",
      "Validate manually against the live endpoint with an authorized account; capture "
      "request/response and assess data sensitivity."),
+    (r"^openapi-spec-exposed$",
+     "A public API spec is documentation, not live proof by itself; use it to map endpoints, "
+     "then verify sensitive operations manually with an authorized account."),
+    (r"^openapi-sensitive-unauth-endpoint$",
+     "No auth scheme is declared for this sensitive operation in the spec; confirm the live "
+     "endpoint actually accepts unauthenticated requests before reporting (read-only first)."),
+    (r"^openapi-sensitive-endpoint$",
+     "Sensitive operation declared with auth in the spec; verify role/ownership checks and "
+     "IDOR/BOLA on the live endpoint with an authorized account."),
+    (r"^openapi-",
+     "Validate the operation against the live API manually; the spec may be outdated, so capture "
+     "request/response and confirm auth and ownership checks."),
     (r"^secret$",
      "Verify whether the key/token is live (read-only call within scope), do not abuse it, and "
      "recommend rotation; redact the value in reports."),
@@ -5145,6 +6032,8 @@ examples:
   python bh.py takeover -d example.com
   python bh.py graphql  -u https://example.com/graphql
   python bh.py graphql  -d example.com --max-urls 12
+  python bh.py api      -u https://example.com/openapi.json
+  python bh.py api      -d example.com --max-urls 16
   python bh.py params   -u https://example.com/search --probe
   python bh.py params   -d example.com --max-urls 3 -w params.txt
   python bh.py diff     --old ./out_before --new ./out_after --fail-on-new
@@ -5171,7 +6060,7 @@ examples:
 
     def common(sp):
         sp.add_argument("-d", "--domain", help="target domain")
-        sp.add_argument("-u", "--url", help="single target URL (dirs/secrets/fuzz/cors/takeover/graphql/params)")
+        sp.add_argument("-u", "--url", help="single target URL (dirs/secrets/fuzz/cors/takeover/graphql/api/params)")
         sp.add_argument("-o", "--out", help="output directory")
         sp.add_argument("--proxy", help="http(s) proxy, e.g. http://127.0.0.1:8080")
         sp.add_argument("--timeout", type=int, default=None,
@@ -5240,6 +6129,11 @@ examples:
     sp.add_argument("--no-query-probe", action="store_true",
                     help="skip root query field probes after introspection")
 
+    sp = sub.add_parser("api", help="OpenAPI/Swagger spec discovery + sensitive endpoint extraction")
+    common(sp)
+    sp.add_argument("--max-urls", type=int, default=None,
+                    help="max candidate spec/UI URLs to probe (default 16)")
+
     sp = sub.add_parser("params", help="hidden query-parameter discovery (baseline vs random control)")
     common(sp)
     sp.add_argument("-w", "--wordlist", help="param-name wordlist (default builtin common names)")
@@ -5293,7 +6187,7 @@ examples:
     sp.add_argument("--interval", type=float, default=0.0,
                     help="seconds to wait between cycles (default 0)")
     sp.add_argument("--modules", metavar="LIST",
-                    help="comma list: recon,urls,secrets,takeover,cors,fuzz,graphql,params "
+                    help="comma list: recon,urls,secrets,takeover,cors,fuzz,graphql,api,params "
                          "(default domain: full pipeline; -u: cors,fuzz,graphql,params)")
     sp.add_argument("--params", action="store_true",
                     help="include hidden-param discovery in the default domain pipeline")
@@ -5348,7 +6242,7 @@ examples:
     sp.add_argument("--limit", type=int, default=5000)
     sp.add_argument("--max-js", type=int, default=150)
     sp.add_argument("--active", action="store_true",
-                    help="also run takeover + cors + fuzz + graphql after recon/urls/secrets")
+                    help="also run takeover + cors + fuzz + graphql + api after recon/urls/secrets")
     sp.add_argument("--max-urls", type=int, default=None,
                     help="max URLs for cors/fuzz when --active (default 10)")
     sp.add_argument("--max-params", type=int, default=None,
@@ -5405,7 +6299,10 @@ def main():
                      ("color", "auto"), ("json", False), ("quiet", False),
                      ("max_urls", 10), ("max_params", 8)):
         if hasattr(args, key) and getattr(args, key) is None:
-            setattr(args, key, val)
+            if key == "max_urls" and args.cmd == "api":
+                setattr(args, key, 16)
+            else:
+                setattr(args, key, val)
 
     QUIET = bool(getattr(args, "quiet", False))
     JSON_MODE = bool(getattr(args, "json", False))
@@ -5416,7 +6313,7 @@ def main():
                                          getattr(args, "user_agent", None))
 
     if args.cmd in ("recon", "urls", "secrets", "all", "fuzz", "cors", "takeover",
-                    "graphql", "params", "watch") \
+                    "graphql", "api", "params", "watch") \
             and not args.domain and not args.url:
         p.error("--domain or --url required")
     if args.cmd == "history" and not (getattr(args, "runs", None) or getattr(args, "root", None)):
@@ -5459,7 +6356,7 @@ def main():
     try:
         result = {"recon": cmd_recon, "urls": cmd_urls, "secrets": cmd_secrets,
                   "dirs": cmd_dirs, "fuzz": cmd_fuzz, "cors": cmd_cors,
-                  "takeover": cmd_takeover, "graphql": cmd_graphql,
+                  "takeover": cmd_takeover, "graphql": cmd_graphql, "api": cmd_api,
                   "params": cmd_params, "diff": cmd_diff, "history": cmd_history,
                   "watch": cmd_watch, "export": cmd_export, "all": cmd_all}[args.cmd](args)
     except KeyboardInterrupt:

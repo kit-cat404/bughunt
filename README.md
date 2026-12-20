@@ -9,7 +9,7 @@
 passive subdomain enum → DNS resolve → live probe → tech fingerprint
       → security header audit → URL harvest (archive + live HTML)
       → parameter/file triage → JS secret hunt
-      → param fuzz / hidden params / CORS / takeover / GraphQL
+      → param fuzz / hidden params / CORS / takeover / GraphQL / OpenAPI
       → report → diff vs baseline → multi-run history → scheduled watch
       → export (HTML/PDF report, checklist.md, findings.csv)
 ```
@@ -55,6 +55,12 @@ What it does differently:
   GET query execution, array batching, introspection (POST with GET fallback) and safe
   no-required-arg root-query probes. Never sends mutations. Full schema saved to
   `graphql_schemas.json`; suspicious mutation names surfaced in the report.
+- **OpenAPI / Swagger discovery** — `bh.py api -u URL` / `-d DOMAIN` probes common spec paths
+  (`/openapi.json`, `/swagger.json`, `/v3/api-docs`, `/v2/api-docs`, `/api-docs`, `.yaml`
+  variants…) and API-docs UI pages (Swagger UI, ReDoc, Rapidoc, Scalar), follows spec URLs
+  referenced by those pages, parses JSON or YAML specs, extracts endpoints, parameters and auth
+  schemes, and flags sensitive-looking operations (`admin`, `internal`, `token`, `export`…) with
+  no declared auth. Only GET requests to spec/docs pages — API operations are never called.
 - **Retest diff mode** — `bh.py diff --old <prev> --new <cur>` compares two output directories
   and highlights **new** and **resolved** findings/modules, writes `diff.md` + `diff.json`, and
   `--fail-on-new` exits 2 when new medium/high/critical findings appear (CI-friendly).
@@ -109,13 +115,14 @@ python bh.py recon -d target.com
 | `cors`    | CORS check: arbitrary-origin reflection, `null` origin, wildcard, credentialed preflight |
 | `takeover`| Subdomain takeover: DoH CNAME chain + provider fingerprint + dangling-DNS detection |
 | `graphql` | GraphQL endpoint discovery + `{__typename}` confirm + IDE/suggestions/batch/GET probes + introspection + safe root-query probes (no mutations) |
+| `api`     | OpenAPI/Swagger spec discovery (JSON/YAML) + API-docs UI refs + endpoint/param/auth extraction + sensitive-operation findings |
 | `params`  | Hidden query-parameter discovery: baseline ×2 vs random-param controls, builtin/`-w` names, raw-XSS follow-up, `--probe` full probes on accepted params |
 | `diff`    | Retest mode: compare two output dirs, list new/resolved findings, write `diff.md` + `diff.json`; `--fail-on-new` exits 2 |
 | `history` | Multi-run timeline from run dirs (`--runs` or `--root`): new/resolved per run, open findings with first-seen/age, `history.md` + `history.json` |
 | `watch`   | Monitor cycles into `ROOT/run-<timestamp>`: full/selected modules per cycle, diff vs accumulated state, auto history, `--fail-on-new` exits 2 |
 | `export`  | Export a run dir to self-contained `report.html`, native `report.pdf`, `checklist.md`, formula-safe `findings.csv`, `export.json` (filters, hints, finding IDs) |
 | `config`  | Show resolved config/profile (secrets redacted), print path, or write an example `--init` |
-| `all`     | `recon` + `urls` + `secrets` in one pass; add `--active` to chain `takeover` + `cors` + `fuzz` + `graphql` |
+| `all`     | `recon` + `urls` + `secrets` in one pass; add `--active` to chain `takeover` + `cors` + `fuzz` + `graphql` + `api` |
 
 ## Usage
 
@@ -169,6 +176,12 @@ python bh.py params -u https://target.com/search --probe --max-fuzz 8
 python bh.py params -d target.com --max-urls 3 -w params.txt --max-words 120
 python bh.py params -u https://target.com/api/items --json --quiet | jq -c 'select(.event=="param")'
 
+# 10d. OpenAPI / Swagger spec discovery
+python bh.py api -u https://target.com/openapi.json
+python bh.py api -u https://target.com/swagger-ui.html
+python bh.py api -d target.com --max-urls 16
+python bh.py api -u https://target.com/v3/api-docs --json --quiet | jq -c 'select(.event=="api_spec")'
+
 # 11. NDJSON for jq / CI (logs stay on stderr)
 python bh.py fuzz -d target.com --json --quiet | jq -c 'select(.severity=="high")'
 
@@ -178,7 +191,7 @@ python bh.py cors  -u https://target.com/api/me -b "session=$SESSION"
 python bh.py dirs  -u https://target.com -H "Authorization: Bearer $TOKEN" \
   -H "X-Custom: value" --user-agent "MyAgent/1.0"
 
-# 13. One-shot pipeline including active checks (heavier: fuzz + cors + takeover + graphql)
+# 13. One-shot pipeline including active checks (heavier: fuzz + cors + takeover + graphql + api)
 python bh.py all -d target.com --active --max-urls 15 --max-params 8
 
 # 13b. Opt-in POST body fuzzing (explicitly targets one endpoint with -u)
@@ -196,7 +209,7 @@ python bh.py fuzz -d target.com --config ./my.json --profile authorized
 python bh.py all -d target.com -o ./out_before
 python bh.py all -d target.com -o ./out_after
 python bh.py diff --old ./out_before --new ./out_after
-python bh.py diff --old ./out_before --new ./out_after --only fuzz,cors,graphql --fail-on-new
+python bh.py diff --old ./out_before --new ./out_after --only fuzz,cors,graphql,api --fail-on-new
 python bh.py diff --old ./out_before --new ./out_after --json --quiet | jq -c 'select(.change=="new")'
 
 # 13e. Multi-run history / trend (dirs in chronological order)
@@ -208,15 +221,15 @@ python bh.py history --root ./bh_runs --only fuzz,params,graphql
 # 13f. Continuous monitoring / scheduled regression cycles
 python bh.py watch -d target.com --root ./bh_runs                 # one full cycle
 python bh.py watch -d target.com --root ./bh_runs --params        # full cycle + hidden params
-python bh.py watch -d target.com --root ./bh_runs --modules takeover,cors,fuzz,graphql,params
+python bh.py watch -d target.com --root ./bh_runs --modules takeover,cors,fuzz,graphql,api,params
 python bh.py watch -d target.com --root ./bh_runs --iterations 6 --interval 3600
-python bh.py watch -u https://target.com/api/me --root ./bh_runs --modules params,fuzz,cors,graphql
+python bh.py watch -u https://target.com/api/me --root ./bh_runs --modules params,fuzz,cors,graphql,api
 python bh.py watch -d target.com --root ./bh_runs --fail-on-new   # exit 2 on new med/high
 
 # 13g. Export a run dir to HTML/PDF/checklist/CSV
 python bh.py export --dir ./bh_out/target.com
 python bh.py export -d target.com --min-severity medium --format html,pdf
-python bh.py export --dir ./bh_runs/run-20261220-060000 --only fuzz,cors,graphql --title "Retest report"
+python bh.py export --dir ./bh_runs/run-20261220-060000 --only fuzz,cors,graphql,api --title "Retest report"
 python bh.py export --dir ./bh_out/target.com --format csv --json --quiet | jq -c 'select(.event=="export_summary")'
 
 # 14. Through Burp / mitmproxy
@@ -335,6 +348,61 @@ Finding types: `graphql-endpoint` (info), `graphql-ide-exposed` (low),
 `graphql-mutations-exposed` (low when unauthenticated), `graphql-query-unauthenticated` (info),
 `graphql-verbose-errors` (info).
 
+## OpenAPI / Swagger discovery (`api`)
+
+```bash
+python bh.py api -u https://target.com/openapi.json
+python bh.py api -u https://target.com/swagger-ui.html
+python bh.py api -d target.com --max-urls 16
+python bh.py api -u https://target.com/v3/api-docs -H "Authorization: Bearer $TOKEN"
+```
+
+- **Candidates** (`-d`): cached `urls.json` entries that look like API specs (`openapi`, `swagger`,
+  `api-docs`, `api-spec`, `/spec.json`, `/docs.yaml`…) first, then common spec/doc paths
+  (`/openapi.json`, `/swagger.json`, `/v3/api-docs`, `/v2/api-docs`, `/api-docs`,
+  `/swagger/v1/swagger.json`, `/api/openapi.json`, `/api/swagger.json`, `/openapi.yaml`,
+  `/swagger-ui.html`, `/swagger-ui/`, `/swagger-ui/index.html`, `/docs`, `/redoc`,
+  `/api/v1/openapi.json`, `/api-docs/swagger.json`) round-robin across `https://domain`,
+  `https://www.domain` and live-discovered host bases (up to 7 bases; capped by `--max-urls`,
+  default 16). Static assets (`.js`, `.css`, images, fonts…) are skipped. `-u URL` probes the
+  given URL first; if it is not spec-like (e.g. a docs UI page or app root), the common paths on
+  its origin are tried next.
+- **Detection** — JSON specs (`openapi` 3.x / `swagger` 2.x with a `paths` object), YAML specs
+  parsed by a small built-in YAML reader (indentation-based maps/sequences, flow lists/maps,
+  quoted scalars, comments, block scalars), and HTML API-docs UIs (Swagger UI, ReDoc, Rapidoc,
+  OpenAPI Explorer, Scalar). Spec URLs referenced by a UI page (`url:`, `spec-url`,
+  `configUrl`, `href/src`, quoted `.json`/`.yaml` paths) are queued ahead of remaining
+  candidates (relative refs resolved, assets and `data:`/`javascript:` skipped) and still count
+  against `--max-urls`.
+- **Extraction** — per spec: title, spec version, resolved base URL (OpenAPI 3 `servers[]` with
+  `variables` defaults, or Swagger 2 `host`/`basePath`/`schemes`, falling back to the spec
+  origin), declared auth scheme names (`components.securitySchemes` / `securityDefinitions`),
+  and every operation (`get/put/post/delete/options/head/patch/trace`) with `operationId`,
+  summary, `deprecated`, effective auth (operation-level `security` overrides global;
+  `security: []` means no auth declared) and merged path+operation parameters (name, `in`,
+  `required`, type). Stored endpoints are capped at 500 per spec and parameters at 15 per
+  operation.
+- **Sensitive operations** — path / operationId / summary matching keywords such as `admin`,
+  `internal`, `debug`, `export`, `backup`, `dump`, `secret`, `token`, `password`, `reset`,
+  `transfer`, `impersonat`, `role`, `billing`, `payment`, `invoice`, `webhook`, `credential`,
+  `privilege`, `permission`, `api_key`, `delete`, `disable`, `grant`, `revoke`, `private`,
+  `config`.
+- **Finding types** — `openapi-spec-exposed` (low, always, with version/title/counts/auth
+  schemes), `openapi-sensitive-unauth-endpoint` (medium, sensitive operation with no auth
+  declared), `openapi-sensitive-endpoint` (info, sensitive operation with auth declared).
+  Endpoint findings are sorted unauthenticated first, then path/method, capped at 25 per spec
+  (spec finding included).
+- **Output** — `api.json` holds one record per spec/UI page keyed by URL; re-runs into the same
+  `-o` merge by URL and drop records for probed URLs that no longer return a spec. `report.md`
+  gets an OpenAPI / Swagger section (spec table, findings table, sensitive operations table),
+  and NDJSON emits `event: "api_spec"` per spec with version/title/base/counts/auth schemes plus
+  `event: "finding"` per finding. `export`, `diff`, `history` and `watch` all understand the
+  `api` module (`api.json`).
+- **Read-only** — only GET requests to spec/docs URLs; operations listed in the spec are
+  **never** called. The spec is documentation, not live proof — verify auth and ownership on the
+  live API manually with an authorized account.
+- `api` defaults `--max-urls` to 16; config `max_urls` or an explicit `--max-urls` overrides it.
+
 ## Retest / diff mode
 
 ```bash
@@ -347,7 +415,7 @@ python bh.py diff --old ./out_before --new ./out_after
 `diff` reads the module JSON files from both directories (`hosts.json` → live hosts,
 `secrets.json` → secrets with a value digest so key rotation registers as new, `dirs.json` →
 paths with status, `fuzz.json` → fuzz findings + reflected host headers, `cors.json`,
-`takeover.json` → confirmed/dangling/potential, `graphql.json`, `params.json`) and compares
+`takeover.json` → confirmed/dangling/potential, `graphql.json`, `api.json`, `params.json`) and compares
 by stable keys, so wording/token changes in evidence don't create false "new" findings.
 
 - Outputs `diff.md` and `diff.json` into `-o DIR` (default `<new>/diff`).
@@ -412,7 +480,7 @@ across them.
 - **Run selection** — `--runs DIR [DIR...]` uses the directories in the order given. `--root DIR`
   takes every immediate subdirectory containing a known module JSON file (`hosts.json`,
   `secrets.json`, `dirs.json`, `fuzz.json`, `cors.json`, `takeover.json`, `graphql.json`,
-  `params.json`), sorted naturally (`run2` before `run10`); if the root itself is a run dir it is
+  `api.json`, `params.json`), sorted naturally (`run2` before `run10`); if the root itself is a run dir it is
   used directly.
 - **Per-module state** — each module is compared against its latest known state, so a module
   that was skipped in an intermediate run is carried over (listed under `skipped_modules`) and is
@@ -431,17 +499,17 @@ across them.
 ## Continuous monitoring (`watch`)
 
 ```bash
-# one full cycle (recon → urls → secrets → takeover → cors → fuzz → graphql)
+# one full cycle (recon → urls → secrets → takeover → cors → fuzz → graphql → api)
 python bh.py watch -d target.com --root ./bh_runs
 
 # include hidden-param discovery, then monitor hourly for 6 cycles
 python bh.py watch -d target.com --root ./bh_runs --params --iterations 6 --interval 3600
 
 # active-only cycle on cached runs (fast; needs a previous run or --seed)
-python bh.py watch -d target.com --root ./bh_runs --modules takeover,cors,fuzz,graphql,params
+python bh.py watch -d target.com --root ./bh_runs --modules takeover,cors,fuzz,graphql,api,params
 
-# monitor one endpoint (URL mode: cors,fuzz,graphql,params)
-python bh.py watch -u https://target.com/api/me --root ./bh_runs --modules params,fuzz,cors
+# monitor one endpoint (URL mode: cors,fuzz,graphql,api,params)
+python bh.py watch -u https://target.com/api/me --root ./bh_runs --modules params,fuzz,cors,api
 
 # CI / cron: exit 2 when a new medium/high/critical finding appears
 python bh.py watch -d target.com --root ./bh_runs --fail-on-new --color never
@@ -451,10 +519,11 @@ python bh.py watch -d target.com --root ./bh_runs --fail-on-new --color never
 
 - **Cycles** — each cycle writes `ROOT/run-<timestamp>/` and runs the selected modules into it.
   `--iterations N` (default 1, `0` = until Ctrl+C) and `--interval SECONDS` control the loop.
-- **Module selection** — `--modules recon,urls,secrets,takeover,cors,fuzz,graphql,params`
+- **Module selection** — `--modules recon,urls,secrets,takeover,cors,fuzz,graphql,api,params`
   (canonical order is always used). Defaults: domain mode = full pipeline without `params`
-  (add `--params`), URL mode (`-u`) = `cors,fuzz,graphql,params`. Domain-only modules
-  (`recon`, `urls`, `secrets`, `takeover`) are rejected with `-u`.
+  (add `--params`), i.e. `recon,urls,secrets,takeover,cors,fuzz,graphql,api`; URL mode (`-u`)
+  = `cors,fuzz,graphql,params` (`api` is URL-capable and allowed when selected explicitly).
+  Domain-only modules (`recon`, `urls`, `secrets`, `takeover`) are rejected with `-u`.
 - **Cache seeding** — when a cycle skips `recon`/`urls`, `hosts.json`/`urls.json` are copied from
   `--seed DIR` or the newest previous run dir that has them, so active-only cycles work across
   invocations. The seeded files also stay inside the cycle dir, so the next cycle can seed again.
@@ -562,7 +631,7 @@ box at the end of every command.
 
 ```
   ────────────────────────────────────────────────────────────────
-  ◆ bh.py v1.8  · Bug Hunter Lite  · zero-dep recon
+  ◆ bh.py v1.9  · Bug Hunter Lite  · zero-dep recon
   ────────────────────────────────────────────────────────────────
 
   ╭────────────────────────────────────────────────────────────────╮
@@ -605,6 +674,7 @@ bh_out/<domain>/
 ├── takeover.json  # per-host CNAME chain, provider, verdict, evidence
 ├── graphql.json   # per-endpoint GraphQL probe results + findings
 ├── graphql_schemas.json  # raw introspection schemas when enabled
+├── api.json       # per-URL OpenAPI/Swagger specs: endpoints, auth schemes, sensitive ops, findings
 ├── params.json    # per-URL hidden-param discovery: baseline/control, accepted params, findings
 └── report.md      # cumulative report
 ```
@@ -619,8 +689,9 @@ to `-o DIR` (default `<source>/export/`).
 `report.md` contains: summary table, live hosts table, missing security headers, resolving-
 but-dead hosts, parameterized URLs, sensitive files, JS secrets/endpoints, directory brute
 results (with redirect targets), parameter fuzzing, host-header injection, CORS
-misconfiguration, takeover candidates, GraphQL endpoints/findings, hidden parameter discovery
-(accepted params + follow-up findings), and a next-steps checklist.
+misconfiguration, takeover candidates, GraphQL endpoints/findings, OpenAPI/Swagger specs
+(sensitive operations + declared auth), hidden parameter discovery (accepted params +
+follow-up findings), and a next-steps checklist.
 
 ## How detection works
 
@@ -707,6 +778,17 @@ pattern are listed for review. Root query fields without required arguments are 
 minimal read-only selections (bounded by `--max-probes`, only when no custom auth headers are
 set). Mutations are never executed. Raw schema is saved to `graphql_schemas.json`.
 
+**OpenAPI / Swagger** (`api`) — sends GET requests only to candidate spec/doc URLs: JSON specs
+(`openapi`/`swagger` + `paths`), YAML specs (small indentation-based reader) and HTML API-docs
+pages (Swagger UI / ReDoc / Rapidoc / Scalar; referenced spec URLs are extracted and tried
+first). For each spec it resolves the base URL (OpenAPI 3 `servers` with variable defaults,
+Swagger 2 `host`/`basePath`/`schemes`, else spec origin), collects declared auth scheme names
+and every operation with its effective auth (`security: []` overrides global to "no auth
+declared") and merged parameters, then flags sensitive-looking operations matching keywords
+(`admin`, `internal`, `token`, `password`, `export`, `delete`, `grant`…). Sensitive ops with no
+declared auth become medium findings; declared-auth ones become info. Stored endpoints are
+capped at 500/spec, findings at 25/spec, params at 15/op. API operations are never called.
+
 **Diff** (`diff`) — loads module files from the baseline and current directories, normalizes
 each finding to a stable key (module, type, URL, param, location, plus status/digest where it
 matters: dirs status, secret value hash, host name), and compares. Modules absent from the new
@@ -737,7 +819,7 @@ dirs. No extra requests beyond the selected modules' normal behavior.
 
 **Export** (`export`) — collects the same normalized findings as `diff`/`history` from a local
 run directory (no network requests), deduplicates by key, clamps severities, sorts by severity
-and assigns `F-NNN` IDs. Each item gets a verification hint matched from its type (26 specific
+and assigns `F-NNN` IDs. Each item gets a verification hint matched from its type (30 specific
 patterns plus a generic fallback) and a fixed 5-step checklist. The HTML report is generated
 from escaped strings with inline CSS/JS only; the PDF is assembled directly (PDF 1.4 objects,
 Helvetica/Bold/Courier base-14 fonts, simple word wrapping using the standard AFM widths, xref
@@ -762,7 +844,7 @@ table and trailer); CSV cells are passed through formula-injection neutralizatio
   credentialed cross-origin read to be high impact.
 - `takeover` only checks CNAME-based candidates; NS/MX delegation and wildcard DNS
   takeovers are out of scope.
-- `--active` on `all` chains `takeover` → `cors` → `fuzz` → `graphql` after
+- `--active` on `all` chains `takeover` → `cors` → `fuzz` → `graphql` → `api` after
   `recon`/`urls`/`secrets`; it sends active probes, so use it only on assets inside your
   written scope. `params` is intentionally not part of `all --active` — run it separately on
   URLs worth the extra requests.
@@ -771,6 +853,13 @@ table and trailer); CSV cells are passed through formula-injection neutralizatio
   probes up to `--max-urls` candidates (default 10) — keep `--delay` sane on production targets.
 - `graphql-introspection-enabled` is informational by itself; `graphql-mutations-exposed` only
   proves the names are visible without auth headers, not that they can be executed.
+- `api` findings come from the exposed spec, which may be stale or describe another environment:
+  `openapi-spec-exposed` is always low/informational, and `openapi-sensitive-unauth-endpoint`
+  only means "no auth scheme is declared in the spec" — confirm the live endpoint actually
+  accepts unauthenticated requests before reporting. The YAML reader is a conservative subset
+  (no anchors/aliases or schema resolution); endpoints are capped at 500 per spec and findings
+  at 25. Specs loaded at runtime from a separate config JS may not be discovered from a docs UI
+  page — pass the spec URL directly with `-u`.
 - `diff` compares only the files present in both output directories; modules missing in the
   new run are ignored rather than marked fixed. Evidence wording changes don't count as new
   findings (keys are structural), except secret values whose digest changed (rotation).
@@ -821,6 +910,7 @@ table and trailer); CSV cells are passed through formula-injection neutralizatio
 - [x] Multi-run trend tracking / history — v1.6
 - [x] Continuous `watch` monitor + scheduled regression workflow — v1.7
 - [x] Report export (self-contained HTML, native PDF, checklist.md, formula-safe CSV) + per-finding hints — v1.8
+- [x] OpenAPI/Swagger spec discovery + sensitive endpoint extraction (`api`) — v1.9
 
 ## Legal
 

@@ -35,6 +35,7 @@ jobs:
           python bh.py cors -h
           python bh.py takeover -h
           python bh.py graphql -h
+          python bh.py api -h
           python bh.py params -h
           python bh.py diff -h
           python bh.py history -h
@@ -291,9 +292,9 @@ jobs:
 
           # v1.7: watch module selection + cycle args
           wm, werr = bh.normalize_watch_modules(None, False, False)
-          assert werr is None and wm == ["recon", "urls", "secrets", "takeover", "cors", "fuzz", "graphql"], wm
+          assert werr is None and wm == ["recon", "urls", "secrets", "takeover", "cors", "fuzz", "graphql", "api"], wm
           wm, werr = bh.normalize_watch_modules(None, False, True)
-          assert wm[-1] == "params" and len(wm) == 8, wm
+          assert wm[-2:] == ["api", "params"] and len(wm) == 9, wm
           wm, werr = bh.normalize_watch_modules(None, True, False)
           assert wm == ["cors", "fuzz", "graphql", "params"], wm
           wm, werr = bh.normalize_watch_modules("params, fuzz,cors", True, False)
@@ -422,6 +423,232 @@ jobs:
               assert _ea.min_severity == "high" and _ea.format == "html,md" and _ea.title == "T"
               _eb = bh.build_parser().parse_args(["export", "--dir", "out", "--only", "fuzz,cors"])
               assert _eb.dir == "out" and _eb.url is None
+
+          # v1.9: OpenAPI / Swagger helpers (base url, spec parsing, refs, candidates, integration)
+          assert bh._openapi_base_url({"openapi": "3.0.3", "servers": [{"url": "https://api.example.com/v1"}]},
+                                      "https://example.com/openapi.json") == "https://api.example.com/v1"
+          assert bh._openapi_base_url({"openapi": "3.0.3", "servers": [{"url": "/api/v2"}]},
+                                      "https://example.com/spec/openapi.json") == "https://example.com/api/v2"
+          assert bh._openapi_base_url({"openapi": "3.0.0", "servers": [{
+                                          "url": "https://{env}.example.com:{port}/v1",
+                                          "variables": {"env": {"default": "api"}, "port": {"default": "8443"}}}]},
+                                      "https://example.com/openapi.json") == "https://api.example.com:8443/v1"
+          assert bh._openapi_base_url({"openapi": "3.0.0"},
+                                      "https://example.com/docs/openapi.json") == "https://example.com"
+          assert bh._openapi_base_url({"swagger": "2.0", "host": "petstore.swagger.io", "basePath": "/v2/",
+                                       "schemes": ["https", "http"]},
+                                      "https://example.com/swagger.json") == "https://petstore.swagger.io/v2"
+          assert bh._openapi_base_url({"swagger": "2.0", "basePath": "/api"},
+                                      "https://example.com/swagger.json") == "https://example.com/api"
+
+          spec_obj = {
+              "openapi": "3.0.3", "info": {"title": "Demo API"},
+              "servers": [{"url": "https://api.example.com/v1"}],
+              "security": [{"bearerAuth": []}],
+              "components": {"securitySchemes": {"bearerAuth": {"type": "http"},
+                                                 "apiKeyAuth": {"type": "apiKey"}}},
+              "paths": {
+                  "/admin/users/{id}": {
+                      "parameters": [{"name": "id", "in": "path", "required": True,
+                                      "schema": {"type": "string"}}],
+                      "get": {"operationId": "getUser", "summary": "Get admin user", "security": [],
+                              "parameters": [
+                                  {"name": "id", "in": "path", "required": True,
+                                   "schema": {"type": "integer"}},
+                                  {"name": "verbose", "in": "query", "schema": {"type": "boolean"}}]},
+                  },
+                  "/admin/delete-user": {"post": {"operationId": "deleteUser"}},
+                  "/health": {"get": {"operationId": "health", "summary": "Health", "security": []}},
+              },
+          }
+          orec = bh._openapi_obj_to_record(spec_obj, "https://example.com/openapi.json")
+          assert orec["is_spec"] and orec["spec_version"] == "3.0.3" and orec["title"] == "Demo API"
+          assert orec["base_url"] == "https://api.example.com/v1"
+          assert orec["auth_schemes"] == ["apiKeyAuth", "bearerAuth"], orec["auth_schemes"]
+          assert (orec["endpoints_total"], orec["sensitive_count"], orec["unauth_total"],
+                  orec["unauth_sensitive_count"]) == (3, 2, 2, 1), orec
+          assert [f["type"] for f in orec["findings"]] == [
+              "openapi-spec-exposed", "openapi-sensitive-unauth-endpoint",
+              "openapi-sensitive-endpoint"], orec["findings"]
+          assert [f["severity"] for f in orec["findings"]] == ["low", "medium", "info"]
+          ops = {(e["method"], e["path"]): e for e in orec["endpoints"]}
+          adm = ops[("GET", "/admin/users/{id}")]
+          assert adm["auth"] is False and adm["sensitive"] is True
+          pm = {p["name"]: p for p in adm["parameters"]}
+          assert pm["id"]["type"] == "integer" and pm["verbose"]["type"] == "boolean" and pm["id"]["required"]
+          assert ops[("POST", "/admin/delete-user")]["auth"] is True  # global security inherited
+          assert ops[("GET", "/health")]["auth"] is False and ops[("GET", "/health")]["sensitive"] is False
+          assert bh._openapi_obj_to_record({"hello": "world"}, "https://x/o.json") is None
+          assert bh._openapi_obj_to_record({"openapi": "3.0.0", "paths": []}, "https://x/o.json") is None
+
+          sw2 = {"swagger": "2.0", "host": "petstore.example.test", "basePath": "/v2", "schemes": ["https"],
+                 "securityDefinitions": {"api_key": {"type": "apiKey"}}, "security": [{"api_key": []}],
+                 "paths": {"/admin/reset-password": {
+                               "post": {"operationId": "resetPassword", "security": [],
+                                        "parameters": [{"name": "user", "in": "query", "type": "string"}]}},
+                           "/pet/{petId}": {
+                               "get": {"operationId": "getPetById",
+                                       "parameters": [{"name": "petId", "in": "path", "type": "integer"}]}}}}
+          srec = bh._openapi_obj_to_record(sw2, "https://example.com/v2/api-docs")
+          assert srec["spec_version"] == "2.0" and srec["base_url"] == "https://petstore.example.test/v2"
+          assert srec["auth_schemes"] == ["api_key"] and srec["sensitive_count"] == 1
+          assert srec["unauth_sensitive_count"] == 1 and srec["endpoints"][0]["auth"] is False
+          assert [f["type"] for f in srec["findings"]] == ["openapi-spec-exposed",
+                                                           "openapi-sensitive-unauth-endpoint"]
+
+          big = {"openapi": "3.0.0", "paths": {}}
+          for i in range(480):
+              big["paths"]["/items/%d" % i] = {"get": {"operationId": "getItem%d" % i}}
+          for i in range(40):
+              big["paths"]["/admin/op%d" % i] = {"post": {
+                  "operationId": "deleteItem%d" % i,
+                  "parameters": [{"name": "p%d" % j, "in": "query"} for j in range(20)]}}
+          brec = bh._openapi_obj_to_record(big, "https://x.test/openapi.json")
+          assert brec["endpoints_total"] == 520 and len(brec["endpoints"]) == 500 and brec["endpoints_truncated"]
+          assert len(brec["findings"]) == 25 and brec["findings"][0]["type"] == "openapi-spec-exposed"
+          assert brec["sensitive_count"] == 40 and len(brec["endpoints"][480]["parameters"]) == 15
+
+          yaml_text = chr(10).join([
+              "openapi: 3.0.3",
+              "info:",
+              '  title: "Demo API"',
+              "servers:",
+              '  - url: "https://{env}.api.example.com/v1"',
+              "    variables:",
+              "      env:",
+              "        default: prod",
+              "security:",
+              "  - bearerAuth: []",
+              "components:",
+              "  securitySchemes:",
+              "    bearerAuth:",
+              "      type: http",
+              "paths:",
+              "  /admin/users:",
+              "    get:",
+              "      operationId: listAdminUsers",
+              "      security: []",
+              "      parameters:",
+              "        - name: limit",
+              "          in: query",
+              "          required: false",
+              "          schema:",
+              "            type: integer",
+              "  /orders/{id}:",
+              "    delete:",
+              "      operationId: deleteOrder",
+              "    get:",
+              "      operationId: getOrder",
+              "      security: []",
+              "",
+          ])
+          ydoc = bh._openapi_parse_yaml(yaml_text)
+          assert isinstance(ydoc, dict) and ydoc["openapi"] == "3.0.3"
+          assert ydoc["info"]["title"] == "Demo API"
+          assert ydoc["servers"][0]["variables"]["env"]["default"] == "prod"
+          assert ydoc["security"] == [{"bearerAuth": []}]
+          yrec = bh._openapi_obj_to_record(ydoc, "https://example.com/openapi.yaml")
+          assert yrec["base_url"] == "https://prod.api.example.com/v1"
+          assert (yrec["endpoints_total"], yrec["sensitive_count"],
+                  yrec["unauth_sensitive_count"]) == (3, 2, 1), yrec
+          yops = {(e["method"], e["path"]): e for e in yrec["endpoints"]}
+          assert yops[("GET", "/admin/users")]["auth"] is False
+          assert yops[("DELETE", "/orders/{id}")]["auth"] is True
+          assert yops[("GET", "/admin/users")]["parameters"][0]["name"] == "limit"
+          assert bh._openapi_parse_yaml("foo: bar" + chr(10)) is None
+
+          refs = bh._openapi_extract_refs(
+              '<html><body><redoc spec-url="https://docs.example.com/openapi.yaml"></redoc>'
+              '<script>SwaggerUIBundle({url: "/v2/api-docs"})</script>'
+              '<link rel="stylesheet" href="/swagger-ui.css">'
+              '<script src="/swagger-ui-bundle.js"></script>'
+              '</body></html>', "https://app.example.com/swagger-ui.html")
+          assert refs == ["https://docs.example.com/openapi.yaml",
+                          "https://app.example.com/v2/api-docs"], refs
+          assert bh._openapi_extract_refs("<html>none</html>", "https://x.test/") == []
+
+          cands = bh.openapi_candidates(url="https://x.test/openapi.json", max_urls=16)
+          assert cands == ["https://x.test/openapi.json"], cands
+          cands = bh.openapi_candidates(url="https://x.test/", max_urls=4)
+          assert cands[0] == "https://x.test/" and cands[1] == "https://x.test/openapi.json" and len(cands) == 4, cands
+          cands = bh.openapi_candidates(url="https://x.test/swagger-ui.html", max_urls=3)
+          assert cands[0] == "https://x.test/swagger-ui.html" and cands[1] == "https://x.test/openapi.json", cands
+
+          def _wj9(d, n, o):
+              with open(_os.path.join(d, n), "w", encoding="utf-8") as f:
+                  _json.dump(o, f)
+
+          _orig_ld = bh.live_discover
+          bh.live_discover = lambda domain, timeout=12, max_pages=5: (set(), {})
+          try:
+              with _tempfile.TemporaryDirectory() as td:
+                  _wj9(td, "urls.json", {"urls": [
+                      "https://api.x.test/swagger.json", "https://x.test/app.js?swagger=1",
+                      "https://x.test/manifest.json", "https://x.test/swagger-ui/swagger-ui-bundle.js"],
+                      "param_urls": [], "kw_urls": [], "file_urls": []})
+                  cc = bh.openapi_candidates(domain="x.test", outdir=td, timeout=1, max_urls=5)
+                  assert cc == ["https://api.x.test/swagger.json", "https://x.test/openapi.json",
+                                "https://www.x.test/openapi.json", "https://x.test/swagger.json",
+                                "https://www.x.test/swagger.json"], cc
+          finally:
+              bh.live_discover = _orig_ld
+          assert bh.openapi_candidates(domain=None, url=None) == []
+
+          with _tempfile.TemporaryDirectory() as td:
+              api_dir = _os.path.join(td, "api_out")
+              _os.makedirs(api_dir)
+              spec_full = dict(orec, url="https://example.com/openapi.json", status=200)
+              fnd = [dict(f, url="https://example.com/openapi.json") for f in orec["findings"]]
+              spec_full["findings"] = fnd
+              _wj9(api_dir, "api.json", [spec_full])
+              arecs, amods = bh.collect_outdir_findings(api_dir)
+              assert amods == {"api"} and len(arecs) == 3, (amods, arecs)
+              assert {r["module"] for r in arecs} == {"api"}
+              assert [r["type"] for r in arecs] == ["openapi-spec-exposed",
+                                                    "openapi-sensitive-unauth-endpoint",
+                                                    "openapi-sensitive-endpoint"], arecs
+              ex9 = bh.build_export_items(api_dir, only="api", min_severity="medium")
+              assert ex9["summary"]["total"] == 1
+              assert ex9["items"][0]["type"] == "openapi-sensitive-unauth-endpoint"
+              assert "No auth scheme is declared" in ex9["items"][0]["hint"]
+              for _t in ("openapi-spec-exposed", "openapi-sensitive-unauth-endpoint",
+                         "openapi-sensitive-endpoint", "openapi-future"):
+                  assert bh.finding_hint(_t) != bh.EXPORT_FALLBACK_HINT, _t
+              rp9 = bh.write_report(api_dir, "example.com", {"api": [spec_full]})
+              rt9 = open(rp9, encoding="utf-8").read()
+              assert "## OpenAPI / Swagger" in rt9 and "| OpenAPI specs exposed | 1 |" in rt9
+              assert "| API spec findings | 3 |" in rt9 and "openapi-sensitive-unauth-endpoint" in rt9
+              old9, new9 = _os.path.join(td, "old"), _os.path.join(td, "new")
+              _os.makedirs(old9); _os.makedirs(new9)
+              _wj9(old9, "api.json", [spec_full])
+              spec_new = dict(spec_full, findings=[dict(fnd[0])])
+              _wj9(new9, "api.json", [spec_new])
+              or9, om9 = bh.collect_outdir_findings(old9)
+              nr9, nm9 = bh.collect_outdir_findings(new9)
+              d9 = bh.compute_diff(or9, nr9, om9, nm9, only="api")
+              assert d9["summary"]["resolved"] == 2 and d9["summary"]["new"] == 0, d9["summary"]
+              assert sorted(r["type"] for r in d9["resolved_findings"]) == [
+                  "openapi-sensitive-endpoint", "openapi-sensitive-unauth-endpoint"]
+              h9 = bh.compute_history([new9, old9])
+              assert h9["timeline"][1]["new_high_medium"] == 1 and "api" in h9["timeline"][0]["modules"]
+              assert bh.RUN_MODULE_FILES[-2] == "api.json"
+
+          wm9, werr9 = bh.normalize_watch_modules(None, False, False)
+          assert "api" in wm9 and wm9[-2:] == ["graphql", "api"], wm9
+          wm9, werr9 = bh.normalize_watch_modules(None, False, True)
+          assert wm9[-2:] == ["api", "params"] and len(wm9) == 9, wm9
+          wm9, werr9 = bh.normalize_watch_modules("api,fuzz", True, False)
+          assert werr9 is None and wm9 == ["fuzz", "api"], (wm9, werr9)
+          wm9, werr9 = bh.normalize_watch_modules("api", True, False)
+          assert wm9 == ["api"] and werr9 is None, (wm9, werr9)
+          wm9, werr9 = bh.normalize_watch_modules("recon,api", True, False)
+          assert wm9 is None and "require --domain" in werr9, werr9
+          _ap = bh.build_parser().parse_args(["api", "-d", "example.com"])
+          assert _ap.cmd == "api" and _ap.max_urls is None and _ap.url is None
+          _au = bh.build_parser().parse_args(["api", "-u", "https://x.test/openapi.json", "--max-urls", "4"])
+          assert _au.url.endswith("openapi.json") and _au.max_urls == 4
+          _src_all = __import__("inspect").getsource(bh.cmd_all)
+          assert "cmd_api(ns)" in _src_all and "api %d" in _src_all
 
           print("offline logic tests passed")
           PY
