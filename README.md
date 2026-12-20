@@ -11,6 +11,7 @@ passive subdomain enum → DNS resolve → live probe → tech fingerprint
       → parameter/file triage → JS secret hunt → offline JWT audit
       → param fuzz / hidden params / CORS / takeover / GraphQL / OpenAPI
       → source map exposure + embedded-source secret scan
+      → HTTP security header / CSP / HSTS / cookie-flag audit
       → report → diff vs baseline → multi-run history → scheduled watch
       → export (HTML/PDF report, checklist.md, findings.csv)
 ```
@@ -75,6 +76,16 @@ What it does differently:
   `sourcesContent`, which is scanned with the 26 secret regexes: a reachable map is source
   disclosure, embedded original source is a medium finding, and secrets inside it are high
   findings (JWT values are redacted in outputs). Only GET requests to JS/map URLs.
+- **Security header & cookie audit** — `bh.py headers` audits response headers and cookie
+  attributes with a read-only GET: `-u URL` checks one page, `-d domain` walks live hosts from
+  `hosts.json` + live discovery (fallback `https://domain/` + `https://www.domain/`, capped by
+  `--max-urls`). Flags missing/weak CSP (`'unsafe-inline'`, `'unsafe-eval'`, wildcards,
+  report-only), missing/short HSTS, missing `X-Frame-Options` (unless CSP `frame-ancestors`
+  covers it), `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, version/banner
+  disclosure (`Server`, `X-Powered-By`, …), and cookie `Secure`/`HttpOnly`/`SameSite`/prefix
+  issues (`__Host-`/`__Secure-`). Cookies with sensitive-sounding names are bumped to medium;
+  **cookie values are never stored** — only name and attributes. Duplicate CSP headers are all
+  evaluated (a weakness is only flagged when every policy allows it).
 - **Retest diff mode** — `bh.py diff --old <prev> --new <cur>` compares two output directories
   and highlights **new** and **resolved** findings/modules, writes `diff.md` + `diff.json`, and
   `--fail-on-new` exits 2 when new medium/high/critical findings appear (CI-friendly).
@@ -126,6 +137,7 @@ python bh.py recon -d target.com
 | `secrets` | Fetch JS bundles (from `urls.json`, live HTML discovery, or archive fallback) → 26 secret patterns + internal endpoint extraction |
 | `jwt`     | Offline JWT audit (reads `secrets.json`, `--token`, `--file`; no requests): decode claims, `alg=none`/unsigned, weak HMAC secret crack, risky headers/claims, `jwt.json` + report |
 | `sourcemaps` | Source map exposure audit: `SourceMap`/`X-SourceMap` headers, `sourceMappingURL` directives, inline `data:` maps, guessed `<js>.map`; parses v3 maps + scans embedded `sourcesContent` for secrets |
+| `headers` | HTTP security header + cookie audit (read-only GET): CSP `unsafe-inline`/`unsafe-eval`/wildcard/report-only, HSTS, XFO/XCTO/Referrer-Policy/Permissions-Policy, server banner disclosure, cookie `Secure`/`HttpOnly`/`SameSite`/prefix flags (cookie values never stored) |
 | `dirs`    | Directory brute force with soft-404 detection, WAF/challenge filtering, redirect reporting, adaptive retry and `--delay` throttling |
 | `fuzz`    | Parameter fuzzer: raw XSS reflection, SQL error strings, open redirect, path traversal + `Host` / `X-Forwarded-Host` injection probes; opt-in `--post-json` / `--post-form` body fuzzing |
 | `cors`    | CORS check: arbitrary-origin reflection, `null` origin, wildcard, credentialed preflight |
@@ -138,7 +150,7 @@ python bh.py recon -d target.com
 | `watch`   | Monitor cycles into `ROOT/run-<timestamp>`: full/selected modules per cycle, diff vs accumulated state, auto history, `--fail-on-new` exits 2 |
 | `export`  | Export a run dir to self-contained `report.html`, native `report.pdf`, `checklist.md`, formula-safe `findings.csv`, `export.json` (filters, hints, finding IDs) |
 | `config`  | Show resolved config/profile (secrets redacted), print path, or write an example `--init` |
-| `all`     | `recon` + `urls` + `secrets` + offline `jwt` in one pass; add `--active` to chain `takeover` + `cors` + `fuzz` + `graphql` + `api` + `sourcemaps` |
+| `all`     | `recon` + `urls` + `secrets` + offline `jwt` in one pass; add `--active` to chain `takeover` + `cors` + `fuzz` + `graphql` + `api` + `sourcemaps` + `headers` |
 
 ## Usage
 
@@ -211,6 +223,11 @@ python bh.py sourcemaps -d target.com --max-files 25
 python bh.py sourcemaps -d target.com --max-files 25 --no-guess
 python bh.py sourcemaps -d target.com --json --quiet | jq -c 'select(.event=="finding")'
 
+# 10g. HTTP security header + cookie audit (read-only GET)
+python bh.py headers -u https://target.com
+python bh.py headers -d target.com --max-urls 10
+python bh.py headers -d target.com --json --quiet | jq -c 'select(.event=="finding")'
+
 # 11. NDJSON for jq / CI (logs stay on stderr)
 python bh.py fuzz -d target.com --json --quiet | jq -c 'select(.severity=="high")'
 
@@ -250,7 +267,7 @@ python bh.py history --root ./bh_runs --only fuzz,params,graphql
 # 13f. Continuous monitoring / scheduled regression cycles
 python bh.py watch -d target.com --root ./bh_runs                 # one full cycle
 python bh.py watch -d target.com --root ./bh_runs --params        # full cycle + hidden params
-python bh.py watch -d target.com --root ./bh_runs --modules takeover,cors,fuzz,graphql,api,sourcemaps,params
+python bh.py watch -d target.com --root ./bh_runs --modules takeover,cors,fuzz,graphql,api,sourcemaps,headers,params
 python bh.py watch -d target.com --root ./bh_runs --iterations 6 --interval 3600
 python bh.py watch -u https://target.com/api/me --root ./bh_runs --modules params,fuzz,cors,graphql,api
 python bh.py watch -d target.com --root ./bh_runs --fail-on-new   # exit 2 on new med/high
@@ -563,6 +580,81 @@ original source / secrets they embed.
   bundle), summarize what it reveals, verify any leaked secret read-only within scope and
   recommend rotation. Do not use leaked credentials against other systems.
 
+## HTTP header & cookie audit (`headers`)
+
+```bash
+# single URL (read-only GET, follows redirects and audits the final response)
+python bh.py headers -u https://target.com
+
+# domain mode: live hosts from hosts.json + live discovery (fallback domain / www)
+python bh.py headers -d target.com --max-urls 10
+
+# NDJSON findings for jq / CI
+python bh.py headers -d target.com --json --quiet | jq -c 'select(.event=="finding")'
+```
+
+`headers` is a read-only GET audit of HTTP security headers, CSP/HSTS policy quality and
+cookie attributes. It never sends POST/DELETE or any state-changing request.
+
+- **Candidates** (`-d domain`): live hosts from cached `hosts.json` (`url`, or
+  `https://<host>` when no URL is stored) first, then base URLs (`scheme://host/`) found by
+  live HTML discovery; out-of-scope hosts are dropped. When nothing is found it falls back to
+  `https://<domain>/` and `https://www.<domain>/`. The list is capped by `--max-urls`
+  (default 10). `-u URL` audits exactly one URL.
+- **Request handling** — each candidate is fetched sequentially with `--delay`. Redirects are
+  followed and the audit uses the final URL/scheme (HSTS checks only apply to HTTPS
+  responses); duplicate headers are joined with `, ` and every `Set-Cookie` line is collected
+  separately. Challenge/interstitial responses (`cf-mitigated: challenge`,
+  `x-vercel-mitigated: challenge`, body markers) and transport errors are skipped. Non-2xx
+  responses (e.g. 500) are still audited.
+- **CSP analysis** — all comma-separated/duplicate enforced policies are parsed; the script
+  source comes from `script-src-elem` → `script-src` → `default-src`. Because browsers
+  enforce every CSP header, `unsafe-inline`/`unsafe-eval` are only flagged when **every**
+  policy allows them; a nonce, hash or `'strict-dynamic'` neutralizes `'unsafe-inline'` for
+  that policy. `frame-ancestors` with a restrictive value suppresses the XFO finding.
+- **Cookie analysis** — parsed into attributes only: `name`, `secure`, `httponly`,
+  `samesite`, `path`, `domain`, `max_age`, `expires`, `session`, `sensitive`, `prefix`.
+  **The cookie value is discarded at parse time** and never written to JSON, report, NDJSON
+  or logs. Names matching `sess|sid|token|auth|jwt|login|remember|access|refresh|csrf|xsrf|
+  secret|passw|pwd|account|user|key` are marked sensitive and bump missing `Secure`/
+  `HttpOnly` to **medium**. More than 50 cookies per response are truncated.
+- **Finding types** — sorted by severity, then type, then ref (max 80 per URL,
+  `findings_truncated` set when clipped). `ref` is `header:<name>` or
+  `cookie:<name>#<index>:<attr>` so duplicate cookie names stay distinct:
+  - `header-csp-unsafe-inline` (**medium**) — script source allows `'unsafe-inline'` without
+    nonce/hash/strict-dynamic;
+  - `header-csp-missing` (**low**), `header-csp-unsafe-eval` (**low**),
+    `header-csp-wildcard` (**low**, wildcard scheme/host `* http: https: data: blob:` or no
+    script/default source at all);
+  - `header-csp-report-only` (**info**) — only `Content-Security-Policy-Report-Only` present
+    (CSP present but not enforced);
+  - `header-hsts-missing` (**low**, HTTPS only), `header-hsts-short` (**low**, max-age <
+    15552000 / 180 days), `header-hsts-no-subdomains` (**info**);
+  - `header-xfo-missing` (**low**, no `X-Frame-Options` and no restrictive CSP
+    `frame-ancestors`), `header-xcto-missing` (**low**),
+    `header-referrer-policy-missing` (**info**), `header-permissions-policy-missing` (**info**);
+  - `header-server-disclosure` (**info**) — version-like `Server` (contains a digit) or any
+    `X-Powered-By`, `X-AspNet-Version`, `X-AspNetMvc-Version`, `X-Generator` (one finding per
+    header, ref `header:<header>`);
+  - `cookie-missing-secure` (**low** / **medium** sensitive name),
+    `cookie-missing-httponly` (**low** / **medium** sensitive name),
+    `cookie-samesite-missing` (**low**), `cookie-samesite-none` (**info**);
+  - `cookie-prefix-misconfig` (**low**) — `__Host-` cookie without `Secure`, with a `Domain`
+    or with `Path` other than `/`; `__Secure-` cookie without `Secure`.
+- **Output** — `headers.json` holds one record per audited URL: `url`, `final_url`, `status`,
+  `scheme`, `headers` (bounded subset of stored response headers: CSP, CSP-Report-Only, HSTS,
+  XFO, XCTO, Referrer-Policy, Permissions-Policy, COOP/COEP/CORP), `missing`, `csp`, `hsts`,
+  `info_headers`, `cookies`, `findings_truncated`, `findings`. Re-runs into the same `-o` merge
+  by URL; records for URLs that were re-probed and no longer return a response are dropped.
+  `report.md` gets an HTTP Header & Cookie Audit section (per-URL table, findings table,
+  cookie attribute table without values) plus summary rows; NDJSON emits `event:
+  "header_audit"` per URL and `event: "finding"` per finding. `export`, `diff`, `history`,
+  `watch` and `all --active` understand the `headers` module (`headers.json`).
+- **Read-only + verification** — a missing header is defense-in-depth, not a vulnerability by
+  itself. Only escalate with a demonstrated exploit chain (confirmed XSS for CSP/HttpOnly,
+  clickjacking framing for XFO, cookie capture for `Secure`) using your own authorized test
+  session — never other users' cookies. See the built-in finding hints.
+
 ## Retest / diff mode
 
 ```bash
@@ -576,7 +668,8 @@ python bh.py diff --old ./out_before --new ./out_after
 `secrets.json` → secrets with a value digest so key rotation registers as new, `dirs.json` →
 paths with status, `fuzz.json` → fuzz findings + reflected host headers, `cors.json`,
 `takeover.json` → confirmed/dangling/potential, `graphql.json`, `api.json`, `jwt.json` → offline
-token findings, `sourcemaps.json` → source map exposure + embedded-source secrets, `params.json`) and compares
+token findings, `sourcemaps.json` → source map exposure + embedded-source secrets,
+`headers.json` → security header/CSP/HSTS/cookie-flag findings, `params.json`) and compares
 by stable keys, so wording/token changes in evidence don't create false "new" findings.
 
 - Outputs `diff.md` and `diff.json` into `-o DIR` (default `<new>/diff`).
@@ -641,7 +734,7 @@ across them.
 - **Run selection** — `--runs DIR [DIR...]` uses the directories in the order given. `--root DIR`
   takes every immediate subdirectory containing a known module JSON file (`hosts.json`,
   `secrets.json`, `dirs.json`, `fuzz.json`, `cors.json`, `takeover.json`, `graphql.json`,
-  `api.json`, `jwt.json`, `sourcemaps.json`, `params.json`), sorted naturally (`run2` before `run10`); if the root itself is a run dir it is
+  `api.json`, `jwt.json`, `sourcemaps.json`, `headers.json`, `params.json`), sorted naturally (`run2` before `run10`); if the root itself is a run dir it is
   used directly.
 - **Per-module state** — each module is compared against its latest known state, so a module
   that was skipped in an intermediate run is carried over (listed under `skipped_modules`) and is
@@ -660,14 +753,14 @@ across them.
 ## Continuous monitoring (`watch`)
 
 ```bash
-# one full cycle (recon → urls → secrets → jwt → takeover → cors → fuzz → graphql → api → sourcemaps)
+# one full cycle (recon → urls → secrets → jwt → takeover → cors → fuzz → graphql → api → sourcemaps → headers)
 python bh.py watch -d target.com --root ./bh_runs
 
 # include hidden-param discovery, then monitor hourly for 6 cycles
 python bh.py watch -d target.com --root ./bh_runs --params --iterations 6 --interval 3600
 
 # active-only cycle on cached runs (fast; needs a previous run or --seed)
-python bh.py watch -d target.com --root ./bh_runs --modules takeover,cors,fuzz,graphql,api,sourcemaps,params
+python bh.py watch -d target.com --root ./bh_runs --modules takeover,cors,fuzz,graphql,api,sourcemaps,headers,params
 
 # monitor one endpoint (URL mode: cors,fuzz,graphql,api,params)
 python bh.py watch -u https://target.com/api/me --root ./bh_runs --modules params,fuzz,cors,api
@@ -680,15 +773,16 @@ python bh.py watch -d target.com --root ./bh_runs --fail-on-new --color never
 
 - **Cycles** — each cycle writes `ROOT/run-<timestamp>/` and runs the selected modules into it.
   `--iterations N` (default 1, `0` = until Ctrl+C) and `--interval SECONDS` control the loop.
-- **Module selection** — `--modules recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps,params`
+- **Module selection** — `--modules recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps,headers,params`
   (canonical order is always used). Defaults: domain mode = full pipeline without `params`
-  (add `--params`), i.e. `recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps`;
+  (add `--params`), i.e. `recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps,headers`;
   URL mode (`-u`)
   = `cors,fuzz,graphql,params` (`api` is URL-capable and allowed when selected explicitly).
-  Domain-only modules (`recon`, `urls`, `secrets`, `jwt`, `takeover`, `sourcemaps`) are rejected
+  Domain-only modules (`recon`, `urls`, `secrets`, `jwt`, `takeover`, `sourcemaps`, `headers`) are rejected
   with `-u`.
   `-w/--wordlist` is passed to `params` (param names) and to `jwt` (HMAC secret candidates);
-  `--max-files` (default 25) and `--no-guess` are passed to `sourcemaps`.
+  `--max-files` (default 25) and `--no-guess` are passed to `sourcemaps`; `--max-urls` is passed
+  to `headers` (domain mode).
 - **Cache seeding** — when a cycle skips `recon`/`urls`/`secrets`, `hosts.json`/`urls.json`/
   `secrets.json` are copied from `--seed DIR` or the newest previous run dir that has them, so
   active-only cycles (including `jwt`-only cycles) work across invocations. The seeded files
@@ -797,7 +891,7 @@ box at the end of every command.
 
 ```
   ────────────────────────────────────────────────────────────────
-  ◆ bh.py v1.11  · Bug Hunter Lite  · zero-dep recon
+  ◆ bh.py v1.12  · Bug Hunter Lite  · zero-dep recon
   ────────────────────────────────────────────────────────────────
 
   ╭────────────────────────────────────────────────────────────────╮
@@ -843,6 +937,7 @@ bh_out/<domain>/
 ├── api.json       # per-URL OpenAPI/Swagger specs: endpoints, auth schemes, sensitive ops, findings
 ├── jwt.json       # offline JWT audit: token metadata, bounded claims, weak-secret crack, findings
 ├── sourcemaps.json  # exposed source maps: sources, embedded-source counts, secrets, findings
+├── headers.json   # per-URL security headers/CSP/HSTS summary, cookie attributes (no values), findings
 ├── params.json    # per-URL hidden-param discovery: baseline/control, accepted params, findings
 └── report.md      # cumulative report
 ```
@@ -859,7 +954,8 @@ but-dead hosts, parameterized URLs, sensitive files, JS secrets/endpoints, direc
 results (with redirect targets), parameter fuzzing, host-header injection, CORS
 misconfiguration, takeover candidates, GraphQL endpoints/findings, OpenAPI/Swagger specs
 (sensitive operations + declared auth), offline JWT analysis (token metadata, claims keys,
-findings), source map exposure (map table, findings, sample source paths), hidden parameter
+findings), source map exposure (map table, findings, sample source paths), HTTP header & cookie
+audit (per-URL table, findings, cookie attributes without values), hidden parameter
 discovery (accepted params + follow-up findings), and a next-steps checklist.
 
 ## How detection works
@@ -981,6 +1077,21 @@ as `<hint> (redacted)`. Findings: `sourcemap-secret` (high, embedded secret),
 `sourcemap-sources-content` (medium, original source embedded), `sourcemap-exposed` (low,
 reachable external map) and `sourcemap-inline` (low, inline `data:` map).
 
+**Headers** (`headers`) — read-only GET per candidate URL (redirects followed, final
+URL/scheme used). Every `Set-Cookie` line and duplicate CSP header is captured; challenge
+responses are skipped. CSP policies are parsed per directive (`script-src-elem` →
+`script-src` → `default-src`), and because browsers enforce every policy, `unsafe-inline` /
+`unsafe-eval` are reported only when all enforced policies allow them (a nonce, hash or
+`'strict-dynamic'` neutralizes `'unsafe-inline'`). HSTS `max-age`/`includeSubDomains`/`preload`
+are parsed and only evaluated on HTTPS responses. Cookies are reduced to name + attributes at
+parse time — the value is never kept. Findings: `header-csp-unsafe-inline` (medium),
+`cookie-missing-secure`/`cookie-missing-httponly` (low, medium for sensitive names),
+`header-csp-missing`, `header-csp-unsafe-eval`, `header-csp-wildcard`, `header-hsts-missing`,
+`header-hsts-short`, `header-xfo-missing`, `header-xcto-missing`,
+`cookie-samesite-missing`, `cookie-prefix-misconfig` (low), plus info-level report-only CSP,
+HSTS subdomain, Referrer-Policy, Permissions-Policy, SameSite=None and server-disclosure
+findings.
+
 **Diff** (`diff`) — loads module files from the baseline and current directories, normalizes
 each finding to a stable key (module, type, URL, param, location, plus status/digest where it
 matters: dirs status, secret value hash, host name), and compares. Modules absent from the new
@@ -1011,7 +1122,7 @@ dirs. No extra requests beyond the selected modules' normal behavior.
 
 **Export** (`export`) — collects the same normalized findings as `diff`/`history` from a local
 run directory (no network requests), deduplicates by key, clamps severities, sorts by severity
-and assigns `F-NNN` IDs. Each item gets a verification hint matched from its type (47 specific
+and assigns `F-NNN` IDs. Each item gets a verification hint matched from its type (67 specific
 patterns plus a generic fallback) and a fixed 5-step checklist. The HTML report is generated
 from escaped strings with inline CSS/JS only; the PDF is assembled directly (PDF 1.4 objects,
 Helvetica/Bold/Courier base-14 fonts, simple word wrapping using the standard AFM widths, xref
@@ -1036,7 +1147,7 @@ table and trailer); CSV cells are passed through formula-injection neutralizatio
   credentialed cross-origin read to be high impact.
 - `takeover` only checks CNAME-based candidates; NS/MX delegation and wildcard DNS
   takeovers are out of scope.
-- `--active` on `all` chains `takeover` → `cors` → `fuzz` → `graphql` → `api` → `sourcemaps`
+- `--active` on `all` chains `takeover` → `cors` → `fuzz` → `graphql` → `api` → `sourcemaps` → `headers`
   after `recon`/`urls`/`secrets`; it sends active probes, so use it only on assets inside your
   written scope. `params` is intentionally not part of `all --active` — run it separately on
   URLs worth the extra requests.
@@ -1073,6 +1184,14 @@ table and trailer); CSV cells are passed through formula-injection neutralizatio
   (inline maps on HTML or non-JS assets are not discovered automatically — pass `-u`), `.map`
   guessing only applies to JS-looking responses, maps larger than 5 MB and JS responses larger
   than 8 MB are truncated/rejected, and challenge pages count as "no map".
+- `headers` findings are hardening leads, not vulnerabilities by themselves: `header-csp-missing`,
+  missing HSTS/XFO/XCTO and cookie-flag gaps are low/info unless chained with a confirmed exploit
+  using your own authorized test session. Cookie values are never stored — only names and
+  attributes — but cookie names, CSP/HSTS values and server banners are written to
+  `headers.json`/`report.md`. Audit is GET-only on the page URL (path normalized to `/` in domain
+  mode, `--max-urls` default 10, `-d` falls back to `https://domain/` + `https://www.domain/`
+  when no hosts/URLs are cached); at most 50 cookies per response are parsed and at most 80
+  findings per URL are stored (`findings_truncated`), challenge/transport failures are skipped.
 - `diff` compares only the files present in both output directories; modules missing in the
   new run are ignored rather than marked fixed. Evidence wording changes don't count as new
   findings (keys are structural), except secret values whose digest changed (rotation).
@@ -1126,6 +1245,7 @@ table and trailer); CSV cells are passed through formula-injection neutralizatio
 - [x] OpenAPI/Swagger spec discovery + sensitive endpoint extraction (`api`) — v1.9
 - [x] Offline JWT audit + weak HMAC secret cracking (`jwt`) — v1.10
 - [x] JS source map exposure audit + embedded-source secret scan (`sourcemaps`) — v1.11
+- [x] HTTP security header / CSP / HSTS / cookie-flag audit (`headers`) — v1.12
 
 ## Legal
 

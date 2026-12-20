@@ -11,6 +11,7 @@ Modules:
   secrets  : fetch JS bundles -> regex hunt API keys, tokens, endpoints
   jwt      : offline JWT audit (decode claims, alg=none, weak HMAC secret crack, risky headers/claims)
   sourcemaps: JavaScript source map exposure (sourceMappingURL/SourceMap/.map) + source secret audit
+  headers  : security header / CSP / HSTS / cookie-flag audit (read-only GET)
   dirs     : directory brute force with soft-404 + WAF challenge handling
   fuzz     : parameter fuzzer (XSS reflect, SQL error, open redirect, traversal)
              + Host / X-Forwarded-Host injection probes
@@ -35,6 +36,8 @@ Usage:
   python bh.py jwt      --token eyJhbGciOiJIUzI1NiJ9...
   python bh.py sourcemaps -d example.com
   python bh.py sourcemaps -u https://example.com/app.js
+  python bh.py headers  -u https://example.com
+  python bh.py headers  -d example.com
   python bh.py dirs     -u https://example.com
   python bh.py fuzz     -d example.com --max-urls 20
   python bh.py fuzz     -u https://example.com/api --post-json '{"q":"x"}'
@@ -78,7 +81,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
-VERSION = "1.11"
+VERSION = "1.12"
 MAXBODY = 3 * 1024 * 1024
 
 # Runtime output mode (set from CLI before any command runs).
@@ -1367,6 +1370,11 @@ def load_previous(outdir):
     except Exception:
         pass
     try:
+        with open(os.path.join(outdir, "headers.json"), encoding="utf-8") as f:
+            d["headers"] = json.load(f)
+    except Exception:
+        pass
+    try:
         with open(os.path.join(outdir, "params.json"), encoding="utf-8") as f:
             d["params"] = json.load(f)
     except Exception:
@@ -1415,6 +1423,9 @@ def write_report(outdir, domain, data):
                                            if isinstance(s, dict)]))
     a("| Source map findings | %d |" % sum(len(s.get("findings") or []) for s in (data.get("sourcemaps") or [])
                                             if isinstance(s, dict)))
+    a("| Header audits | %d |" % len([h for h in (data.get("headers") or []) if isinstance(h, dict)]))
+    a("| Header audit findings | %d |" % sum(len(h.get("findings") or []) for h in (data.get("headers") or [])
+                                              if isinstance(h, dict)))
     a("| Hidden params accepted | %d |" % sum(len(p.get("accepted") or []) for p in (data.get("params") or [])
                                                if isinstance(p, dict)))
     a("")
@@ -1722,6 +1733,61 @@ def write_report(outdir, domain, data):
               + ", ".join("`%s`" % str(x).replace("`", "'") for x in sample_paths[:20]))
             a("")
 
+    hdr_rows = [h for h in (data.get("headers") or []) if isinstance(h, dict)]
+    if hdr_rows:
+        a("## HTTP Header & Cookie Audit")
+        a("")
+        a("| URL | Status | Scheme | CSP | HSTS max-age | Cookies | Missing | Findings |")
+        a("|---|---|---|---|---|---|---|---|")
+        for h in hdr_rows:
+            csp = h.get("csp") or {}
+            if csp.get("present"):
+                csp_s = "enforced" if csp.get("enforced") else "report-only"
+            else:
+                csp_s = "missing"
+            hsts = h.get("hsts") or {}
+            if hsts.get("present"):
+                hsts_s = str(hsts.get("max_age")) if hsts.get("max_age") is not None else "present"
+            else:
+                hsts_s = "-"
+            a("| %s | %s | %s | %s | %s | %d | %s | %d |" % (
+                str(h.get("url") or "-").replace("|", "\\|"),
+                h.get("status", "-"),
+                str(h.get("scheme") or "-").replace("|", "\\|"),
+                csp_s, hsts_s, len(h.get("cookies") or []),
+                ", ".join(h.get("missing") or []) or "-",
+                len(h.get("findings") or [])))
+        a("")
+        hdr_findings = [(h.get("url") or "?", f) for h in hdr_rows
+                        for f in (h.get("findings") or []) if isinstance(f, dict)]
+        if hdr_findings:
+            a("| Severity | Type | URL | Evidence |")
+            a("|---|---|---|---|")
+            for hurl, f in hdr_findings:
+                a("| %s | %s | %s | %s |" % (
+                    f.get("severity", "-"), f.get("type", "-"),
+                    str(hurl).replace("|", "\\|"),
+                    (f.get("evidence") or "-").replace("|", "\\|")[:180]))
+            a("")
+        cookie_rows = [(h.get("url") or "?", c) for h in hdr_rows
+                       for c in (h.get("cookies") or []) if isinstance(c, dict)]
+        if cookie_rows:
+            a("| Cookie | Secure | HttpOnly | SameSite | Path | Domain | Session |")
+            a("|---|---|---|---|---|---|---|")
+            for _curl, c in cookie_rows[:100]:
+                a("| `%s` | %s | %s | %s | %s | %s | %s |" % (
+                    str(c.get("name") or "-").replace("|", "\\|")[:60],
+                    "yes" if c.get("secure") else "**no**",
+                    "yes" if c.get("httponly") else "**no**",
+                    str(c.get("samesite") or "-").replace("|", "\\|"),
+                    str(c.get("path") or "-").replace("|", "\\|"),
+                    str(c.get("domain") or "-").replace("|", "\\|"),
+                    "yes" if c.get("session") else "no"))
+            if len(cookie_rows) > 100:
+                a("")
+                a("_... and %d more cookie(s) (see headers.json)_" % (len(cookie_rows) - 100))
+            a("")
+
     params_res = [p for p in (data.get("params") or []) if isinstance(p, dict)]
     if params_res:
         a("## Hidden Parameter Discovery")
@@ -1759,8 +1825,9 @@ def write_report(outdir, domain, data):
     a("7. For GraphQL endpoints, test sensitive mutations/queries manually with an authorized account.")
     a("8. For exposed API specs, verify sensitive operations manually — the spec is documentation, not live proof.")
     a("9. For JWT findings, confirm server-side signature enforcement using an authorized test account only; rotate any cracked signing secret.")
-    a("10. For exposed source maps, confirm the map is publicly reachable and not intended as public source; check leaked sources/secrets before reporting.")
-    a("11. Re-run later into a new directory and use `bh.py diff --old <prev> --new <cur>`.")
+    a("10. For exposed source maps, verify the map is publicly reachable and confirm it is not intended as public source; check leaked sources/secrets before reporting.")
+    a("11. For header/cookie findings, confirm impact with your own authorized session (CSP/XSS chain, clickjacking framing, cookie capture) — never use other users' cookies.")
+    a("12. Re-run later into a new directory and use `bh.py diff --old <prev> --new <cur>`.")
     a("")
 
     with open(path, "w", encoding="utf-8") as f:
@@ -4330,6 +4397,450 @@ def _sourcemap_candidates(domain, outdir, timeout=12):
                  "cached_maps": len(cached_maps)}
 
 
+# ---------------------------------------------------------------- headers
+
+HEADERS_MAX_COOKIES = 50
+HEADERS_MAX_FINDINGS = 80
+HEADERS_MAX_VALUE = 400
+HEADERS_SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+HEADERS_SENSITIVE_COOKIE_RE = re.compile(
+    r"(?i)(?:sess|sid|token|auth|jwt|login|remember|access|refresh|csrf|xsrf|secret|passw|pwd|account|user|key)")
+HEADERS_STORED = ("content-security-policy", "content-security-policy-report-only",
+                  "strict-transport-security", "x-frame-options", "x-content-type-options",
+                  "referrer-policy", "permissions-policy",
+                  "cross-origin-opener-policy", "cross-origin-embedder-policy",
+                  "cross-origin-resource-policy")
+
+
+def _headers_parse_csp(value):
+    """Parse one CSP policy string into {directive: [sources]}; first duplicate wins."""
+    pol = {}
+    for part in str(value or "").split(";"):
+        toks = part.strip().split()
+        if not toks:
+            continue
+        name = toks[0].lower()
+        if name in pol:
+            continue
+        pol[name] = toks[1:]
+    return pol
+
+
+def _headers_csp_source(pol):
+    """Return (directive_name, sources) for the script source; (None, []) if unrestricted."""
+    for name in ("script-src-elem", "script-src", "default-src"):
+        if name in pol:
+            return name, pol[name]
+    return None, []
+
+
+def _headers_policy_flags(pol):
+    """Per-policy script-source flags."""
+    name, src = _headers_csp_source(pol)
+    low = [str(s).lower() for s in src]
+    nonce = any(s.startswith("'nonce-") or s.startswith("'sha256-")
+                or s.startswith("'sha384-") or s.startswith("'sha512-")
+                or s == "'strict-dynamic'" for s in low)
+    return {
+        "directive": name,
+        "nonce_or_hash": nonce,
+        "unsafe_inline": ("'unsafe-inline'" in low) and not nonce,
+        "unsafe_eval": "'unsafe-eval'" in low,
+        "wildcard": (name is None) or any(
+            s in ("*", "http:", "https:", "data:", "blob:") for s in low),
+    }
+
+
+def _headers_analyze_csp(policies):
+    """Summarize a list of enforced CSP policy strings (already comma-split).
+
+    Multiple CSP headers are all enforced by the browser, so a weakness is only
+    surfaced when every policy allows it.
+    """
+    parsed = [_headers_parse_csp(p) for p in (policies or []) if str(p or "").strip()]
+    out = {"present": bool(parsed), "policies": len(parsed),
+           "unsafe_inline": False, "unsafe_eval": False, "wildcard": False,
+           "nonce_or_hash": False, "frame_ancestors": False, "policy": ""}
+    if not parsed:
+        return out
+    flags = [_headers_policy_flags(p) for p in parsed]
+    out["nonce_or_hash"] = any(f["nonce_or_hash"] for f in flags)
+    out["unsafe_inline"] = (
+        any(f["unsafe_inline"] for f in flags)
+        and all(f["unsafe_inline"] or f["directive"] is None for f in flags))
+    out["unsafe_eval"] = (
+        any(f["unsafe_eval"] for f in flags)
+        and all(f["unsafe_eval"] or f["directive"] is None for f in flags))
+    out["wildcard"] = any(f["wildcard"] for f in flags)
+    fa = False
+    for pol in parsed:
+        if "frame-ancestors" in pol:
+            vals = [str(v).lower() for v in pol["frame-ancestors"]]
+            if vals and not any(v in ("*", "http:", "https:") for v in vals):
+                fa = True
+    out["frame_ancestors"] = fa
+    out["policy"] = str(policies[0])[:HEADERS_MAX_VALUE]
+    return out
+
+
+def _headers_parse_hsts(value):
+    """Parse Strict-Transport-Security -> dict (present, max_age, include_subdomains, preload)."""
+    raw = str(value or "").strip()
+    out = {"present": bool(raw), "max_age": None, "include_subdomains": False,
+           "preload": False, "value": raw[:HEADERS_MAX_VALUE]}
+    for part in raw.split(";"):
+        tok = part.strip()
+        if not tok:
+            continue
+        low = tok.lower()
+        if low.startswith("max-age="):
+            try:
+                out["max_age"] = int(low.split("=", 1)[1].strip().strip('"'))
+            except Exception:
+                pass
+        elif low == "includesubdomains":
+            out["include_subdomains"] = True
+        elif low == "preload":
+            out["preload"] = True
+    return out
+
+
+def _headers_parse_cookie(raw):
+    """Parse one Set-Cookie header into name/attributes only (the value is never stored)."""
+    parts = str(raw or "").split(";")
+    head = parts[0].strip()
+    if not head or "=" not in head:
+        return None
+    name = head.split("=", 1)[0].strip()
+    if not name:
+        return None
+    c = {"name": name[:80], "secure": False, "httponly": False, "samesite": "",
+         "path": "", "domain": "", "max_age": None, "expires": "", "session": True,
+         "sensitive": bool(HEADERS_SENSITIVE_COOKIE_RE.search(name)), "prefix": ""}
+    for attr in parts[1:]:
+        k, _sep, v = attr.strip().partition("=")
+        kl = k.strip().lower()
+        v = v.strip()
+        if kl == "secure":
+            c["secure"] = True
+        elif kl == "httponly":
+            c["httponly"] = True
+        elif kl == "samesite":
+            c["samesite"] = v.lower()[:20]
+        elif kl == "path":
+            c["path"] = v[:120]
+        elif kl == "domain":
+            c["domain"] = v[:120]
+        elif kl == "max-age":
+            try:
+                c["max_age"] = int(v)
+            except Exception:
+                pass
+        elif kl == "expires":
+            c["expires"] = v[:60]
+    c["session"] = c["max_age"] is None and not c["expires"]
+    if name.startswith("__Host-"):
+        c["prefix"] = "__Host-"
+    elif name.startswith("__Secure-"):
+        c["prefix"] = "__Secure-"
+    return c
+
+
+def _headers_cookie_attrs(c):
+    """Compact attribute summary for logs (never includes the cookie value)."""
+    bits = ["Secure" if c.get("secure") else "no-Secure",
+            "HttpOnly" if c.get("httponly") else "no-HttpOnly",
+            "SameSite=" + (c.get("samesite") or "missing")]
+    if c.get("path"):
+        bits.append("Path=" + str(c.get("path")))
+    if c.get("domain"):
+        bits.append("Domain=" + str(c.get("domain")))
+    if c.get("session"):
+        bits.append("session")
+    return "; ".join(bits)
+
+
+def _headers_info_disclosure(hdrs):
+    """Version/banner headers worth an info finding (Server only when version-like)."""
+    hdrs = hdrs or {}
+    out = {}
+    srv = str(hdrs.get("server") or "").strip()
+    if srv and re.search(r"\d", srv):
+        out["server"] = srv[:120]
+    for k in ("x-powered-by", "x-aspnet-version", "x-aspnetmvc-version", "x-generator"):
+        v = str(hdrs.get(k) or "").strip()
+        if v:
+            out[k] = v[:120]
+    return out
+
+
+def _headers_get(url, timeout=12, maxbody=32 * 1024):
+    """GET url -> (status, headers_lower, set_cookie_list, final_url, body_head).
+
+    Duplicate CSP headers are joined with ', '; Set-Cookie is collected per header line
+    (http() keeps only the last duplicate). Never raises for HTTP errors.
+    """
+    req = urllib.request.Request(url, method="GET")
+    custom = _headers_apply(url)
+    ua = CUSTOM_UA if (custom and CUSTOM_UA) else random.choice(UA_POOL)
+    req.add_header("User-Agent", ua)
+    req.add_header("Accept", "*/*")
+    req.add_header("Accept-Encoding", "identity")
+    req.add_header("Connection", "close")
+    if custom:
+        for k, v in DEFAULT_HEADERS.items():
+            req.add_header(k, v)
+    final_url = url
+    try:
+        with OPENER.open(req, timeout=timeout) as r:
+            raw = r.read(maxbody)
+            status = r.status
+            hdr_obj = r.headers
+            final_url = r.geturl() or url
+    except urllib.error.HTTPError as e:
+        try:
+            raw = e.read(maxbody)
+        except Exception:
+            raw = b""
+        status = e.code
+        hdr_obj = e.headers
+        final_url = getattr(e, "url", None) or url
+    except Exception:
+        return 0, {}, [], url, ""
+    hdrs, set_cookies = {}, []
+    for k, v in (hdr_obj.items() if hdr_obj else []):
+        lk = str(k).lower()
+        if lk == "set-cookie":
+            set_cookies.append(v)
+            continue
+        if lk in hdrs:
+            hdrs[lk] = hdrs[lk] + ", " + v
+        else:
+            hdrs[lk] = v
+    return status, hdrs, set_cookies, final_url, decode(raw)
+
+
+def _headers_build_record(url, status, hdrs, set_cookies, final_url=""):
+    """Build the stored record + findings for one audited URL."""
+    hdrs = hdrs or {}
+    final_url = final_url or url
+    scheme = (urllib.parse.urlparse(final_url).scheme
+              or urllib.parse.urlparse(url).scheme or "").lower()
+    csp_raw = str(hdrs.get("content-security-policy") or "").strip()
+    csp_ro_raw = str(hdrs.get("content-security-policy-report-only") or "").strip()
+    enforced = [x.strip() for x in csp_raw.split(",") if x.strip()]
+    report_only = [x.strip() for x in csp_ro_raw.split(",") if x.strip()]
+    csp = _headers_analyze_csp(enforced)
+    csp["present"] = bool(enforced or report_only)
+    csp["enforced"] = len(enforced)
+    csp["report_only"] = len(report_only)
+    csp["policy"] = str(enforced[0] if enforced else (report_only[0] if report_only else ""))[:HEADERS_MAX_VALUE]
+    hsts = _headers_parse_hsts(hdrs.get("strict-transport-security"))
+    info = _headers_info_disclosure(hdrs)
+    cookies = []
+    for raw in (set_cookies or [])[:HEADERS_MAX_COOKIES]:
+        c = _headers_parse_cookie(raw)
+        if c:
+            cookies.append(c)
+
+    xfo = str(hdrs.get("x-frame-options") or "").strip()
+    xcto = str(hdrs.get("x-content-type-options") or "").strip()
+    refpol = str(hdrs.get("referrer-policy") or "").strip()
+    permpol = str(hdrs.get("permissions-policy") or "").strip()
+    missing = []
+    if not csp["present"]:
+        missing.append("Content-Security-Policy")
+    if not xfo:
+        missing.append("X-Frame-Options")
+    if not xcto:
+        missing.append("X-Content-Type-Options")
+    if not refpol:
+        missing.append("Referrer-Policy")
+    if scheme == "https" and not hsts["present"]:
+        missing.append("Strict-Transport-Security")
+    if not permpol:
+        missing.append("Permissions-Policy")
+
+    findings = []
+
+    def add(ftype, sev, ref, evidence):
+        findings.append({"type": ftype, "severity": sev, "ref": ref,
+                         "evidence": evidence})
+
+    url_ev = str(final_url)[:200]
+    if not csp["present"]:
+        add("header-csp-missing", "low", "header:content-security-policy",
+            "no Content-Security-Policy header on %s" % url_ev)
+    elif not enforced and report_only:
+        add("header-csp-report-only", "info", "header:content-security-policy-report-only",
+            "CSP is report-only (not enforced): %.120s" % csp_ro_raw.replace("\n", " "))
+    if csp["unsafe_inline"]:
+        add("header-csp-unsafe-inline", "medium", "header:csp-unsafe-inline",
+            "script source allows 'unsafe-inline' (no nonce/hash/strict-dynamic): %.160s"
+            % csp["policy"].replace("\n", " "))
+    if csp["unsafe_eval"]:
+        add("header-csp-unsafe-eval", "low", "header:csp-unsafe-eval",
+            "script source allows 'unsafe-eval': %.160s" % csp["policy"].replace("\n", " "))
+    if csp["wildcard"]:
+        add("header-csp-wildcard", "low", "header:csp-wildcard",
+            "script source uses a wildcard scheme/host or is unrestricted: %.160s"
+            % csp["policy"].replace("\n", " "))
+    if scheme == "https":
+        if not hsts["present"]:
+            add("header-hsts-missing", "low", "header:strict-transport-security",
+                "no Strict-Transport-Security on HTTPS response %s" % url_ev)
+        else:
+            if hsts["max_age"] is not None and hsts["max_age"] < 15552000:
+                add("header-hsts-short", "low", "header:hsts-max-age",
+                    "HSTS max-age=%d (< 15552000 / 180 days)" % hsts["max_age"])
+            if not hsts["include_subdomains"]:
+                add("header-hsts-no-subdomains", "info", "header:hsts-subdomains",
+                    "HSTS without includeSubDomains (max-age=%s)" % hsts["max_age"])
+    if not xfo and not csp["frame_ancestors"]:
+        add("header-xfo-missing", "low", "header:x-frame-options",
+            "no X-Frame-Options and no CSP frame-ancestors on %s" % url_ev)
+    if not xcto:
+        add("header-xcto-missing", "low", "header:x-content-type-options",
+            "no X-Content-Type-Options: nosniff on %s" % url_ev)
+    if not refpol:
+        add("header-referrer-policy-missing", "info", "header:referrer-policy",
+            "no Referrer-Policy header on %s" % url_ev)
+    if not permpol:
+        add("header-permissions-policy-missing", "info", "header:permissions-policy",
+            "no Permissions-Policy header on %s" % url_ev)
+    for k in sorted(info):
+        add("header-server-disclosure", "info", "header:" + k,
+            "%s: %.160s" % (k, info[k]))
+
+    for idx, c in enumerate(cookies):
+        prefix = "cookie:%s#%d" % (c["name"], idx)
+        sens = bool(c["sensitive"])
+        if not c["secure"]:
+            add("cookie-missing-secure", "medium" if sens else "low", prefix + ":secure",
+                "cookie %s missing Secure%s" % (c["name"], " (sensitive name)" if sens else ""))
+        if not c["httponly"]:
+            add("cookie-missing-httponly", "medium" if sens else "low", prefix + ":httponly",
+                "cookie %s missing HttpOnly%s" % (c["name"], " (sensitive name)" if sens else ""))
+        if not c["samesite"]:
+            add("cookie-samesite-missing", "low", prefix + ":samesite",
+                "cookie %s missing SameSite" % c["name"])
+        elif c["samesite"] == "none":
+            add("cookie-samesite-none", "info", prefix + ":samesite-none",
+                "cookie %s SameSite=None%s" % (c["name"], "" if c["secure"] else " without Secure"))
+        if c["prefix"] == "__Host-":
+            probs = []
+            if not c["secure"]:
+                probs.append("missing Secure")
+            if c["domain"]:
+                probs.append("Domain=%s" % c["domain"])
+            if c["path"] != "/":
+                probs.append("Path=%s" % (c["path"] or "(unset)"))
+            if probs:
+                add("cookie-prefix-misconfig", "low", prefix + ":prefix",
+                    "__Host- cookie %s violates prefix rules: %s" % (c["name"], ", ".join(probs)))
+        elif c["prefix"] == "__Secure-" and not c["secure"]:
+            add("cookie-prefix-misconfig", "low", prefix + ":prefix",
+                "__Secure- cookie %s missing Secure" % c["name"])
+
+    findings.sort(key=lambda f: (HEADERS_SEV_ORDER.get(f["severity"], 5), f["type"], f["ref"]))
+    truncated = len(findings) > HEADERS_MAX_FINDINGS
+    if truncated:
+        findings = findings[:HEADERS_MAX_FINDINGS]
+
+    stored = {}
+    for k in HEADERS_STORED:
+        v = str(hdrs.get(k) or "").strip()
+        if v:
+            stored[k] = v[:HEADERS_MAX_VALUE]
+    return {
+        "url": url,
+        "final_url": final_url,
+        "status": status,
+        "scheme": scheme,
+        "headers": stored,
+        "missing": missing,
+        "csp": csp,
+        "hsts": hsts,
+        "info_headers": info,
+        "cookies": cookies,
+        "findings_truncated": truncated,
+        "findings": findings,
+    }
+
+
+def audit_headers_url(url, timeout=12, delay=0.0):
+    """Audit one URL's response headers/cookies (read-only GET). Returns a record or None."""
+    if not url or not str(url).lower().startswith(("http://", "https://")):
+        return None
+    if delay:
+        time.sleep(delay)
+    st, hdrs, set_cookies, final_url, body = _headers_get(url, timeout=timeout)
+    if st <= 0:
+        return None
+    if is_challenge_response(hdrs, body):
+        return None
+    return _headers_build_record(url, st, hdrs, set_cookies, final_url)
+
+
+def _headers_candidates(domain, outdir, timeout=12, max_urls=10):
+    """Collect in-scope homepage URLs: live hosts.json first, then live_discover bases."""
+    domain = norm_host(domain)
+    out, seen = [], set()
+
+    def add(u):
+        try:
+            p = urllib.parse.urlparse(u)
+        except Exception:
+            return
+        if p.scheme not in ("http", "https") or not p.hostname:
+            return
+        if not is_sub_of(p.hostname.lower(), domain):
+            return
+        norm = "%s://%s/" % (p.scheme, p.netloc.lower())
+        if norm in seen:
+            return
+        seen.add(norm)
+        out.append(norm)
+
+    cached_hosts = 0
+    hp = os.path.join(outdir, "hosts.json")
+    hosts = _read_json_file(hp) if os.path.exists(hp) else None
+    if isinstance(hosts, list):
+        for h in hosts:
+            if not isinstance(h, dict) or not h.get("status"):
+                continue
+            u = h.get("url") or (("https://%s" % h["host"]) if h.get("host") else "")
+            if not u:
+                continue
+            before = len(out)
+            add(u)
+            if len(out) > before:
+                cached_hosts += 1
+    live_bases = 0
+    try:
+        live, _stats = live_discover(domain, timeout=timeout)
+    except Exception:
+        live = set()
+    bases = set()
+    for u in (live or []):
+        try:
+            p = urllib.parse.urlparse(u)
+        except Exception:
+            continue
+        if p.scheme in ("http", "https") and p.hostname:
+            bases.add("%s://%s/" % (p.scheme, p.netloc.lower()))
+    for b in sorted(bases):
+        before = len(out)
+        add(b)
+        if len(out) > before:
+            live_bases += 1
+    if not out:
+        add("https://%s/" % domain)
+        add("https://www.%s/" % domain)
+    return out[:max(0, int(max_urls))], {"cached_hosts": cached_hosts,
+                                         "live_bases": live_bases}
+
+
 # ----------------------------------------------------------------- commands
 
 def cmd_recon(args):
@@ -5308,6 +5819,103 @@ def cmd_sourcemaps(args):
     return data
 
 
+def cmd_headers(args):
+    domain = norm_host(args.domain) if getattr(args, "domain", None) else None
+    url = getattr(args, "url", None)
+    if url:
+        host = urllib.parse.urlparse(url).hostname or "target"
+    else:
+        host = domain or "target"
+    outdir = getattr(args, "out", None) or os.path.join("bh_out", host)
+    timeout = getattr(args, "timeout", None) or 12
+    delay = getattr(args, "delay", None) or 0.0
+    max_urls = getattr(args, "max_urls", None) or 10
+    banner("HEADER AUDIT: %s" % (url or domain))
+
+    if url:
+        candidates = [url]
+    elif domain:
+        log("  [*] collecting homepage candidates from hosts.json + live discovery...")
+        candidates, cstats = _headers_candidates(domain, outdir, timeout=timeout,
+                                                 max_urls=max_urls)
+        log("  [*] cached hosts: %d | live bases: %d"
+            % (cstats["cached_hosts"], cstats["live_bases"]))
+        if not candidates:
+            log("  [!] no target URLs found (pass -u URL or run recon -d %s first)" % domain)
+    else:
+        candidates = []
+
+    log("  [*] %d candidate URL(s), max %d, delay %.2fs" % (len(candidates), max_urls, delay))
+
+    results, probed, seen = [], 0, set()
+    for cand in candidates:
+        if probed >= max_urls:
+            break
+        if cand in seen:
+            continue
+        seen.add(cand)
+        probed += 1
+        try:
+            rec = audit_headers_url(cand, timeout=timeout, delay=delay)
+        except Exception as e:
+            log("  [-] %s error: %s" % (cand, e))
+            continue
+        if not rec:
+            continue
+        results.append(rec)
+        log("  [+] %s | status %d | %d finding(s)" % (
+            rec["final_url"] or rec["url"], rec["status"], len(rec["findings"])))
+        emit({"event": "header_audit", "module": "headers", "url": rec["url"],
+              "final_url": rec["final_url"], "status": rec["status"],
+              "scheme": rec["scheme"], "missing": rec["missing"],
+              "csp": rec["csp"], "hsts": rec["hsts"],
+              "cookie_count": len(rec["cookies"]),
+              "findings_count": len(rec["findings"])})
+        for f in rec["findings"]:
+            sev = f.get("severity", "info")
+            log("  [%s] %-5s %-32s %s | %s" % (
+                "!" if sev in ("critical", "high", "medium", "low") else "+",
+                sev.upper(), f["type"], rec["final_url"] or rec["url"],
+                (f.get("evidence") or "")[:140]))
+            emit({"event": "finding", "module": "headers", "url": rec["url"],
+                  "type": f["type"], "severity": sev,
+                  "evidence": f.get("evidence")})
+    if not results:
+        log("  [-] no responses audited (%d candidate(s) checked)" % probed)
+
+    data = load_previous(outdir)
+    data.setdefault("domain", host)
+    prev = {a["url"]: a for a in (data.get("headers") or [])
+            if isinstance(a, dict) and a.get("url")}
+    hit_urls = {r["url"] for r in results}
+    for r in results:
+        prev[r["url"]] = r
+    for k in list(prev.keys()):
+        row = prev[k]
+        if not isinstance(row, dict) or k in hit_urls:
+            continue
+        if k in seen:
+            prev.pop(k, None)
+    data["headers"] = sorted(prev.values(), key=lambda x: str(x.get("url") or ""))
+    save_json(outdir, "headers.json", data["headers"])
+    rp = write_report(outdir, host, data)
+
+    all_f = [f for r in results for f in (r.get("findings") or [])]
+    medhigh = sum(1 for f in all_f if f.get("severity") in ("critical", "high", "medium"))
+    miss_n = sum(len(r.get("missing") or []) for r in results)
+    cookie_n = sum(len(r.get("cookies") or []) for r in results)
+    summary_box("HEADER AUDIT COMPLETE", [
+        ("checked", probed),
+        ("audited", len(results), YELLOW if results else GREEN),
+        ("missing hdrs", miss_n, YELLOW if miss_n else GREEN),
+        ("cookies", cookie_n),
+        ("findings", "%d (%d med/high)" % (len(all_f), medhigh),
+         BRED if medhigh else (YELLOW if all_f else GREEN)),
+        ("report", rp),
+    ])
+    return data
+
+
 def cmd_params(args):
     domain = norm_host(args.domain) if args.domain else None
     if args.url:
@@ -5422,6 +6030,7 @@ def cmd_all(args):
         cmd_graphql(ns)
         cmd_api(ns)
         cmd_sourcemaps(ns)
+        cmd_headers(ns)
         d = load_previous(outdir)
         d["domain"] = norm_host(args.domain)
     rp = write_report(outdir, norm_host(args.domain), d)
@@ -5456,12 +6065,17 @@ def cmd_all(args):
         sm_hi = sum(1 for a in (d.get("sourcemaps") or []) if isinstance(a, dict)
                     for f in (a.get("findings") or [])
                     if f.get("severity") in ("high", "medium"))
+        hdr_hi = sum(1 for a in (d.get("headers") or []) if isinstance(a, dict)
+                     for f in (a.get("findings") or [])
+                     if f.get("severity") in ("high", "medium"))
         rows.append(("active hits", "fuzz %d | cors %d | takeover %d"
                      % (fuzz_hi, cors_hi, take_hi),
                      BRED if (fuzz_hi or cors_hi or take_hi) else GREEN))
         rows.append(("active specs", "graphql %d | api %d | sourcemaps %d"
                      % (gql_hi, api_hi, sm_hi),
                      BRED if (gql_hi or api_hi or sm_hi) else GREEN))
+        rows.append(("active headers", "headers %d" % hdr_hi,
+                     BRED if hdr_hi else GREEN))
     rows.append(("report", rp))
     summary_box("FULL PIPELINE COMPLETE", rows)
     return d
@@ -5673,6 +6287,22 @@ def collect_outdir_findings(outdir):
                             "sourcemaps", f["type"], f.get("severity", "info"), u,
                             f.get("evidence", ""), key_extra=f.get("ref") or ""))
 
+    # headers: security header / CSP / HSTS / cookie-flag findings
+    p = os.path.join(outdir, "headers.json")
+    if os.path.exists(p):
+        obj = _read_json_file(p)
+        present.add("headers")
+        if isinstance(obj, list):
+            for row in obj:
+                if not isinstance(row, dict):
+                    continue
+                u = row.get("url") or ""
+                for f in (row.get("findings") or []):
+                    if isinstance(f, dict) and f.get("type"):
+                        records.append(_norm_record(
+                            "headers", f["type"], f.get("severity", "info"), u,
+                            f.get("evidence", ""), key_extra=f.get("ref") or ""))
+
     # params: hidden-param discovery findings (accepted params + probes)
     p = os.path.join(outdir, "params.json")
     if os.path.exists(p):
@@ -5812,7 +6442,7 @@ def cmd_diff(args):
     if summary["modules_new_only"]:
         log("  [*] new module(s) without baseline: %s" % ", ".join(summary["modules_new_only"]))
     if not summary["modules_compared"]:
-        log("  [!] no comparable findings (run recon/urls/secrets/dirs/fuzz/cors/takeover/graphql/api/jwt/sourcemaps/params first)")
+        log("  [!] no comparable findings (run recon/urls/secrets/dirs/fuzz/cors/takeover/graphql/api/jwt/sourcemaps/headers/params first)")
 
     for change, rows in (("new", diff["new_findings"]),
                          ("resolved", diff["resolved_findings"])):
@@ -5853,7 +6483,7 @@ def cmd_diff(args):
 
 RUN_MODULE_FILES = ("hosts.json", "secrets.json", "dirs.json", "fuzz.json",
                     "cors.json", "takeover.json", "graphql.json", "api.json",
-                    "jwt.json", "sourcemaps.json", "params.json")
+                    "jwt.json", "sourcemaps.json", "headers.json", "params.json")
 
 
 def _natural_key(name):
@@ -6132,7 +6762,7 @@ def cmd_history(args):
 # ------------------------------------------------------------------- watch
 
 WATCH_MODULES = ("recon", "urls", "secrets", "jwt", "takeover", "cors", "fuzz",
-                 "graphql", "api", "sourcemaps", "params")
+                 "graphql", "api", "sourcemaps", "headers", "params")
 WATCH_URL_MODULES = ("cors", "fuzz", "graphql", "api", "params")
 WATCH_URL_DEFAULT = ("cors", "fuzz", "graphql", "params")
 
@@ -6142,8 +6772,8 @@ def normalize_watch_modules(spec, url_mode, include_params=False):
 
     URL mode (`watch -u URL`) only allows URL-capable modules (cors/fuzz/graphql/api/params)
     and defaults to cors,fuzz,graphql,params. Domain mode defaults to the full pipeline
-    (recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps), plus params when
-    include_params is set. Explicit `spec` is comma-separated module names.
+    (recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps,headers), plus params
+    when include_params is set. Explicit `spec` is comma-separated module names.
     """
     if spec:
         raw = [m.strip().lower() for m in str(spec).split(",") if m.strip()]
@@ -6163,7 +6793,7 @@ def normalize_watch_modules(spec, url_mode, include_params=False):
     if url_mode:
         return list(WATCH_URL_DEFAULT), None
     base = ["recon", "urls", "secrets", "jwt", "takeover", "cors", "fuzz", "graphql",
-            "api", "sourcemaps"]
+            "api", "sourcemaps", "headers"]
     if include_params:
         base.append("params")
     return base, None
@@ -6248,7 +6878,7 @@ def cmd_watch(args):
     cmds = {"recon": cmd_recon, "urls": cmd_urls, "secrets": cmd_secrets, "jwt": cmd_jwt,
             "takeover": cmd_takeover, "cors": cmd_cors, "fuzz": cmd_fuzz,
             "graphql": cmd_graphql, "api": cmd_api, "sourcemaps": cmd_sourcemaps,
-            "params": cmd_params}
+            "headers": cmd_headers, "params": cmd_params}
     cycles = []
     total_new = total_nhm = total_resolved = 0
     cyc = 0
@@ -6519,6 +7149,66 @@ FINDING_HINTS = (
     (r"^sourcemap-",
      "Verify the exposed map is publicly reachable without authentication, summarize what source "
      "paths/secrets it reveals, and redact secrets in reports."),
+    (r"^header-csp-missing$",
+     "No Content-Security-Policy is a defense-in-depth gap, not a bug by itself; chain it with a "
+     "confirmed XSS or data-exfil vector before reporting, and capture the response headers."),
+    (r"^header-csp-report-only$",
+     "CSP Report-Only does not block anything; check whether an enforced policy exists and whether "
+     "the report-only policy would block a confirmed XSS PoC."),
+    (r"^header-csp-unsafe-inline$",
+     "The policy allows 'unsafe-inline' (no nonce/hash/strict-dynamic) so inline scripts execute. "
+     "Confirm with a harmless XSS PoC in an authorized test page and document the injection point."),
+    (r"^header-csp-unsafe-eval$",
+     "Allowing 'unsafe-eval' weakens CSP for DOM-XSS gadgets; combine with a confirmed injection "
+     "sink before reporting and note the residual risk."),
+    (r"^header-csp-wildcard$",
+     "A wildcard/unrestricted script source makes CSP easy to bypass; confirm whether an "
+     "attacker-controllable script host is reachable in scope before reporting."),
+    (r"^header-hsts-missing$",
+     "Missing HSTS on an HTTPS response is a downgrade/SSL-strip risk; confirm the site is served "
+     "over HTTPS and check whether the HTTP port redirects to HTTPS."),
+    (r"^header-hsts-short$",
+     "A short HSTS max-age limits protection; note the value and recommend >= 180 days "
+     "(15552000) once HTTPS is fully rolled out."),
+    (r"^header-hsts-no-subdomains$",
+     "Without includeSubDomains, subdomains can be downgraded; check whether any in-scope "
+     "subdomain serves plain HTTP before raising severity."),
+    (r"^header-xcto-missing$",
+     "Missing X-Content-Type-Options: nosniff can enable MIME sniffing; chain with an upload or "
+     "user-controlled content endpoint that serves attacker-controlled bytes."),
+    (r"^header-xfo-missing$",
+     "No X-Frame-Options and no CSP frame-ancestors may allow clickjacking. Confirm by framing the "
+     "page in a browser and checking that a sensitive action (state change) is reachable."),
+    (r"^header-referrer-policy-missing$",
+     "Missing Referrer-Policy is usually informational; check whether sensitive tokens appear in "
+     "URLs that leak cross-origin via Referer."),
+    (r"^header-permissions-policy-missing$",
+     "Missing Permissions-Policy is informational defense-in-depth; check whether powerful "
+     "features (camera/mic/geolocation) are used by embedded third-party frames."),
+    (r"^header-server-disclosure$",
+     "Version/banner disclosure alone is low/info; use it to map the exact version to CVEs and "
+     "test only the matching vulnerability read-only within scope."),
+    (r"^cookie-missing-secure$",
+     "Without Secure the cookie can be sent over plain HTTP. Confirm by capturing a request to "
+     "the HTTP endpoint in scope; use only your own authorized session cookie."),
+    (r"^cookie-missing-httponly$",
+     "Without HttpOnly a script can read the cookie; only report with a confirmed XSS vector "
+     "that can exfiltrate an authorized test session."),
+    (r"^cookie-samesite-missing$",
+     "Missing SameSite weakens CSRF defenses; check whether a state-changing endpoint lacks a "
+     "CSRF token and can be triggered cross-site with an authorized test account."),
+    (r"^cookie-samesite-none$",
+     "SameSite=None is usually intentional for cross-site flows; verify Secure is set and that "
+     "the endpoint has CSRF protection before reporting."),
+    (r"^cookie-prefix-misconfig$",
+     "The cookie name uses a __Host-/__Secure- prefix but violates its rules, so compliant "
+     "browsers will reject it; confirm in a browser with your own test cookie."),
+    (r"^header-",
+     "Confirm the header gap in the live response (curl -sI) and only raise severity with a "
+     "demonstrated exploit chain using authorized test sessions."),
+    (r"^cookie-",
+     "Verify the cookie attributes in the live Set-Cookie header and demonstrate impact with "
+     "your own authorized session only; never use other users' cookies."),
     (r"^secret$",
      "Verify whether the key/token is live (read-only call within scope), do not abuse it, and "
      "recommend rotation; redact the value in reports."),
@@ -7175,6 +7865,8 @@ examples:
   python bh.py api      -d example.com --max-urls 16
   python bh.py sourcemaps -u https://example.com/app.js
   python bh.py sourcemaps -d example.com --max-files 25
+  python bh.py headers  -u https://example.com
+  python bh.py headers  -d example.com --max-urls 10
   python bh.py params   -u https://example.com/search --probe
   python bh.py params   -d example.com --max-urls 3 -w params.txt
   python bh.py diff     --old ./out_before --new ./out_after --fail-on-new
@@ -7201,7 +7893,7 @@ examples:
 
     def common(sp):
         sp.add_argument("-d", "--domain", help="target domain")
-        sp.add_argument("-u", "--url", help="single target URL (dirs/secrets/sourcemaps/fuzz/cors/takeover/graphql/api/params)")
+        sp.add_argument("-u", "--url", help="single target URL (dirs/secrets/sourcemaps/headers/fuzz/cors/takeover/graphql/api/params)")
         sp.add_argument("-o", "--out", help="output directory")
         sp.add_argument("--proxy", help="http(s) proxy, e.g. http://127.0.0.1:8080")
         sp.add_argument("--timeout", type=int, default=None,
@@ -7309,6 +8001,12 @@ examples:
     sp.add_argument("--no-guess", action="store_true",
                     help="skip guessing <js>.map when no sourceMappingURL is declared")
 
+    sp = sub.add_parser("headers",
+                        help="HTTP security header, CSP, HSTS and cookie-flag audit (read-only GET)")
+    common(sp)
+    sp.add_argument("--max-urls", type=int, default=None,
+                    help="max candidate homepage URLs to audit when using -d (default 10)")
+
     sp = sub.add_parser("params", help="hidden query-parameter discovery (baseline vs random control)")
     common(sp)
     sp.add_argument("-w", "--wordlist", help="param-name wordlist (default builtin common names)")
@@ -7362,7 +8060,7 @@ examples:
     sp.add_argument("--interval", type=float, default=0.0,
                     help="seconds to wait between cycles (default 0)")
     sp.add_argument("--modules", metavar="LIST",
-                    help="comma list: recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps,params "
+                    help="comma list: recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps,headers,params "
                          "(default domain: full pipeline; -u: cors,fuzz,graphql,params)")
     sp.add_argument("--params", action="store_true",
                     help="include hidden-param discovery in the default domain pipeline")
@@ -7424,7 +8122,7 @@ examples:
     sp.add_argument("--limit", type=int, default=5000)
     sp.add_argument("--max-js", type=int, default=150)
     sp.add_argument("--active", action="store_true",
-                    help="also run takeover + cors + fuzz + graphql + api + sourcemaps after recon/urls/secrets")
+                    help="also run takeover + cors + fuzz + graphql + api + sourcemaps + headers after recon/urls/secrets")
     sp.add_argument("--max-urls", type=int, default=None,
                     help="max URLs for cors/fuzz when --active (default 10)")
     sp.add_argument("--max-params", type=int, default=None,
@@ -7499,7 +8197,7 @@ def main():
                                          getattr(args, "user_agent", None))
 
     if args.cmd in ("recon", "urls", "secrets", "all", "fuzz", "cors", "takeover",
-                    "graphql", "api", "sourcemaps", "params", "watch") \
+                    "graphql", "api", "sourcemaps", "headers", "params", "watch") \
             and not args.domain and not args.url:
         p.error("--domain or --url required")
     if args.cmd == "history" and not (getattr(args, "runs", None) or getattr(args, "root", None)):
@@ -7547,7 +8245,8 @@ def main():
         result = {"recon": cmd_recon, "urls": cmd_urls, "secrets": cmd_secrets,
                   "jwt": cmd_jwt, "dirs": cmd_dirs, "fuzz": cmd_fuzz, "cors": cmd_cors,
                   "takeover": cmd_takeover, "graphql": cmd_graphql, "api": cmd_api,
-                  "sourcemaps": cmd_sourcemaps, "params": cmd_params, "diff": cmd_diff,
+                  "sourcemaps": cmd_sourcemaps, "headers": cmd_headers,
+                  "params": cmd_params, "diff": cmd_diff,
                   "history": cmd_history, "watch": cmd_watch, "export": cmd_export,
                   "all": cmd_all}[args.cmd](args)
     except KeyboardInterrupt:

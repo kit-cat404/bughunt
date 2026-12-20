@@ -38,6 +38,7 @@ jobs:
           python bh.py api -h
           python bh.py jwt -h
           python bh.py sourcemaps -h
+          python bh.py headers -h
           python bh.py params -h
           python bh.py diff -h
           python bh.py history -h
@@ -294,9 +295,9 @@ jobs:
 
           # v1.7: watch module selection + cycle args
           wm, werr = bh.normalize_watch_modules(None, False, False)
-          assert werr is None and wm == ["recon", "urls", "secrets", "jwt", "takeover", "cors", "fuzz", "graphql", "api", "sourcemaps"], wm
+          assert werr is None and wm == ["recon", "urls", "secrets", "jwt", "takeover", "cors", "fuzz", "graphql", "api", "sourcemaps", "headers"], wm
           wm, werr = bh.normalize_watch_modules(None, False, True)
-          assert wm[-2:] == ["sourcemaps", "params"] and len(wm) == 11 and "jwt" in wm, wm
+          assert wm[-2:] == ["headers", "params"] and len(wm) == 12 and "jwt" in wm, wm
           wm, werr = bh.normalize_watch_modules(None, True, False)
           assert wm == ["cors", "fuzz", "graphql", "params"], wm
           wm, werr = bh.normalize_watch_modules("params, fuzz,cors", True, False)
@@ -633,12 +634,12 @@ jobs:
                   "openapi-sensitive-endpoint", "openapi-sensitive-unauth-endpoint"]
               h9 = bh.compute_history([new9, old9])
               assert h9["timeline"][1]["new_high_medium"] == 1 and "api" in h9["timeline"][0]["modules"]
-              assert bh.RUN_MODULE_FILES[-4] == "api.json" and bh.RUN_MODULE_FILES[-3] == "jwt.json"
+              assert bh.RUN_MODULE_FILES[-5] == "api.json" and bh.RUN_MODULE_FILES[-4] == "jwt.json"
 
           wm9, werr9 = bh.normalize_watch_modules(None, False, False)
-          assert "api" in wm9 and wm9[-3:] == ["graphql", "api", "sourcemaps"], wm9
+          assert "api" in wm9 and wm9[-4:] == ["graphql", "api", "sourcemaps", "headers"], wm9
           wm9, werr9 = bh.normalize_watch_modules(None, False, True)
-          assert wm9[-2:] == ["sourcemaps", "params"] and len(wm9) == 11, wm9
+          assert wm9[-2:] == ["headers", "params"] and len(wm9) == 12, wm9
           wm9, werr9 = bh.normalize_watch_modules("api,fuzz", True, False)
           assert werr9 is None and wm9 == ["fuzz", "api"], (wm9, werr9)
           wm9, werr9 = bh.normalize_watch_modules("api", True, False)
@@ -742,7 +743,7 @@ jobs:
               with open(_wlp, "w", encoding="utf-8") as f:
                   f.write("# c" + chr(10) + " alpha " + chr(10) + chr(10) + "beta" + chr(10))
               assert bh.load_jwt_wordlist(_wlp) == ["alpha", "beta"]
-          assert len(bh.FINDING_HINTS) == 47
+          assert len(bh.FINDING_HINTS) == 67
           for _t in ("jwt-alg-none", "jwt-unsigned", "jwt-weak-secret", "jwt-missing-exp",
                      "jwt-expired", "jwt-long-lived", "jwt-not-yet-valid", "jwt-kid-header",
                      "jwt-remote-key-header", "jwt-privileged-claims", "jwt-pii-claims",
@@ -774,7 +775,7 @@ jobs:
               assert "## JWT Analysis" in _rt and "| JWTs analyzed | 2 |" in _rt
               assert "| JWT findings | %d |" % len(_jr) in _rt
               assert "Tokens signed with a cracked HMAC secret" in _rt
-              assert "authorized test account" in _rt and "11. Re-run later" in _rt
+              assert "authorized test account" in _rt and "12. Re-run later" in _rt
               _rdir = _os.path.join(td, "jwt_redact")
               _os.makedirs(_rdir)
               _rtok = _mkjwt({"sub": "r", "exp": _now + 3600}, secret="secret")
@@ -841,9 +842,9 @@ jobs:
 
           wm10, werr10 = bh.normalize_watch_modules(None, False, False)
           assert wm10 == ["recon", "urls", "secrets", "jwt", "takeover", "cors", "fuzz",
-                          "graphql", "api", "sourcemaps"], wm10
+                          "graphql", "api", "sourcemaps", "headers"], wm10
           wm10, werr10 = bh.normalize_watch_modules(None, False, True)
-          assert wm10[-2:] == ["sourcemaps", "params"] and len(wm10) == 11 and "jwt" in wm10, wm10
+          assert wm10[-2:] == ["headers", "params"] and len(wm10) == 12 and "jwt" in wm10, wm10
           wm10, werr10 = bh.normalize_watch_modules("jwt", True, False)
           assert wm10 is None and "require --domain" in werr10, werr10
           wm10, werr10 = bh.normalize_watch_modules("jwt,params", False, False)
@@ -854,7 +855,7 @@ jobs:
                                               "--no-crack", "--max-tokens", "5", "--json"])
           assert _jp.cmd == "jwt" and _jp.token == ["a.b.c", "d.e.f"] and _jp.no_crack is True
           assert _jp.max_tokens == 5 and _jp.json is True and _jp.out is None
-          assert bh.RUN_MODULE_FILES[-4:] == ("api.json", "jwt.json", "sourcemaps.json", "params.json")
+          assert bh.RUN_MODULE_FILES[-5:] == ("api.json", "jwt.json", "sourcemaps.json", "headers.json", "params.json")
           _src_all = __import__("inspect").getsource(bh.cmd_all)
           assert "cmd_jwt(" in _src_all and "jwt findings" in _src_all
 
@@ -1038,7 +1039,7 @@ jobs:
                                encoding="utf-8").read()
                   assert "## Source Map Exposure" in _rt11 and "| Source maps found | 1 |" in _rt11
                   assert "| Source map findings | 5 |" in _rt11
-                  assert "10. For exposed source maps" in _rt11 and "11. Re-run later" in _rt11
+                  assert "10. For exposed source maps" in _rt11 and "12. Re-run later" in _rt11
                   assert _jwt11 not in _rt11 and "(redacted)" in _rt11
 
                   # domain mode from urls.json + out-of-scope filter + stale removal on re-run
@@ -1128,7 +1129,7 @@ jobs:
           assert _wm11 is None and "require --domain" in _we11, _we11
           _wm11, _we11 = bh.normalize_watch_modules("sourcemaps", False, False)
           assert _wm11 == ["sourcemaps"] and _we11 is None
-          assert bh.WATCH_MODULES[-3:] == ("api", "sourcemaps", "params")
+          assert bh.WATCH_MODULES[-3:] == ("sourcemaps", "headers", "params")
           assert "sourcemaps" not in bh.WATCH_URL_MODULES
           _ap11 = bh.build_parser().parse_args(["all", "-d", "example.com", "--active"])
           assert _ap11.max_files is None and _ap11.no_guess is False
@@ -1136,6 +1137,396 @@ jobs:
           assert "cmd_sourcemaps(ns)" in _src_sm11 and "sourcemaps %d" in _src_sm11
           assert _src_sm11.index("cmd_api(ns)") < _src_sm11.index("cmd_sourcemaps(ns)")
           assert "sourcemaps" in __import__("inspect").getsource(bh.cmd_diff)
+
+          # v1.12: HTTP security header / CSP / HSTS / cookie-flag audit (unit + local HTTP E2E)
+          import subprocess as _sp12, contextlib as _ctx12, io as _io12, copy as _copy12
+          import threading as _th12, urllib.parse as _up12
+          from http.server import BaseHTTPRequestHandler as _HM12, ThreadingHTTPServer as _HS12
+          _pol12 = bh._headers_parse_csp("default-src 'self'; script-src 'none' 'self'; script-src *")
+          assert _pol12["script-src"] == ["'none'", "'self'"] and _pol12["default-src"] == ["'self'"]
+          assert bh._headers_csp_source({"default-src": ["'self'"], "script-src": ["'none'"]}) == (
+              "script-src", ["'none'"])
+          assert bh._headers_csp_source({"script-src-elem": ["'none'"], "script-src": ["*"]}) == (
+              "script-src-elem", ["'none'"])
+          assert bh._headers_csp_source({}) == (None, [])
+          _a12 = bh._headers_analyze_csp(["script-src 'unsafe-inline' 'unsafe-eval' *"])
+          assert _a12["unsafe_inline"] and _a12["unsafe_eval"] and _a12["wildcard"], _a12
+          _a12 = bh._headers_analyze_csp(["script-src 'nonce-abc' 'unsafe-inline'"])
+          assert not _a12["unsafe_inline"] and _a12["nonce_or_hash"], _a12
+          _a12 = bh._headers_analyze_csp(["img-src 'self'"])
+          assert _a12["wildcard"] and not _a12["unsafe_inline"], _a12
+          _a12 = bh._headers_analyze_csp(["script-src 'unsafe-inline'", "script-src 'nonce-x'"])
+          assert not _a12["unsafe_inline"] and _a12["nonce_or_hash"] and _a12["policies"] == 2, _a12
+          _a12 = bh._headers_analyze_csp(["script-src 'unsafe-inline'", "default-src 'self'"])
+          assert not _a12["unsafe_inline"], _a12
+          _a12 = bh._headers_analyze_csp(["frame-ancestors 'none'"])
+          assert _a12["frame_ancestors"] is True
+          assert bh._headers_analyze_csp(["frame-ancestors *"])["frame_ancestors"] is False
+          assert bh._headers_analyze_csp([])["present"] is False
+          _h12 = bh._headers_parse_hsts("max-age=31536000; includeSubDomains; preload")
+          assert _h12["present"] and _h12["max_age"] == 31536000 and _h12["include_subdomains"] and _h12["preload"]
+          _h12 = bh._headers_parse_hsts('max-age="300"')
+          assert _h12["max_age"] == 300 and not _h12["include_subdomains"], _h12
+          assert bh._headers_parse_hsts("")["present"] is False
+          _c12 = bh._headers_parse_cookie("sid=SECRETVALUE; Path=/; Secure; HttpOnly; SameSite=Lax")
+          assert _c12["name"] == "sid" and _c12["secure"] and _c12["httponly"] and _c12["samesite"] == "lax"
+          assert _c12["session"] and _c12["sensitive"] and "value" not in _c12
+          assert "SECRETVALUE" not in _json.dumps(_c12)
+          _c12 = bh._headers_parse_cookie("theme=dark")
+          assert _c12["session"] and not _c12["sensitive"] and not _c12["secure"], _c12
+          _c12 = bh._headers_parse_cookie("__Host-token=abc; Secure; Path=/")
+          assert _c12["prefix"] == "__Host-" and _c12["sensitive"], _c12
+          assert bh._headers_parse_cookie("__Secure-x=1")["prefix"] == "__Secure-"
+          assert bh._headers_parse_cookie("noequals") is None
+          assert bh._headers_parse_cookie("=val") is None
+          _c12 = bh._headers_parse_cookie("a=1; Max-Age=3600")
+          assert _c12["max_age"] == 3600 and not _c12["session"], _c12
+          assert bh._headers_parse_cookie("a=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT")["session"] is False
+          _rec12 = bh._headers_build_record("https://x.test/", 200,
+                                            {"strict-transport-security": "max-age=300"}, [])
+          _t12 = [f["type"] for f in _rec12["findings"]]
+          assert "header-hsts-short" in _t12 and "header-hsts-no-subdomains" in _t12, _t12
+          assert "header-csp-missing" in _t12 and "header-hsts-missing" not in _t12, _t12
+          _rec12 = bh._headers_build_record("https://x.test/", 200, {}, [])
+          assert "header-hsts-missing" in [f["type"] for f in _rec12["findings"]]
+          _good12 = bh._headers_build_record(
+              "https://x.test/", 200,
+              {"strict-transport-security": "max-age=31536000; includeSubDomains",
+               "content-security-policy": "default-src 'self'; frame-ancestors 'none'",
+               "x-frame-options": "DENY", "x-content-type-options": "nosniff",
+               "referrer-policy": "no-referrer", "permissions-policy": "geolocation=()"}, [])
+          assert _good12["findings"] == [] and _good12["missing"] == [], _good12
+          _rec12 = bh._headers_build_record(
+              "https://x.test/", 200, {"content-security-policy-report-only": "script-src 'unsafe-inline' *"}, [])
+          assert _rec12["csp"]["enforced"] == 0 and _rec12["csp"]["report_only"] == 1
+          assert "header-csp-report-only" in [f["type"] for f in _rec12["findings"]]
+          assert "header-csp-unsafe-inline" not in [f["type"] for f in _rec12["findings"]]
+          _many12 = ["c%d=v%d; Path=/" % (i, i) for i in range(60)]
+          _rec12 = bh._headers_build_record(
+              "https://x.test/", 200,
+              {"strict-transport-security": "max-age=31536000; includeSubDomains",
+               "content-security-policy": "default-src 'self'; frame-ancestors 'none'",
+               "x-frame-options": "DENY", "x-content-type-options": "nosniff",
+               "referrer-policy": "no-referrer", "permissions-policy": "geolocation=()"},
+              _many12)
+          assert len(_rec12["cookies"]) == bh.HEADERS_MAX_COOKIES == 50
+          assert _rec12["findings_truncated"] is True and len(_rec12["findings"]) == bh.HEADERS_MAX_FINDINGS == 80
+          _rk12 = [bh.HEADERS_SEV_ORDER[f["severity"]] for f in _rec12["findings"]]
+          assert _rk12 == sorted(_rk12)
+          assert "v0" not in _json.dumps(_rec12) and "v59" not in _json.dumps(_rec12)
+          assert len(bh.FINDING_HINTS) == 67
+          for _hint_t12 in ("header-csp-missing", "header-csp-report-only", "header-csp-unsafe-inline",
+                            "header-csp-unsafe-eval", "header-csp-wildcard", "header-hsts-missing",
+                            "header-hsts-short", "header-hsts-no-subdomains", "header-xcto-missing",
+                            "header-xfo-missing", "header-referrer-policy-missing",
+                            "header-permissions-policy-missing", "header-server-disclosure",
+                            "cookie-missing-secure", "cookie-missing-httponly", "cookie-samesite-missing",
+                            "cookie-samesite-none", "cookie-prefix-misconfig", "header-future", "cookie-future"):
+              assert bh.finding_hint(_hint_t12) != bh.EXPORT_FALLBACK_HINT, _hint_t12
+          assert "authorized" in bh.finding_hint("cookie-missing-httponly").lower()
+          assert "authorized" in bh.finding_hint("cookie-future").lower()
+
+          _weak12 = [
+              ("Content-Security-Policy", "script-src 'self' 'unsafe-inline' 'unsafe-eval' *"),
+              ("Server", "nginx/1.18.0"), ("X-Powered-By", "PHP/7.4.3"),
+              ("Set-Cookie", "session=SESS_SECRET_1; Path=/"),
+              ("Set-Cookie", "theme=THEME_SECRET_2"),
+              ("Set-Cookie", "__Host-bad=HOST_SECRET_3; Secure; Domain=example.com; Path=/api"),
+              ("Set-Cookie", "auth=AUTH_SECRET_4; Secure; HttpOnly; SameSite=None")]
+          _strong12 = [
+              ("Content-Security-Policy",
+               "default-src 'self'; script-src 'nonce-abc123'; frame-ancestors 'none'; object-src 'none'"),
+              ("Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload"),
+              ("X-Frame-Options", "DENY"), ("X-Content-Type-Options", "nosniff"),
+              ("Referrer-Policy", "no-referrer"), ("Permissions-Policy", "geolocation=()"),
+              ("Set-Cookie", "session=STRONG_SECRET; Path=/; Secure; HttpOnly; SameSite=Lax")]
+          _weak_types12 = ["header-csp-unsafe-inline", "header-csp-unsafe-eval", "header-csp-wildcard",
+                           "header-xfo-missing", "header-xcto-missing", "header-referrer-policy-missing",
+                           "header-permissions-policy-missing", "header-server-disclosure",
+                           "header-server-disclosure", "cookie-missing-secure", "cookie-missing-secure",
+                           "cookie-missing-httponly", "cookie-missing-httponly", "cookie-missing-httponly",
+                           "cookie-samesite-missing", "cookie-samesite-missing", "cookie-samesite-missing",
+                           "cookie-samesite-none", "cookie-prefix-misconfig"]
+          _secrets12 = ["SESS_SECRET_1", "THEME_SECRET_2", "HOST_SECRET_3", "AUTH_SECRET_4",
+                        "STRONG_SECRET", "ERRVAL"]
+          _hstate12 = {"root": "weak"}
+          class _HD12(_HM12):
+              protocol_version = "HTTP/1.1"
+              def log_message(self, *a): pass
+              def send_response(self, code, message=None):
+                  self.send_response_only(code, message)
+                  self.send_header("Date", self.date_time_string())
+              def _s12(self, code, body=b"ok", headers=None):
+                  self.send_response(code)
+                  self.send_header("Content-Type", "text/html")
+                  self.send_header("Content-Length", str(len(body)))
+                  for k, v in (headers or []):
+                      self.send_header(k, v)
+                  self.send_header("Connection", "close")
+                  self.end_headers()
+                  self.wfile.write(body)
+              def do_GET(self):
+                  p = _up12.urlparse(self.path).path
+                  if p == "/":
+                      if _hstate12["root"] == "off":
+                          self._s12(503, b"just a moment...", [("cf-mitigated", "challenge")]); return
+                      self._s12(200, b"root", _weak12); return
+                  if p == "/strong":
+                      self._s12(200, b"ok", _strong12); return
+                  if p == "/weak":
+                      self._s12(200, b"ok", _weak12); return
+                  if p == "/reportonly":
+                      self._s12(200, b"ok", [("Content-Security-Policy-Report-Only", "default-src 'self'")]); return
+                  if p == "/bare":
+                      self._s12(200, b"ok", []); return
+                  if p == "/framed":
+                      self._s12(200, b"ok", [("Content-Security-Policy", "default-src 'self'; frame-ancestors 'self'")]); return
+                  if p == "/challenge":
+                      self._s12(403, b"Just a moment...", [("Content-Security-Policy", "default-src *")]); return
+                  if p == "/challenge-header":
+                      self._s12(403, b"blocked", [("cf-mitigated", "challenge")]); return
+                  if p == "/dupcsp":
+                      self._s12(200, b"ok", [("Content-Security-Policy", "script-src 'unsafe-inline'"),
+                                             ("Content-Security-Policy", "script-src 'nonce-xyz'")]); return
+                  if p == "/many":
+                      self._s12(200, b"ok", [("Set-Cookie", "c%d=v%d; Path=/" % (i, i)) for i in range(60)]); return
+                  if p == "/redir":
+                      self._s12(302, b"", [("Location", "/strong")]); return
+                  if p == "/err":
+                      self._s12(500, b"oops", [("Set-Cookie", "sid=ERRVAL; Path=/"), ("X-Powered-By", "Express")]); return
+                  self._s12(404, b"nf", [])
+          _srv12 = _HS12(("127.0.0.1", 0), _HD12)
+          _th12.Thread(target=_srv12.serve_forever, daemon=True).start()
+          _base12 = "http://127.0.0.1:%d" % _srv12.server_address[1]
+          try:
+              _st12, _hdr12, _ck12, _fin12, _bd12 = bh._headers_get(_base12 + "/weak", timeout=5)
+              assert _st12 == 200 and len(_ck12) == 4, (_st12, _ck12)
+              _st12, _hdr12, _ck12, _fin12, _bd12 = bh._headers_get(_base12 + "/dupcsp", timeout=5)
+              assert "unsafe-inline" in _hdr12["content-security-policy"] and "nonce-xyz" in _hdr12["content-security-policy"]
+              _r12 = bh.audit_headers_url(_base12 + "/strong", timeout=5)
+              assert _r12 and _r12["findings"] == [] and _r12["missing"] == [], _r12
+              assert _r12["csp"]["nonce_or_hash"] and _r12["csp"]["frame_ancestors"]
+              assert _r12["hsts"]["max_age"] == 31536000 and _r12["cookies"][0]["name"] == "session"
+              assert _r12["cookies"][0]["sensitive"] is True and "STRONG_SECRET" not in _json.dumps(_r12)
+              _r12 = bh.audit_headers_url(_base12 + "/weak", timeout=5)
+              assert sorted(f["type"] for f in _r12["findings"]) == sorted(_weak_types12)
+              assert len(_r12["findings"]) == 19
+              assert _r12["csp"]["unsafe_inline"] and _r12["csp"]["unsafe_eval"] and _r12["csp"]["wildcard"]
+              assert [c["name"] for c in _r12["cookies"]] == ["session", "theme", "__Host-bad", "auth"]
+              assert _r12["cookies"][2]["prefix"] == "__Host-" and _r12["cookies"][2]["domain"] == "example.com"
+              _refs12 = [f["ref"] for f in _r12["findings"]]
+              assert len(set(_refs12)) == len(_refs12) and "cookie:session#0:secure" in _refs12
+              assert "cookie:__Host-bad#2:prefix" in _refs12 and "header:server" in _refs12
+              _rr12 = [bh.HEADERS_SEV_ORDER[f["severity"]] for f in _r12["findings"]]
+              assert _rr12 == sorted(_rr12)
+              for _s12 in _secrets12:
+                  assert _s12 not in _json.dumps(_r12), _s12
+              _r12 = bh.audit_headers_url(_base12 + "/reportonly", timeout=5)
+              assert _r12["csp"]["enforced"] == 0 and _r12["csp"]["report_only"] == 1
+              assert "header-csp-report-only" in [f["type"] for f in _r12["findings"]]
+              assert "header-csp-missing" not in [f["type"] for f in _r12["findings"]]
+              _r12 = bh.audit_headers_url(_base12 + "/bare", timeout=5)
+              assert sorted(f["type"] for f in _r12["findings"]) == sorted([
+                  "header-csp-missing", "header-xfo-missing", "header-xcto-missing",
+                  "header-referrer-policy-missing", "header-permissions-policy-missing"])
+              assert _r12["missing"] == ["Content-Security-Policy", "X-Frame-Options",
+                                         "X-Content-Type-Options", "Referrer-Policy", "Permissions-Policy"]
+              _r12 = bh.audit_headers_url(_base12 + "/framed", timeout=5)
+              assert "header-xfo-missing" not in [f["type"] for f in _r12["findings"]]
+              assert "X-Frame-Options" in _r12["missing"]
+              _r12 = bh.audit_headers_url(_base12 + "/dupcsp", timeout=5)
+              assert _r12["csp"]["enforced"] == 2 and not _r12["csp"]["unsafe_inline"] and _r12["csp"]["nonce_or_hash"]
+              assert bh.audit_headers_url(_base12 + "/challenge", timeout=5) is None
+              assert bh.audit_headers_url(_base12 + "/challenge-header", timeout=5) is None
+              _r12 = bh.audit_headers_url(_base12 + "/redir", timeout=5)
+              assert _r12["url"] == _base12 + "/redir" and _r12["final_url"] == _base12 + "/strong"
+              assert _r12["status"] == 200 and _r12["findings"] == []
+              _r12 = bh.audit_headers_url(_base12 + "/err", timeout=5)
+              assert _r12["status"] == 500 and "ERRVAL" not in _json.dumps(_r12)
+              assert "header-server-disclosure" in [f["type"] for f in _r12["findings"]]
+              _r12 = bh.audit_headers_url(_base12 + "/many", timeout=5)
+              assert len(_r12["cookies"]) == 50 and _r12["findings_truncated"] and len(_r12["findings"]) == 80
+
+              # candidates: cached live hosts first, live_discover bases, in-scope only, fallback, cap
+              with _tempfile.TemporaryDirectory() as td:
+                  with open(_os.path.join(td, "hosts.json"), "w", encoding="utf-8") as _f:
+                      _json.dump([{"host": "example.com", "url": "https://example.com/x", "status": 200},
+                                  {"host": "evil.tld", "url": "https://evil.tld/", "status": 200},
+                                  {"host": "dead.example.com", "status": 0}], _f)
+                  _od12 = bh.live_discover
+                  bh.live_discover = lambda domain, timeout=12, max_pages=5: (
+                      {"https://sub.example.com/a", "http://example.com:8080/b", "https://evil.tld/c"}, {})
+                  try:
+                      _cd12, _cs12 = bh._headers_candidates("example.com", td, timeout=3, max_urls=10)
+                      assert _cd12 == ["https://example.com/", "http://example.com:8080/",
+                                       "https://sub.example.com/"], _cd12
+                      assert _cs12 == {"cached_hosts": 1, "live_bases": 2}, _cs12
+                      assert len(bh._headers_candidates("example.com", td, timeout=3, max_urls=2)[0]) == 2
+                  finally:
+                      bh.live_discover = _od12
+              with _tempfile.TemporaryDirectory() as td:
+                  _od12 = bh.live_discover
+                  bh.live_discover = lambda domain, timeout=12, max_pages=5: (set(), {})
+                  try:
+                      _cd12, _cs12 = bh._headers_candidates("example.com", td, timeout=3, max_urls=10)
+                      assert _cd12 == ["https://example.com/", "https://www.example.com/"], _cd12
+                      assert _cs12 == {"cached_hosts": 0, "live_bases": 0}, _cs12
+                  finally:
+                      bh.live_discover = _od12
+
+              # CLI JSON/quiet + stored outputs + report + collect/export
+              _env12 = dict(_os.environ); _env12["PYTHONIOENCODING"] = "utf-8"; _env12["NO_COLOR"] = "1"
+              with _tempfile.TemporaryDirectory() as td:
+                  _hd_out12 = _os.path.join(td, "hdr_out")
+                  _p12 = _sp12.run([sys.executable, "bh.py", "headers", "-u", _base12 + "/weak",
+                                    "-o", _hd_out12, "--timeout", "5", "--json", "--quiet"],
+                                   capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", env=_env12)
+                  assert _p12.returncode == 0, _p12.stdout + _p12.stderr
+                  _ev12 = [_json.loads(x) for x in _p12.stdout.splitlines() if x.strip()]
+                  _au12 = [x for x in _ev12 if x["event"] == "header_audit"]
+                  _fn12 = [x for x in _ev12 if x["event"] == "finding"]
+                  assert len(_au12) == 1 and len(_fn12) == 19, (len(_au12), len(_fn12))
+                  assert _au12[0]["module"] == "headers" and _au12[0]["status"] == 200
+                  assert _au12[0]["findings_count"] == 19 and _au12[0]["cookie_count"] == 4
+                  assert _au12[0]["csp"]["unsafe_inline"] is True and _au12[0]["url"] == _base12 + "/weak"
+                  assert sorted(x["type"] for x in _fn12) == sorted(_weak_types12)
+                  for _s12 in _secrets12:
+                      assert _s12 not in _p12.stdout and _s12 not in _p12.stderr, _s12
+                  _raw12 = open(_os.path.join(_hd_out12, "headers.json"), encoding="utf-8").read()
+                  _rows12 = _json.loads(_raw12)
+                  assert len(_rows12) == 1 and _rows12[0]["url"] == _base12 + "/weak"
+                  assert len(_rows12[0]["cookies"]) == 4
+                  assert all("value" not in c for c in _rows12[0]["cookies"])
+                  for _s12 in _secrets12:
+                      assert _s12 not in _raw12, _s12
+                  _rep12 = open(_os.path.join(_hd_out12, "report.md"), encoding="utf-8").read()
+                  assert "## HTTP Header & Cookie Audit" in _rep12
+                  assert "| Header audits | 1 |" in _rep12 and "| Header audit findings | 19 |" in _rep12
+                  assert "11. For header/cookie findings" in _rep12 and "12. Re-run later" in _rep12
+                  assert "| `session` | **no** | **no** | - | / | - | yes |" in _rep12
+                  for _s12 in _secrets12:
+                      assert _s12 not in _rep12, _s12
+                  _rr12, _rm12 = bh.collect_outdir_findings(_hd_out12)
+                  assert _rm12 == {"headers"} and len(_rr12) == 19, (_rm12, len(_rr12))
+                  assert len({r["key"] for r in _rr12}) == 19
+                  assert {r["module"] for r in _rr12} == {"headers"}
+                  _ex12 = bh.build_export_items(_hd_out12, only="headers")
+                  assert _ex12["summary"]["total"] == 19 and _ex12["summary"]["by_module"] == {"headers": 19}
+                  assert all(it["hint"] != bh.EXPORT_FALLBACK_HINT for it in _ex12["items"])
+
+                  _out_s12 = _os.path.join(td, "hdr_strong")
+                  _p12 = _sp12.run([sys.executable, "bh.py", "headers", "-u", _base12 + "/strong",
+                                    "-o", _out_s12, "--timeout", "5", "--json", "--quiet"],
+                                   capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", env=_env12)
+                  assert _p12.returncode == 0, _p12.stdout + _p12.stderr
+                  _ev12 = [_json.loads(x) for x in _p12.stdout.splitlines() if x.strip()]
+                  assert len([x for x in _ev12 if x["event"] == "finding"]) == 0
+                  assert len([x for x in _ev12 if x["event"] == "header_audit"]) == 1
+                  _rows_s12 = _json.load(open(_os.path.join(_out_s12, "headers.json"), encoding="utf-8"))
+                  assert _rows_s12[0]["findings"] == [] and _rows_s12[0]["status"] == 200
+                  _rep_s12 = open(_os.path.join(_out_s12, "report.md"), encoding="utf-8").read()
+                  assert "| `session` | yes | yes | lax | / | - | yes |" in _rep_s12
+                  assert "STRONG_SECRET" not in _rep_s12
+
+                  _p12 = _sp12.run([sys.executable, "bh.py", "headers", "-u", _base12 + "/weak",
+                                    "-o", _os.path.join(td, "hdr_q"), "--timeout", "5", "--quiet"],
+                                   capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", env=_env12)
+                  assert _p12.returncode == 0, _p12.stdout + _p12.stderr
+                  assert "[!]" in _p12.stdout and "HEADER AUDIT COMPLETE" not in _p12.stdout
+                  for _s12 in _secrets12:
+                      assert _s12 not in _p12.stdout and _s12 not in _p12.stderr, _s12
+
+                  # domain mode from hosts.json + stale removal when root turns into a challenge
+                  _dom12 = _os.path.join(td, "hdr_domain")
+                  _os.makedirs(_dom12)
+                  with open(_os.path.join(_dom12, "hosts.json"), "w", encoding="utf-8") as _f:
+                      _json.dump([{"host": "127.0.0.1", "url": _base12 + "/", "status": 200}], _f)
+                  _od12 = bh.live_discover
+                  bh.live_discover = lambda domain, timeout=12, max_pages=5: (set(), {})
+                  try:
+                      _ad12 = bh.build_parser().parse_args(
+                          ["headers", "-d", "127.0.0.1", "-o", _dom12, "--timeout", "5",
+                           "--max-urls", "5", "--quiet"])
+                      with _ctx12.redirect_stdout(_io12.StringIO()):
+                          bh.cmd_headers(_ad12)
+                      _drows12 = _json.load(open(_os.path.join(_dom12, "headers.json"), encoding="utf-8"))
+                      assert [r["url"] for r in _drows12] == [_base12 + "/"], _drows12
+                      assert _drows12[0]["status"] == 200 and len(_drows12[0]["findings"]) == 19
+                      _hstate12["root"] = "off"
+                      with _ctx12.redirect_stdout(_io12.StringIO()):
+                          bh.cmd_headers(_ad12)
+                      assert _json.load(open(_os.path.join(_dom12, "headers.json"), encoding="utf-8")) == []
+                  finally:
+                      _hstate12["root"] = "weak"
+                      bh.live_discover = _od12
+
+                  # diff + history on headers findings
+                  _old12, _new12 = _os.path.join(td, "h_old"), _os.path.join(td, "h_new")
+                  _os.makedirs(_old12); _os.makedirs(_new12)
+                  _hrec12 = _copy12.deepcopy(_rows12[0])
+                  with open(_os.path.join(_old12, "headers.json"), "w", encoding="utf-8") as _f:
+                      _json.dump([_hrec12], _f)
+                  _hkeep12 = _copy12.deepcopy(_hrec12)
+                  _hkeep12["findings"] = [x for x in _hkeep12["findings"]
+                                          if x["type"] not in ("cookie-missing-secure", "header-csp-unsafe-inline")]
+                  with open(_os.path.join(_new12, "headers.json"), "w", encoding="utf-8") as _f:
+                      _json.dump([_hkeep12], _f)
+                  _orr12, _om12 = bh.collect_outdir_findings(_old12)
+                  _nrr12, _nm12 = bh.collect_outdir_findings(_new12)
+                  _dd12 = bh.compute_diff(_orr12, _nrr12, _om12, _nm12, only="headers")
+                  assert _dd12["summary"]["new"] == 0 and _dd12["summary"]["resolved"] == 3, _dd12["summary"]
+                  assert _dd12["summary"]["unchanged"] == 16, _dd12["summary"]
+                  assert sorted(x["type"] for x in _dd12["resolved_findings"]) == [
+                      "cookie-missing-secure", "cookie-missing-secure", "header-csp-unsafe-inline"]
+                  _hh12 = bh.compute_history([_old12, _new12], only="headers")
+                  assert _hh12["summary"]["runs"] == 2 and _hh12["summary"]["total_resolved_events"] == 3
+
+                  # watch cycle with headers module, seeded from hosts.json
+                  _seed12 = _os.path.join(td, "h_seed")
+                  _os.makedirs(_seed12)
+                  with open(_os.path.join(_seed12, "hosts.json"), "w", encoding="utf-8") as _f:
+                      _json.dump([{"host": "127.0.0.1", "url": _base12 + "/", "status": 200}], _f)
+                  _wr12 = _os.path.join(td, "h_watch")
+                  _pw12 = _sp12.run([sys.executable, "bh.py", "watch", "-d", "127.0.0.1",
+                                     "--root", _wr12, "--seed", _seed12, "--modules", "headers",
+                                     "--iterations", "1", "--timeout", "3", "--max-urls", "2"],
+                                    capture_output=True, text=True, encoding="utf-8",
+                                    errors="replace", env=_env12)
+                  assert _pw12.returncode == 0, _pw12.stdout + _pw12.stderr
+                  _cr12 = [x for x in _os.listdir(_wr12) if x.startswith("run-")]
+                  assert len(_cr12) == 1, _cr12
+                  _wrows12 = _json.load(open(_os.path.join(_wr12, _cr12[0], "headers.json"), encoding="utf-8"))
+                  assert len(_wrows12) == 1 and _wrows12[0]["url"] == _base12 + "/" and _wrows12[0]["status"] == 200
+                  for _s12 in _secrets12:
+                      assert _s12 not in _json.dumps(_wrows12), _s12
+                  _wh12 = _json.load(open(_os.path.join(_wr12, "history", "history.json"), encoding="utf-8"))
+                  assert any(x["module"] == "headers" and x["type"] == "header-csp-unsafe-inline"
+                             for x in _wh12["open_findings"])
+          finally:
+              _srv12.shutdown()
+              _srv12.server_close()
+
+          _hp12 = bh.build_parser().parse_args(["headers", "-u", "https://x.test", "--max-urls", "4"])
+          assert _hp12.cmd == "headers" and _hp12.max_urls == 4
+          assert bh.WATCH_MODULES[-3:] == ("sourcemaps", "headers", "params"), bh.WATCH_MODULES
+          assert "headers" not in bh.WATCH_URL_MODULES
+          _wm12, _we12 = bh.normalize_watch_modules(None, False, False)
+          assert _we12 is None and _wm12 == ["recon", "urls", "secrets", "jwt", "takeover", "cors",
+                                             "fuzz", "graphql", "api", "sourcemaps", "headers"], _wm12
+          _wm12, _we12 = bh.normalize_watch_modules(None, False, True)
+          assert _wm12[-2:] == ["headers", "params"] and len(_wm12) == 12, _wm12
+          _wm12, _we12 = bh.normalize_watch_modules("headers", True, False)
+          assert _wm12 is None and "require --domain" in _we12, _we12
+          _wm12, _we12 = bh.normalize_watch_modules("headers", False, False)
+          assert _wm12 == ["headers"] and _we12 is None
+          _src_h12 = __import__("inspect").getsource(bh.cmd_all)
+          assert "cmd_headers(ns)" in _src_h12 and "active headers" in _src_h12
+          assert _src_h12.index("cmd_sourcemaps(ns)") < _src_h12.index("cmd_headers(ns)")
+          assert "headers" in __import__("inspect").getsource(bh.cmd_diff)
+          assert "cmd_headers" in __import__("inspect").getsource(bh.cmd_watch)
 
           print("offline logic tests passed")
           PY
