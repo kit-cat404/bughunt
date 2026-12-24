@@ -116,6 +116,19 @@ What it does differently:
   off-host `<loc>` entries, security.txt expiry/contact gaps, reachable change-password
   endpoints, Android/iOS app-link statements and web-manifest inventory. Dual-path targets
   (AASA) are deduplicated per base.
+- **DNS record audit over DoH** — `bh.py dns -d target.com` queries the apex (`A`, `AAAA`,
+  `NS`, `MX`, `TXT`, `CNAME`, `SOA`, `CAA`, `DS`) plus `_dmarc`/`_mta-sts`/`_smtp._tls` policy
+  TXTs and common DKIM selectors through public DoH (no raw-DNS dependency), probes a random
+  label for wildcard DNS, then resolves every NS/MX target to catch **dangling delegations**.
+  Findings: missing/multiple/`+all` SPF, missing/`p=none` DMARC, DKIM selector inventory,
+  missing CAA/MTA-STS/TLS-RPT, single nameserver, dangling NS/MX, wildcard. Transport failures
+  suppress "record missing" verdicts so a dead resolver never fabricates findings.
+- **OIDC discovery audit** — `bh.py oidc -u URL` probes `/.well-known/openid-configuration`
+  on origin + path-segment issuer candidates (or `origin`/`www`/`auth`/`oauth` for `-d`),
+  inventories all endpoints/grant/response types, and audits the JWKS: issuer mismatch,
+  plain-`http` endpoints, missing PKCE (S256), implicit/hybrid token response types,
+  unauthenticated dynamic registration, empty/symmetric (`oct`)/`alg=none`/weak-RSA/
+  kid-less JWKS and unreachable `jwks_uri`.
 - **Retest diff mode** — `bh.py diff --old <prev> --new <cur>` compares two output directories
   and highlights **new** and **resolved** findings/modules, writes `diff.md` + `diff.json`, and
   `--fail-on-new` exits 2 when new medium/high/critical findings appear (CI-friendly).
@@ -171,6 +184,8 @@ python bh.py recon -d target.com
 | `redirects` | Redirect chain audit (hop-by-hop, no auto-follow, never follows off-scope hosts) + open-redirect query-parameter probes (`--no-probe` to skip): downgrade, non-HTTP `Location`, loop, long/truncated chain, meta-refresh, external JS redirect, open param |
 | `exposure` | Sensitive public file & surface audit (content-validated vs soft-404): `.env` (critical when secret keys present), `.git`/`.svn`, `package.json`/`composer.json`, `phpinfo()`, Spring Actuator (`/actuator/env` high), `server-status`, Prometheus `/metrics`, Go pprof, backup `.sql`/`.zip`/`.bak` |
 | `wellknown` | Well-known & config file audit: robots.txt sensitive `Disallow` paths, sitemap http/off-host `<loc>`, security.txt expiry/contact, change-password endpoint, `assetlinks.json`/AASA app-link statements, `manifest.json`, host-meta |
+| `dns`     | DNS record audit over DoH (no raw-DNS dependency): apex A/AAAA/NS/MX/TXT/CNAME/SOA/CAA/DS + `_dmarc`/`_mta-sts`/`_smtp._tls` policy TXTs + common DKIM selectors + wildcard probe → SPF/DMARC/DKIM/CAA/MTA-STS/TLS-RPT findings, dangling NS/MX targets, single-NS; transport failures never fabricate "record missing" |
+| `oidc`    | OIDC discovery audit: `/.well-known/openid-configuration` on origin/path-segment issuer candidates → endpoint inventory + issuer match, plain-http endpoints, missing PKCE, implicit/hybrid grants, open dynamic registration + JWKS hygiene (empty/symmetric/alg=none/weak RSA/no kid/unreachable) |
 | `dirs`    | Directory brute force with soft-404 detection, WAF/challenge filtering, redirect reporting, adaptive retry, `--delay` throttling and `--preset` wordlists (`backup,config,cms,api,dev`) + `--ext` presets (`backup,web,src`) |
 | `fuzz`    | Parameter fuzzer: raw XSS reflection, SQL error strings, open redirect, path traversal + `Host` / `X-Forwarded-Host` injection probes; opt-in `--post-json` / `--post-form` body fuzzing |
 | `cors`    | CORS check: arbitrary-origin reflection, `null` origin, wildcard, credentialed preflight |
@@ -183,7 +198,7 @@ python bh.py recon -d target.com
 | `watch`   | Monitor cycles into `ROOT/run-<timestamp>`: full/selected modules per cycle, diff vs accumulated state, auto history, `--fail-on-new` exits 2 |
 | `export`  | Export a run dir to self-contained `report.html`, native `report.pdf`, `checklist.md`, formula-safe `findings.csv`, `export.json` (filters, hints, finding IDs) |
 | `config`  | Show resolved config/profile (secrets redacted), print path, or write an example `--init` |
-| `all`     | `recon` + `urls` + `secrets` + offline `jwt` in one pass; add `--active` to chain `takeover` + `cors` + `fuzz` + `graphql` + `api` + `sourcemaps` + `headers` + `redirects` + `exposure` + `wellknown` |
+| `all`     | `recon` + `urls` + `secrets` + offline `jwt` in one pass; add `--active` to chain `takeover` + `cors` + `fuzz` + `graphql` + `api` + `sourcemaps` + `headers` + `redirects` + `exposure` + `wellknown` + `dns` + `oidc` |
 
 ## Usage
 
@@ -282,6 +297,16 @@ python bh.py wellknown -u https://target.com
 python bh.py wellknown -d target.com --max-urls 10
 python bh.py wellknown -d target.com --json --quiet | jq -c 'select(.event=="finding")'
 
+# 10k. DNS record audit over DoH (SPF/DMARC/DKIM/CAA/MTA-STS, dangling NS/MX, wildcard)
+python bh.py dns -d target.com
+python bh.py dns -u https://target.com --selectors default,google
+python bh.py dns -d target.com --json --quiet | jq -c 'select(.event=="finding")'
+
+# 10l. OIDC discovery audit (openid-configuration + JWKS hygiene)
+python bh.py oidc -u https://target.com
+python bh.py oidc -d target.com --max-candidates 6
+python bh.py oidc -u https://target.com --json --quiet | jq -c 'select(.event=="finding")'
+
 # 11. NDJSON for jq / CI (logs stay on stderr)
 python bh.py fuzz -d target.com --json --quiet | jq -c 'select(.severity=="high")'
 
@@ -321,9 +346,9 @@ python bh.py history --root ./bh_runs --only fuzz,params,graphql
 # 13f. Continuous monitoring / scheduled regression cycles
 python bh.py watch -d target.com --root ./bh_runs                 # one full cycle
 python bh.py watch -d target.com --root ./bh_runs --params        # full cycle + hidden params
-python bh.py watch -d target.com --root ./bh_runs --modules takeover,cors,fuzz,graphql,api,sourcemaps,headers,redirects,params,exposure,wellknown
+python bh.py watch -d target.com --root ./bh_runs --modules takeover,cors,fuzz,graphql,api,sourcemaps,headers,redirects,params,exposure,wellknown,dns,oidc
 python bh.py watch -d target.com --root ./bh_runs --iterations 6 --interval 3600
-python bh.py watch -u https://target.com/api/me --root ./bh_runs --modules params,fuzz,cors,graphql,api,exposure,wellknown
+python bh.py watch -u https://target.com/api/me --root ./bh_runs --modules params,fuzz,cors,graphql,api,exposure,wellknown,dns,oidc
 python bh.py watch -d target.com --root ./bh_runs --fail-on-new   # exit 2 on new med/high
 
 # 13g. Export a run dir to HTML/PDF/checklist/CSV
@@ -881,6 +906,64 @@ only reported when its validator matches and the soft-404 baseline differs):
   `event: "finding"` per finding; integrated with `export`, `diff`, `history`, `watch`
   (URL-mode capable) and `all --active`.
 
+## DNS record audit (`dns`)
+
+```bash
+python bh.py dns -d target.com
+python bh.py dns -u https://target.com/login --selectors default,google,selector1
+python bh.py dns -d target.com --json --quiet | jq -c 'select(.event=="finding")'
+```
+
+Queries the apex for `A`, `AAAA`, `NS`, `MX`, `TXT`, `CNAME`, `SOA`, `CAA` and `DS`, plus
+`_dmarc.<domain>`, `_mta-sts.<domain>`, `_smtp._tls.<domain>` TXTs and a configurable set of
+common DKIM selectors (`--selectors a,b,c` or `default,google,custom`), all over public **DoH**
+(Cloudflare/Google, automatic failover — no raw-DNS dependency, works offline-safe). It also
+probes a random label (`<hex>.<domain>`) for **wildcard DNS** and resolves every NS/MX target
+through DoH to catch **dangling delegations** (nameservers or mail hosts that no longer resolve).
+
+Findings (each with an evidence line):
+
+- `dns-spf-missing` (medium) — no TXT starting `v=spf1` on the apex; `dns-spf-all` — `+all`
+  (medium) or `?all` (low) in the policy; more than one SPF record is reported too.
+- `dns-dmarc-missing` (medium) / `dns-dmarc-none` (low) — no `_dmarc` TXT, or `p=none`.
+- `dns-dkim-not-found` (low) — none of the tried selectors published a key.
+- `dns-caa-missing` (low), `dns-mta-sts-missing` (low), `dns-tls-rpt-missing` (low).
+- `dns-ns-single` (medium) — exactly one nameserver; `dns-ns-dangling` / `dns-mx-dangling`
+  (medium) — a delegated NS/MX target that no longer resolves (ref = the hostname).
+- `dns-wildcard` (info) — the random-label probe resolved.
+
+Transport failures (DoH endpoint down) suppress the corresponding "record missing" verdicts
+instead of fabricating them, so a flaky resolver never invents findings.
+
+## OIDC discovery audit (`oidc`)
+
+```bash
+python bh.py oidc -u https://target.com
+python bh.py oidc -d target.com --max-candidates 6
+python bh.py oidc -u https://target.com --json --quiet | jq -c 'select(.event=="finding")'
+```
+
+Builds issuer candidates — from `-u`: the origin, then the origin plus the first and first-two
+path segments (`/`, `/auth/`, `/auth/realms/`); from `-d`: `origin`, `www`, `auth`, `oauth`
+(capped by `--max-candidates`, default 4) — fetches `/.well-known/openid-configuration` from
+each and records the doc plus a full endpoint/feature inventory. Then it fetches `jwks_uri` and
+audits the keys.
+
+Findings: `oidc-doc-exposed` (info — discovery is normally public), `oidc-issuer-mismatch`
+(medium — `issuer` ≠ candidate), `oidc-http-endpoint` (high — any endpoint on plain `http`,
+except localhost), `oidc-no-pkce` (medium — no `S256`), `oidc-implicit-grant` (low —
+`id_token`/`token` response types), `oidc-open-registration` (low — dynamic registration with
+`auth_method: none`), and JWKS hygiene: `oidc-jwks-empty` (medium), `oidc-jwks-symmetric`
+(high — `oct` keys), `oidc-jwks-alg-none` (high), `oidc-jwks-weak-key` (medium — RSA modulus
+< 2048), `oidc-jwks-no-kid` (low), `oidc-jwks-unreachable` (low), plus `oidc-future` (info).
+
+**Output** — `dns.json` (per domain: records, spf/dmarc/dkim/mta_sts/tls_rpt, dangling NS/MX,
+wildcard, `failed` DoH lookups + `findings`) and `oidc.json` (per candidate: `found`, status,
+issuer, endpoints, features, jwks summary + `findings`); report sections **DNS Record Audit**
+and **OIDC Discovery Audit** with `DNS audit findings` / `OIDC docs found` summary rows,
+NDJSON `event: "dns"` / `event: "oidc"` and `event: "finding"`; integrated with `export`,
+`diff`, `history`, `watch` (URL-mode capable) and `all --active`.
+
 ## Retest / diff mode
 
 ```bash
@@ -897,7 +980,8 @@ paths with status, `fuzz.json` → fuzz findings + reflected host headers, `cors
 token findings, `sourcemaps.json` → source map exposure + embedded-source secrets,
 `headers.json` → security header/CSP/HSTS/cookie-flag findings, `redirects.json` → redirect
 chain + open-redirect findings, `params.json`, `exposure.json` → sensitive file/surface hits +
-findings per origin, `wellknown.json` → well-known file inventory + analysis findings) and
+findings per origin, `wellknown.json` → well-known file inventory + analysis findings,
+`dns.json` → DNS record audit findings, `oidc.json` → OIDC discovery + JWKS findings) and
 compares by stable keys, so wording/token
 changes in evidence don't create false "new" findings.
 
@@ -964,7 +1048,7 @@ across them.
   takes every immediate subdirectory containing a known module JSON file (`hosts.json`,
   `secrets.json`, `dirs.json`, `fuzz.json`, `cors.json`, `takeover.json`, `graphql.json`,
   `api.json`, `jwt.json`, `sourcemaps.json`, `headers.json`, `redirects.json`, `params.json`,
-  `exposure.json`, `wellknown.json`), sorted naturally (`run2` before `run10`); if the root itself is a run dir it is
+  `exposure.json`, `wellknown.json`, `dns.json`, `oidc.json`), sorted naturally (`run2` before `run10`); if the root itself is a run dir it is
   used directly.
 - **Per-module state** — each module is compared against its latest known state, so a module
   that was skipped in an intermediate run is carried over (listed under `skipped_modules`) and is
@@ -983,16 +1067,16 @@ across them.
 ## Continuous monitoring (`watch`)
 
 ```bash
-# one full cycle (recon → urls → secrets → jwt → takeover → cors → fuzz → graphql → api → sourcemaps → headers → redirects → exposure → wellknown)
+# one full cycle (recon → urls → secrets → jwt → takeover → cors → fuzz → graphql → api → sourcemaps → headers → redirects → exposure → wellknown → dns → oidc)
 python bh.py watch -d target.com --root ./bh_runs
 
 # include hidden-param discovery, then monitor hourly for 6 cycles
 python bh.py watch -d target.com --root ./bh_runs --params --iterations 6 --interval 3600
 
 # active-only cycle on cached runs (fast; needs a previous run or --seed)
-python bh.py watch -d target.com --root ./bh_runs --modules takeover,cors,fuzz,graphql,api,sourcemaps,headers,redirects,params,exposure,wellknown
+python bh.py watch -d target.com --root ./bh_runs --modules takeover,cors,fuzz,graphql,api,sourcemaps,headers,redirects,params,exposure,wellknown,dns,oidc
 
-# monitor one endpoint (URL mode: cors,fuzz,graphql,api,params,exposure,wellknown)
+# monitor one endpoint (URL mode: cors,fuzz,graphql,api,params,exposure,wellknown,dns,oidc)
 python bh.py watch -u https://target.com/api/me --root ./bh_runs --modules params,fuzz,cors,api
 
 # CI / cron: exit 2 when a new medium/high/critical finding appears
@@ -1003,18 +1087,19 @@ python bh.py watch -d target.com --root ./bh_runs --fail-on-new --color never
 
 - **Cycles** — each cycle writes `ROOT/run-<timestamp>/` and runs the selected modules into it.
   `--iterations N` (default 1, `0` = until Ctrl+C) and `--interval SECONDS` control the loop.
-- **Module selection** — `--modules recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps,headers,redirects,params,exposure,wellknown`
+- **Module selection** — `--modules recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps,headers,redirects,params,exposure,wellknown,dns,oidc`
   (canonical order is always used). Defaults: domain mode = full pipeline without `params`
-  (add `--params`), i.e. `recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps,headers,redirects,exposure,wellknown`;
+  (add `--params`), i.e. `recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps,headers,redirects,exposure,wellknown,dns,oidc`;
   URL mode (`-u`)
-  = `cors,fuzz,graphql,params` (`api`, `exposure` and `wellknown` are URL-capable and allowed
-  when selected explicitly).
+  = `cors,fuzz,graphql,params` (`api`, `exposure`, `wellknown`, `dns` and `oidc` are URL-capable
+  and allowed when selected explicitly).
   Domain-only modules (`recon`, `urls`, `secrets`, `jwt`, `takeover`, `sourcemaps`, `headers`,
   `redirects`) are rejected with `-u`.
   `-w/--wordlist` is passed to `params` (param names) and to `jwt` (HMAC secret candidates);
   `--max-files` (default 25) and `--no-guess` are passed to `sourcemaps`; `--max-urls` is passed
   to `headers`, `redirects`, `exposure` and `wellknown` (domain mode); `--max-hops` (default 10)
-  and `--no-probe` are passed to `redirects`.
+  and `--no-probe` are passed to `redirects`; `--selectors` is passed to `dns` and
+  `--max-candidates` (default 4) to `oidc`.
 - **Cache seeding** — when a cycle skips `recon`/`urls`/`secrets`, `hosts.json`/`urls.json`/
   `secrets.json` are copied from `--seed DIR` or the newest previous run dir that has them, so
   active-only cycles (including `jwt`-only cycles) work across invocations. The seeded files
@@ -1123,7 +1208,7 @@ box at the end of every command.
 
 ```
   ────────────────────────────────────────────────────────────────
-  ◆ bh.py v1.14  · Bug Hunter Lite  · zero-dep recon
+  ◆ bh.py v1.15  · Bug Hunter Lite  · zero-dep recon
   ────────────────────────────────────────────────────────────────
 
   ╭────────────────────────────────────────────────────────────────╮
@@ -1174,6 +1259,8 @@ bh_out/<domain>/
 ├── params.json    # per-URL hidden-param discovery: baseline/control, accepted params, findings
 ├── exposure.json  # per-origin sensitive file/surface hits (content-validated) + findings
 ├── wellknown.json # per-origin well-known/config file inventory + analysis findings
+├── dns.json       # DNS record audit over DoH: records, policy TXTs, dangling NS/MX, findings
+├── oidc.json      # OIDC discovery candidates: endpoints, features, JWKS summary, findings
 └── report.md      # cumulative report
 ```
 
@@ -1193,7 +1280,8 @@ findings), source map exposure (map table, findings, sample source paths), HTTP 
 audit (per-URL table, findings, cookie attributes without values), redirect chain audit
 (per-URL final status/hops/stopped, hop table, findings), sensitive file exposure
 (per-origin hits with severity/evidence), well-known files & configuration (inventory +
-analysis findings), hidden parameter
+analysis findings), DNS record audit (records, policy checks, dangling targets), OIDC
+discovery audit (candidates, endpoints, JWKS hygiene), hidden parameter
 discovery (accepted params + follow-up findings), and a next-steps checklist.
 
 ## How detection works
@@ -1361,6 +1449,19 @@ keyword list, sitemap `<loc>` schemes and host scope, security.txt `Contact:`/`E
 assetlinks/AASA JSON app-link keys, manifest name/icons/start_url keys. Dual-path targets are
 deduplicated per origin; findings are analysis results, not raw fetches.
 
+**DNS** (`dns`) — queries the apex and policy names over public DoH with automatic endpoint
+failover (no raw-DNS dependency), parses SPF/DMARC/MTA-STS/TLS-RPT TXTs and DKIM selector
+inventory, probes a random label for wildcard DNS, then resolves every NS/MX target through
+DoH to detect dangling delegations. Missing-record verdicts are suppressed when the
+corresponding lookup failed, so a dead resolver never fabricates findings.
+
+**OIDC** (`oidc`) — derives issuer candidates from the URL path (origin + first segments) or
+common domain prefixes, fetches `/.well-known/openid-configuration` from each, then audits the
+document (issuer match, plain-http endpoints, PKCE/S256, implicit/hybrid response types,
+unauthenticated dynamic registration) and the JWKS (empty, symmetric `oct` keys, `alg=none`,
+RSA modulus < 2048, missing `kid`, unreachable `jwks_uri`). Discovery responses are public by
+design — the findings are configuration weaknesses, not "the doc is exposed".
+
 **Diff** (`diff`) — loads module files from the baseline and current directories, normalizes
 each finding to a stable key (module, type, URL, param, location, plus status/digest where it
 matters: dirs status, secret value hash, host name), and compares. Modules absent from the new
@@ -1391,7 +1492,7 @@ dirs. No extra requests beyond the selected modules' normal behavior.
 
 **Export** (`export`) — collects the same normalized findings as `diff`/`history` from a local
 run directory (no network requests), deduplicates by key, clamps severities, sorts by severity
-and assigns `F-NNN` IDs. Each item gets a verification hint matched from its type (96 specific
+and assigns `F-NNN` IDs. Each item gets a verification hint matched from its type (124 specific
 patterns plus a generic fallback) and a fixed 5-step checklist. The HTML report is generated
 from escaped strings with inline CSS/JS only; the PDF is assembled directly (PDF 1.4 objects,
 Helvetica/Bold/Courier base-14 fonts, simple word wrapping using the standard AFM widths, xref
@@ -1525,6 +1626,10 @@ table and trailer); CSV cells are passed through formula-injection neutralizatio
 - [x] HTTP security header / CSP / HSTS / cookie-flag audit (`headers`) — v1.12
 - [x] Redirect chain audit + open-redirect param probes (`redirects`) — v1.13
 - [x] Sensitive file exposure + well-known/config file audit (`exposure`, `wellknown`) + `dirs --preset` — v1.14
+- [x] DNS record audit over DoH + OIDC discovery audit (`dns`, `oidc`) — v1.15
+- [ ] Triage queue (`triage`) + `--scope`/`--exclude` + `--rps`/`--max-requests` rate caps — v1.16
+- [ ] Cache audit + HTTP methods probe (`OPTIONS`/`TRACE`) + IDOR checks + CRLF probe in `fuzz` — v1.17
+- [ ] SARIF export + watch webhook + nuclei/httpx ingest + Python 3.13/3.14 CI + `--retries` — v1.18
 
 ## Legal
 

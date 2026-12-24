@@ -22,6 +22,8 @@ Modules:
   graphql  : GraphQL endpoint discovery, introspection, IDE/suggestions/batch/query probes
   api      : OpenAPI/Swagger spec discovery (JSON/YAML), endpoint + sensitive-op extraction
   params   : hidden query-parameter discovery (baseline vs random control, optional probes)
+  dns      : DNS record audit over DoH (SPF/DMARC/DKIM/CAA/MTA-STS/TLS-RPT, dangling NS/MX, wildcard)
+  oidc     : OIDC discovery audit (openid-configuration inventory, issuer match, JWKS hygiene)
   history  : multi-run trend/timeline of new/resolved findings + open findings first-seen
   watch    : monitor cycles into a run root, diff each cycle vs previous state, auto history
   export   : export findings to self-contained HTML, native PDF, checklist.md and CSV
@@ -84,7 +86,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
-VERSION = "1.14"
+VERSION = "1.15"
 MAXBODY = 3 * 1024 * 1024
 
 # Runtime output mode (set from CLI before any command runs).
@@ -1397,6 +1399,16 @@ def load_previous(outdir):
             d["wellknown"] = json.load(f)
     except Exception:
         pass
+    try:
+        with open(os.path.join(outdir, "dns.json"), encoding="utf-8") as f:
+            d["dns"] = json.load(f)
+    except Exception:
+        pass
+    try:
+        with open(os.path.join(outdir, "oidc.json"), encoding="utf-8") as f:
+            d["oidc"] = json.load(f)
+    except Exception:
+        pass
     return d
 
 
@@ -1453,6 +1465,10 @@ def write_report(outdir, domain, data):
                                                if isinstance(r, dict)))
     a("| Well-known files found | %d |" % sum(len(r.get("found") or []) for r in (data.get("wellknown") or [])
                                                if isinstance(r, dict)))
+    a("| DNS audit findings | %d |" % sum(len(r.get("findings") or []) for r in (data.get("dns") or [])
+                                          if isinstance(r, dict)))
+    a("| OIDC docs found | %d |" % len([r for r in (data.get("oidc") or [])
+                                        if isinstance(r, dict) and r.get("found")]))
     a("")
 
     if live:
@@ -1907,6 +1923,63 @@ def write_report(outdir, domain, data):
                     (f.get("evidence") or "-").replace("|", "\\|")[:160]))
             a("")
 
+    dns_rows = [r for r in (data.get("dns") or []) if isinstance(r, dict)]
+    dns_findings = [(r.get("domain") or "?", f) for r in dns_rows
+                    for f in (r.get("findings") or []) if isinstance(f, dict)]
+    if dns_rows:
+        a("## DNS Record Audit")
+        a("")
+        a("| Domain | A | AAAA | MX | NS | SPF | DMARC | CAA | Findings |")
+        a("|---|---|---|---|---|---|---|---|---|")
+        for r in dns_rows:
+            _recs = r.get("records") or {}
+            a("| `%s` | %d | %d | %d | %d | %s | %s | %s | %d |" % (
+                str(r.get("domain") or "?").replace("|", "\\|").replace("`", "'"),
+                len(_recs.get("A") or []), len(_recs.get("AAAA") or []),
+                len(_recs.get("MX") or []), len(_recs.get("NS") or []),
+                "yes" if r.get("spf") else "no",
+                "yes" if r.get("dmarc") else "no",
+                "yes" if _recs.get("CAA") else "no",
+                len(r.get("findings") or [])))
+        a("")
+        if dns_findings:
+            a("| Severity | Type | Domain | Evidence |")
+            a("|---|---|---|---|")
+            for dom, f in dns_findings:
+                a("| %s | %s | `%s` | %s |" % (
+                    f.get("severity", "-"), f.get("type", "-"),
+                    str(dom).replace("|", "\\|").replace("`", "'"),
+                    (f.get("evidence") or "-").replace("|", "\\|")[:160]))
+            a("")
+
+    oidc_rows = [r for r in (data.get("oidc") or []) if isinstance(r, dict)]
+    oidc_findings = [(r.get("issuer_url") or "?", f) for r in oidc_rows
+                     for f in (r.get("findings") or []) if isinstance(f, dict)]
+    if oidc_rows:
+        a("## OIDC Discovery Audit")
+        a("")
+        a("| Issuer URL | Doc | Issuer | Endpoints | JWKS keys | Findings |")
+        a("|---|---|---|---|---|---|")
+        for r in oidc_rows:
+            a("| `%s` | %s | %s | %d | %s | %d |" % (
+                str(r.get("issuer_url") or "?").replace("|", "\\|").replace("`", "'"),
+                "found" if r.get("found") else "absent",
+                str(r.get("issuer") or "-").replace("|", "\\|").replace("`", "'")[:60],
+                len(r.get("endpoints") or {}),
+                (r.get("jwks") or {}).get("key_count", "-")
+                if r.get("jwks") else "-",
+                len(r.get("findings") or [])))
+        a("")
+        if oidc_findings:
+            a("| Severity | Type | Issuer | Evidence |")
+            a("|---|---|---|---|")
+            for iu, f in oidc_findings:
+                a("| %s | %s | `%s` | %s |" % (
+                    f.get("severity", "-"), f.get("type", "-"),
+                    str(iu).replace("|", "\\|").replace("`", "'"),
+                    (f.get("evidence") or "-").replace("|", "\\|")[:160]))
+            a("")
+
     params_res = [p for p in (data.get("params") or []) if isinstance(p, dict)]
     if params_res:
         a("## Hidden Parameter Discovery")
@@ -1948,7 +2021,8 @@ def write_report(outdir, domain, data):
     a("11. For header/cookie findings, confirm impact with your own authorized session (CSP/XSS chain, clickjacking framing, cookie capture) — never use other users' cookies.")
     a("12. For redirect findings, confirm open redirects manually with a neutral domain you control, capture the 302 Location and document the impact chain; verify downgrade/loop hops with curl -sI.")
     a("13. For exposed sensitive files (.env/.git/backups/actuator), re-check reachability without credentials, confirm the content is production data, and recommend removal + credential rotation — redact any secret values in the report.")
-    a("14. Re-run later into a new directory and use `bh.py diff --old <prev> --new <cur>`.")
+    a("14. For DNS/OIDC findings, confirm each item with a second read-only lookup before reporting: align SPF/DKIM/DMARC and add CAA/MTA-STS, verify a dangling NS/MX is genuinely unclaimed (two resolvers), and re-fetch the OIDC discovery document to verify issuer match, PKCE and endpoint schemes.")
+    a("15. Re-run later into a new directory and use `bh.py diff --old <prev> --new <cur>`.")
     a("")
 
     with open(path, "w", encoding="utf-8") as f:
@@ -7377,6 +7451,620 @@ def cmd_wellknown(args):
     return data
 
 
+# ------------------------------------------------------- DNS record audit (v1.15)
+
+DNS_QUERY_TYPES = ("A", "AAAA", "NS", "MX", "TXT", "CNAME", "SOA", "CAA", "DS")
+DKIM_SELECTORS = ("default", "google", "selector1", "selector2", "k1", "mail",
+                  "s1", "s2", "dkim")
+
+
+def _doh_answers(name, rtype, timeout=10):
+    """DoH lookup -> (answers, AD) with answers=None on transport failure."""
+    data = doh_json(name, rtype, timeout=timeout)
+    if not isinstance(data, dict):
+        return None, False
+    out = []
+    for a in (data.get("Answer") or []):
+        if isinstance(a, dict) and a.get("data") is not None:
+            out.append(str(a.get("data")))
+    return out, bool(data.get("AD"))
+
+
+def _txt_clean(s):
+    """Normalize a TXT answer: strip quotes, join 'part1' 'part2' splits."""
+    s = str(s or "").strip()
+    s = re.sub(r'"\s*"', "", s)
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        s = s[1:-1]
+    return s.strip()
+
+
+def _mx_clean(s):
+    """'10 mail.example.com.' -> 'mail.example.com' (host only, lower, no dot)."""
+    m = re.match(r"^(\d+)\s+(\S+)$", str(s or "").strip())
+    host = m.group(2) if m else str(s or "").strip()
+    return host.rstrip(".").lower()
+
+
+def _ns_clean(s):
+    return str(s or "").strip().rstrip(".").lower()
+
+
+def _find_spf(txts):
+    return [t for t in txts if t.lower().startswith("v=spf1")]
+
+
+def analyze_dns(rec):
+    """DNS audit findings from an audit_dns record (pure).
+
+    Guarded by rec["failed"] (DoH query keys that had transport failures) so a
+    dead DoH resolver never produces false 'record missing' findings.
+    """
+    findings = []
+
+    def add(ftype, sev, evidence, ref=""):
+        findings.append({"type": ftype, "severity": sev, "ref": ref,
+                         "evidence": re.sub(r"\s+", " ", str(evidence))[:300]})
+
+    domain = rec.get("domain") or ""
+    records = rec.get("records") or {}
+    failed = set(rec.get("failed") or [])
+
+    def ok(key):
+        return key not in failed
+
+    mx = records.get("MX") or []
+    ns = records.get("NS") or []
+    spf = rec.get("spf") or []
+    dmarc = rec.get("dmarc") or ""
+    txt_ok = ok("%s/TXT" % domain)
+
+    if mx and not spf and txt_ok:
+        add("dns-spf-missing", "low",
+            "MX present (%d target(s)) but no SPF TXT record — anyone can spoof this domain"
+            % len(mx))
+    if len(spf) > 1:
+        add("dns-spf-multiple", "medium",
+            "%d SPF records published (receivers return permerror): %s"
+            % (len(spf), spf[0][:120]))
+    if txt_ok:
+        for s in spf:
+            toks = s.split()
+            if not toks:
+                continue
+            last = toks[-1].lower()
+            if last in ("+all", "all"):
+                add("dns-spf-all", "medium",
+                    "SPF ends with '%s' — any sender may use this domain: %s"
+                    % (last, s[:140]))
+                break
+            if last == "?all":
+                add("dns-spf-all", "low",
+                    "SPF ends with '?all' (no policy): %s" % s[:140])
+                break
+    if not dmarc and (mx or spf) and txt_ok and ok("_dmarc.%s/TXT" % domain):
+        add("dns-dmarc-missing", "low",
+            "no _dmarc TXT record — receivers ignore sender alignment for this domain")
+    if dmarc:
+        pm = re.search(r"(?:^|;)\s*p\s*=\s*(none|quarantine|reject)", dmarc, re.I)
+        if pm and pm.group(1).lower() == "none":
+            add("dns-dmarc-none", "low",
+                "DMARC policy is p=none (monitor only): %s" % dmarc[:140])
+    selectors = rec.get("selectors") or list(DKIM_SELECTORS)
+    dkim_ok = not any(("%s._domainkey.%s/TXT" % (s, domain)) in failed
+                      for s in selectors)
+    if mx and not rec.get("dkim") and dkim_ok:
+        add("dns-dkim-not-found", "info",
+            "no DKIM record found for %d common selectors (%s…)"
+            % (len(selectors), ", ".join(selectors[:5])))
+    has_apex = bool(records.get("A") or records.get("AAAA") or records.get("MX")
+                    or records.get("NS"))
+    if has_apex and not records.get("CAA") and ok("%s/CAA" % domain):
+        add("dns-caa-missing", "info",
+            "no CAA records — any public CA may issue certificates for this domain")
+    if mx and not rec.get("mta_sts") and ok("_mta-sts.%s/TXT" % domain):
+        add("dns-mta-sts-missing", "low",
+            "no _mta-sts TXT policy — SMTP TLS downgrade is not enforced")
+    if mx and not rec.get("tls_rpt") and ok("_smtp._tls.%s/TXT" % domain):
+        add("dns-tls-rpt-missing", "info",
+            "no _smtp._tls TXT (TLS-RPT) — TLS delivery failures are unmonitored")
+    for h in (rec.get("ns_dangling") or []):
+        add("dns-ns-dangling", "medium",
+            "nameserver %s has no A/AAAA record (broken/dangling delegation)" % h, ref=h)
+    for h in (rec.get("mx_dangling") or []):
+        add("dns-mx-dangling", "medium",
+            "MX target %s has no A/AAAA record (mail for this domain is dropped)" % h,
+            ref=h)
+    if ns and len(ns) < 2:
+        add("dns-ns-single", "low",
+            "single nameserver %s — no DNS failover" % ns[0])
+    if rec.get("wildcard"):
+        add("dns-wildcard", "info",
+            "wildcard DNS: random label resolves to %s"
+            % ", ".join(str(x) for x in rec["wildcard"][:4]))
+    return findings
+
+
+def audit_dns(domain, timeout=10, delay=0.0, threads=10, selectors=None):
+    """Read-only DoH audit of a domain's DNS records -> record dict with findings."""
+    domain = norm_host(domain)
+    sels = [s.strip().lower() for s in str(selectors or "").split(",") if s.strip()] \
+        or list(DKIM_SELECTORS)
+    rec = {"domain": domain, "records": {}, "spf": [], "dmarc": "", "dkim": [],
+           "mta_sts": "", "tls_rpt": "", "ns_dangling": [], "mx_dangling": [],
+           "wildcard": [], "dnssec": False, "ad": False, "selectors": sels,
+           "queries": 0, "failed": [], "findings": []}
+
+    # phase 1: static queries (apex types, policy TXTs, DKIM selectors, wildcard)
+    tasks = [(domain, t) for t in DNS_QUERY_TYPES]
+    tasks.append(("_dmarc." + domain, "TXT"))
+    tasks.append(("_mta-sts." + domain, "TXT"))
+    tasks.append(("_smtp._tls." + domain, "TXT"))
+    for sel in sels:
+        tasks.append(("%s._domainkey.%s" % (sel, domain), "TXT"))
+    rnd = "bh%x" % random.getrandbits(32)
+    tasks.append((rnd + "." + domain, "A"))
+
+    def worker(task):
+        name, rtype = task
+        answers, ad = _doh_answers(name, rtype, timeout=timeout)
+        return (name, rtype, answers, ad)
+
+    log("  [*] %d DoH lookup(s), %d thread(s), delay %.2fs"
+        % (len(tasks), threads, delay))
+    results = _run_probe_tasks(tasks, worker, threads, delay, "dns queries")
+    rec["queries"] = len(tasks)
+
+    by_name, failed = {}, []
+    for r in results:
+        if not r:
+            continue
+        name, rtype, answers, ad = r
+        if answers is None:
+            failed.append("%s/%s" % (name, rtype))
+            continue
+        by_name[(name, rtype)] = answers
+        if ad:
+            rec["ad"] = True
+
+    recs = {}
+    for t in DNS_QUERY_TYPES:
+        ans = by_name.get((domain, t))
+        if ans is None:
+            continue
+        if t in ("MX", "NS"):
+            vals = []
+            for a in ans:
+                h = (_mx_clean(a) if t == "MX" else _ns_clean(a))
+                if h and h not in vals:
+                    vals.append(h)
+            recs[t] = vals
+        elif t == "TXT":
+            recs[t] = [_txt_clean(a) for a in ans][:20]
+        else:
+            recs[t] = [str(a) for a in ans][:20]
+    rec["records"] = recs
+
+    txts = recs.get("TXT") or []
+    if (domain, "TXT") in by_name:
+        rec["spf"] = _find_spf(txts)
+    for key, field, prefix in (
+            (("_dmarc." + domain, "TXT"), "dmarc", "V=DMARC1"),
+            (("_mta-sts." + domain, "TXT"), "mta_sts", "V=STSV1"),
+            (("_smtp._tls." + domain, "TXT"), "tls_rpt", "V=TLSRPTV1")):
+        for a in (by_name.get(key) or []):
+            v = _txt_clean(a)
+            if v.upper().startswith(prefix):
+                rec[field] = v
+                break
+    for sel in sels:
+        for a in (by_name.get(("%s._domainkey.%s" % (sel, domain), "TXT")) or []):
+            v = _txt_clean(a).lower()
+            if v.startswith("v=dkim1") or "p=" in v:
+                rec["dkim"].append(sel)
+                break
+    rec["dnssec"] = bool(recs.get("DS"))
+    rec["wildcard"] = [str(x) for x in (by_name.get((rnd + "." + domain, "A")) or [])][:6]
+
+    # phase 2: dangling NS / MX targets (A + AAAA + CNAME must all be empty)
+    def dangling_tasks(kind, hosts):
+        out = []
+        for h in hosts:
+            if h and h != domain and (kind, h) not in out:
+                out.append((kind, h))
+        return out
+
+    uniq = dangling_tasks("ns", recs.get("NS") or []) \
+        + dangling_tasks("mx", recs.get("MX") or [])
+
+    def worker2(task):
+        kind, h = task
+        a4, _ = _doh_answers(h, "A", timeout=timeout)
+        a6, _ = _doh_answers(h, "AAAA", timeout=timeout)
+        c5, _ = _doh_answers(h, "CNAME", timeout=timeout)
+        if a4 is None and a6 is None and c5 is None:
+            return None                      # transport failure: unknown, not dangling
+        return (kind, h, bool(a4 or a6 or c5))
+
+    if uniq:
+        log("  [*] checking %d NS/MX target(s) for dangling records..." % len(uniq))
+        for r in _run_probe_tasks(uniq, worker2, threads, delay, "dangling checks"):
+            if not r:
+                continue
+            kind, h, resolved = r
+            if not resolved:
+                (rec["ns_dangling"] if kind == "ns" else rec["mx_dangling"]).append(h)
+        rec["queries"] += len(uniq) * 3
+
+    rec["failed"] = sorted(set(failed))
+    rec["findings"] = analyze_dns(rec)
+    return rec
+
+
+def cmd_dns(args):
+    domain = norm_host(args.domain) if getattr(args, "domain", None) else None
+    url = getattr(args, "url", None)
+    if not domain and url:
+        try:
+            domain = norm_host(urllib.parse.urlparse(url).hostname or "")
+        except Exception:
+            domain = None
+    host = domain or "target"
+    outdir = getattr(args, "out", None) or os.path.join("bh_out", host)
+    timeout = getattr(args, "timeout", None) or 10
+    delay = getattr(args, "delay", None) or 0.0
+    threads = min(getattr(args, "threads", None) or 10, 20)
+    selectors = getattr(args, "selectors", None)
+    banner("DNS RECORD AUDIT: %s" % (domain or "?"))
+    if not domain:
+        log("  [!] no domain to audit (pass -d DOMAIN or -u URL)")
+        return {}
+
+    rec = audit_dns(domain, timeout=timeout, delay=delay, threads=threads,
+                    selectors=selectors)
+    recs = rec.get("records") or {}
+    log("  [*] %d query(s) | A %d | AAAA %d | MX %d | NS %d | TXT %d | SPF %s | "
+        "DMARC %s | CAA %s%s"
+        % (rec.get("queries", 0), len(recs.get("A") or []), len(recs.get("AAAA") or []),
+           len(recs.get("MX") or []), len(recs.get("NS") or []),
+           len(recs.get("TXT") or []), "yes" if rec.get("spf") else "no",
+           "yes" if rec.get("dmarc") else "no",
+           "yes" if recs.get("CAA") else "no",
+           " | DNSSEC" if rec.get("dnssec") else ""))
+    if rec.get("failed"):
+        log("  [!] %d DoH lookup(s) failed (transport) — related checks skipped: %s"
+            % (len(rec["failed"]), ", ".join(rec["failed"][:4])))
+    for rtype, vals in sorted(recs.items()):
+        emit({"event": "dns", "module": "dns", "domain": domain, "rtype": rtype,
+              "count": len(vals), "values": vals[:10]})
+    for f in rec["findings"]:
+        sev = f.get("severity", "info")
+        log("  [%s] %-8s %-24s %s | %s" % (
+            "!" if sev in ("critical", "high", "medium", "low") else "+",
+            sev.upper(), f["type"], domain, (f.get("evidence") or "")[:140]))
+        emit({"event": "finding", "module": "dns", "url": domain,
+              "type": f["type"], "severity": sev,
+              "ref": f.get("ref"), "evidence": f.get("evidence")})
+    if not rec["findings"]:
+        log("  [+] no DNS policy findings for %s" % domain)
+
+    data = load_previous(outdir)
+    data.setdefault("domain", host)
+    prev = {a["domain"]: a for a in (data.get("dns") or [])
+            if isinstance(a, dict) and a.get("domain")}
+    prev[rec["domain"]] = rec
+    data["dns"] = sorted(prev.values(), key=lambda x: str(x.get("domain") or ""))
+    save_json(outdir, "dns.json", data["dns"])
+    rp = write_report(outdir, host, data)
+
+    all_f = rec["findings"]
+    medhigh = sum(1 for f in all_f if f.get("severity") in ("critical", "high", "medium"))
+    rows = [
+        ("domain", domain),
+        ("queries", rec.get("queries", 0)),
+        ("ns targets dangling", len(rec.get("ns_dangling") or []),
+         BRED if rec.get("ns_dangling") else GREEN),
+        ("findings", "%d (%d med/high)" % (len(all_f), medhigh),
+         BRED if medhigh else (YELLOW if all_f else GREEN)),
+        ("report", rp),
+    ]
+    summary_box("DNS AUDIT COMPLETE", rows)
+    return data
+
+
+# ----------------------------------------------------- OIDC discovery audit (v1.15)
+
+OIDC_DOC_PATH = ".well-known/openid-configuration"
+OIDC_ENDPOINT_KEYS = ("authorization_endpoint", "token_endpoint", "userinfo_endpoint",
+                      "jwks_uri", "end_session_endpoint", "registration_endpoint",
+                      "device_authorization_endpoint", "revocation_endpoint",
+                      "introspection_endpoint", "pushed_authorization_request_endpoint")
+
+
+def _oidc_candidates(url=None, domain=None, max_cand=4):
+    """Issuer base URLs to probe for /.well-known/openid-configuration (deduped)."""
+    out = []
+
+    def add(u):
+        if u and u not in out:
+            out.append(u)
+
+    if url:
+        try:
+            p = urllib.parse.urlparse(url)
+        except Exception:
+            p = None
+        if p and p.scheme and p.hostname:
+            origin = "%s://%s%s" % (p.scheme, p.hostname,
+                                   (":" + str(p.port)) if p.port else "")
+            add(origin + "/")
+            segs = [s for s in (p.path or "").split("/") if s]
+            if segs:
+                add(origin + "/" + segs[0] + "/")
+                if len(segs) > 1:
+                    add(origin + "/" + segs[0] + "/" + segs[1] + "/")
+    elif domain:
+        d = norm_host(domain)
+        add("https://%s/" % d)
+        if not d.startswith("www."):
+            add("https://www.%s/" % d)
+        add("https://%s/auth/" % d)
+        add("https://%s/oauth/" % d)
+    return out[:max(1, int(max_cand or 4))]
+
+
+def analyze_oidc_doc(issuer_url, doc):
+    """Findings for one openid-configuration document (pure)."""
+    findings = []
+
+    def add(ftype, sev, evidence, ref=""):
+        findings.append({"type": ftype, "severity": sev, "ref": ref,
+                         "evidence": re.sub(r"\s+", " ", str(evidence))[:300]})
+
+    if not isinstance(doc, dict):
+        return findings
+    iss = str(doc.get("issuer") or "").strip()
+    add("oidc-doc-exposed", "info",
+        "discovery document served (issuer: %s)" % (iss or "unset"))
+    want = str(issuer_url or "").rstrip("/")
+    got = iss.rstrip("/")
+    if iss and got != want:
+        add("oidc-issuer-mismatch", "medium",
+            "issuer field '%s' does not match the URL it was fetched from '%s'"
+            % (iss[:120], want[:120]))
+    endpoints = {}
+    for k in OIDC_ENDPOINT_KEYS:
+        v = doc.get(k)
+        if isinstance(v, str) and v:
+            endpoints[k] = v
+    http_eps = []
+    for k, v in endpoints.items():
+        if v.lower().startswith("http://"):
+            h = (urllib.parse.urlparse(v).hostname or "").lower()
+            if h not in ("localhost", "127.0.0.1", "::1", "[::1]"):
+                http_eps.append("%s=%s" % (k, v[:80]))
+    if http_eps:
+        add("oidc-http-endpoint", "high",
+            "plain-http endpoint(s): %s" % "; ".join(http_eps[:4]))
+    if endpoints.get("authorization_endpoint"):
+        ccms = doc.get("code_challenge_methods_supported")
+        methods = [str(m) for m in ccms] if isinstance(ccms, list) else []
+        if not methods:
+            add("oidc-no-pkce", "medium",
+                "authorization_endpoint advertised but code_challenge_methods_supported "
+                "is absent")
+        elif "S256" not in methods:
+            add("oidc-no-pkce", "medium",
+                "PKCE methods without S256: %s" % ", ".join(methods[:6]))
+    rts = [str(r) for r in (doc.get("response_types_supported") or [])
+           if isinstance(r, str)]
+    impl = [r for r in rts if "token" in r.split()]
+    if impl:
+        add("oidc-implicit-grant", "low",
+            "response types issuing tokens outside the code flow: %s"
+            % ", ".join(impl[:5]))
+    if endpoints.get("registration_endpoint"):
+        methods = [str(m) for m in
+                   (doc.get("registration_endpoint_auth_methods_supported") or [])]
+        if "none" in methods:
+            add("oidc-open-registration", "low",
+                "dynamic client registration accepts unauthenticated clients "
+                "(auth method 'none')")
+        else:
+            add("oidc-registration-open", "info",
+                "dynamic client registration endpoint advertised")
+    return findings
+
+
+def analyze_oidc_jwks(jwks_url, jwks):
+    """Findings for one JWKS document (pure)."""
+    findings = []
+
+    def add(ftype, sev, evidence, ref=""):
+        findings.append({"type": ftype, "severity": sev, "ref": ref,
+                         "evidence": re.sub(r"\s+", " ", str(evidence))[:300]})
+
+    keys = jwks.get("keys") if isinstance(jwks, dict) else None
+    if not isinstance(keys, list) or not keys:
+        add("oidc-jwks-empty", "medium",
+            "JWKS at %s contains no keys" % str(jwks_url)[:120])
+        return findings
+    oct_n = sum(1 for k in keys
+                if isinstance(k, dict) and str(k.get("kty") or "") == "oct")
+    if oct_n:
+        add("oidc-jwks-symmetric", "high",
+            "JWKS publishes %d symmetric (oct) key(s) — the signing secret is exposed"
+            % oct_n)
+    none_n = sum(1 for k in keys
+                 if isinstance(k, dict) and str(k.get("alg") or "").lower() == "none")
+    if none_n:
+        add("oidc-jwks-alg-none", "high",
+            "JWKS contains %d key(s) with alg=none (tokens can be forged)" % none_n)
+    for k in keys:
+        if not isinstance(k, dict) or str(k.get("kty") or "") != "RSA":
+            continue
+        n = str(k.get("n") or "")
+        if not n:
+            continue
+        try:
+            raw = base64.urlsafe_b64decode(n + "=" * (-len(n) % 4))
+            bits = len(raw) * 8
+        except Exception:
+            continue
+        if bits < 2048:
+            add("oidc-jwks-weak-key", "medium",
+                "RSA key with only %d bits (kid %s) — rotate to >= 2048 bits"
+                % (bits, str(k.get("kid") or "?")))
+            break
+    if len(keys) > 1 and all(isinstance(k, dict) and not k.get("kid")
+                             for k in keys):
+        add("oidc-jwks-no-kid", "low",
+            "%d keys, none with a kid — key selection/rotation is ambiguous"
+            % len(keys))
+    return findings
+
+
+def audit_oidc(candidates, timeout=12, delay=0.0):
+    """Fetch openid-configuration + JWKS for each issuer candidate (read-only GET)."""
+    records = []
+    for cand in candidates:
+        doc_url = urllib.parse.urljoin(cand, OIDC_DOC_PATH)
+        rec = {"issuer_url": cand, "doc_url": doc_url, "found": False, "status": 0,
+               "issuer": "", "endpoints": {}, "features": {}, "jwks": None,
+               "findings": []}
+        st, _h, body = http(doc_url, timeout=timeout, maxbody=256 * 1024)
+        rec["status"] = st
+        if delay:
+            time.sleep(delay)
+        doc = None
+        if st == 200 and body:
+            try:
+                doc = json.loads(body)
+            except Exception:
+                doc = None
+        if not isinstance(doc, dict):
+            records.append(rec)
+            continue
+        rec["found"] = True
+        rec["issuer"] = str(doc.get("issuer") or "")
+        for k in OIDC_ENDPOINT_KEYS:
+            v = doc.get(k)
+            if isinstance(v, str) and v:
+                rec["endpoints"][k] = v
+        rec["features"] = {
+            "scopes": [str(s) for s in (doc.get("scopes_supported") or [])][:20],
+            "grant_types": [str(s) for s in (doc.get("grant_types_supported") or [])][:12],
+            "response_types": [str(s) for s in
+                               (doc.get("response_types_supported") or [])][:12],
+            "pkce": [str(s) for s in
+                     (doc.get("code_challenge_methods_supported") or [])][:8],
+        }
+        rec["findings"] = analyze_oidc_doc(cand, doc)
+        jwks_url = rec["endpoints"].get("jwks_uri") or ""
+        if jwks_url:
+            if jwks_url.startswith("/"):
+                jwks_url = urllib.parse.urljoin(cand, jwks_url)
+            jst, _jh, jbody = http(jwks_url, timeout=timeout, maxbody=256 * 1024)
+            if delay:
+                time.sleep(delay)
+            jwks = None
+            if jst == 200 and jbody:
+                try:
+                    jwks = json.loads(jbody)
+                except Exception:
+                    jwks = None
+            keys = jwks.get("keys") if isinstance(jwks, dict) else None
+            rec["jwks"] = {"url": jwks_url, "status": jst,
+                           "key_count": len(keys) if isinstance(keys, list) else 0,
+                           "algs": sorted({str(k.get("alg") or "?") for k in keys
+                                           if isinstance(k, dict)})[:8],
+                           "kids": [str(k.get("kid") or "") for k in keys
+                                    if isinstance(k, dict)][:8]}
+            if jst != 200 or jwks is None:
+                rec["findings"].append({
+                    "type": "oidc-jwks-unreachable", "severity": "medium",
+                    "ref": "jwks_uri",
+                    "evidence": "GET %s -> status %s" % (jwks_url[:150], jst)})
+            else:
+                rec["findings"] += analyze_oidc_jwks(jwks_url, jwks)
+        records.append(rec)
+    return records
+
+
+def cmd_oidc(args):
+    domain = norm_host(args.domain) if getattr(args, "domain", None) else None
+    url = getattr(args, "url", None)
+    if url:
+        try:
+            host = urllib.parse.urlparse(url).hostname or "target"
+        except Exception:
+            host = "target"
+    else:
+        host = domain or "target"
+    outdir = getattr(args, "out", None) or os.path.join("bh_out", host)
+    timeout = getattr(args, "timeout", None) or 12
+    delay = getattr(args, "delay", None) or 0.0
+    max_cand = getattr(args, "max_candidates", None) or 4
+    banner("OIDC DISCOVERY: %s" % (url or domain))
+
+    cands = _oidc_candidates(url=url, domain=domain, max_cand=max_cand)
+    if not cands:
+        log("  [!] no issuer candidates (pass -u URL or -d DOMAIN)")
+        return {}
+    log("  [*] %d issuer candidate(s): %s" % (len(cands), ", ".join(cands)))
+    records = audit_oidc(cands, timeout=timeout, delay=delay)
+
+    for rec in records:
+        if not rec["found"]:
+            log("  [-] no discovery document at %s (status %s)"
+                % (rec["doc_url"], rec["status"]))
+            continue
+        log("  [+] issuer %-44s | %d endpoint(s), jwks keys %s"
+            % ((rec["issuer"] or rec["issuer_url"])[:44], len(rec["endpoints"]),
+               (rec["jwks"] or {}).get("key_count", "-")))
+        emit({"event": "oidc", "module": "oidc", "issuer_url": rec["issuer_url"],
+              "issuer": rec["issuer"], "doc_url": rec["doc_url"],
+              "endpoints": rec["endpoints"], "features": rec["features"],
+              "jwks": rec["jwks"]})
+        for f in rec["findings"]:
+            sev = f.get("severity", "info")
+            log("  [%s] %-8s %-26s %s | %s" % (
+                "!" if sev in ("critical", "high", "medium", "low") else "+",
+                sev.upper(), f["type"], rec["issuer_url"],
+                (f.get("evidence") or "")[:140]))
+            emit({"event": "finding", "module": "oidc", "url": rec["issuer_url"],
+                  "type": f["type"], "severity": sev,
+                  "ref": f.get("ref"), "evidence": f.get("evidence")})
+    if not any(r["found"] for r in records):
+        log("  [-] no openid-configuration document found (%d candidate(s) checked)"
+            % len(cands))
+
+    data = load_previous(outdir)
+    data.setdefault("domain", host)
+    prev = {a["issuer_url"]: a for a in (data.get("oidc") or [])
+            if isinstance(a, dict) and a.get("issuer_url")}
+    for r in records:
+        prev[r["issuer_url"]] = r
+    data["oidc"] = sorted(prev.values(), key=lambda x: str(x.get("issuer_url") or ""))
+    save_json(outdir, "oidc.json", data["oidc"])
+    rp = write_report(outdir, host, data)
+
+    found_n = sum(1 for r in records if r.get("found"))
+    all_f = [f for r in records for f in (r.get("findings") or [])]
+    medhigh = sum(1 for f in all_f if f.get("severity") in ("critical", "high", "medium"))
+    rows = [
+        ("candidates", len(cands)),
+        ("docs found", found_n, GREEN if found_n else YELLOW),
+        ("jwks keys", sum((r.get("jwks") or {}).get("key_count", 0)
+                          for r in records if r.get("jwks"))),
+        ("findings", "%d (%d med/high)" % (len(all_f), medhigh),
+         BRED if medhigh else (YELLOW if all_f else GREEN)),
+        ("report", rp),
+    ]
+    summary_box("OIDC AUDIT COMPLETE", rows)
+    return data
+
+
 def cmd_all(args):
     d = cmd_recon(args)
     u = cmd_urls(args)
@@ -7407,6 +8095,8 @@ def cmd_all(args):
         cmd_redirects(ns)
         cmd_exposure(ns)
         cmd_wellknown(ns)
+        cmd_dns(ns)
+        cmd_oidc(ns)
         d = load_previous(outdir)
         d["domain"] = norm_host(args.domain)
     rp = write_report(outdir, norm_host(args.domain), d)
@@ -7465,6 +8155,14 @@ def cmd_all(args):
                     if f.get("severity") in ("critical", "high", "medium"))
         rows.append(("active exposure", "exposure %d | wellknown %d" % (exp_hi, wk_hi),
                      BRED if (exp_hi or wk_hi) else GREEN))
+        dns_hi = sum(1 for a in (d.get("dns") or []) if isinstance(a, dict)
+                     for f in (a.get("findings") or [])
+                     if f.get("severity") in ("critical", "high", "medium"))
+        oidc_hi = sum(1 for a in (d.get("oidc") or []) if isinstance(a, dict)
+                      for f in (a.get("findings") or [])
+                      if f.get("severity") in ("critical", "high", "medium"))
+        rows.append(("active dns/oidc", "dns %d | oidc %d" % (dns_hi, oidc_hi),
+                     BRED if (dns_hi or oidc_hi) else GREEN))
     rows.append(("report", rp))
     summary_box("FULL PIPELINE COMPLETE", rows)
     return d
@@ -7757,6 +8455,40 @@ def collect_outdir_findings(outdir):
                             "wellknown", f["type"], f.get("severity", "info"),
                             f.get("url") or base, f.get("evidence", ""),
                             key_extra=f.get("ref") or ""))
+
+    # dns: DoH record audit findings (keyed by domain + ref)
+    p = os.path.join(outdir, "dns.json")
+    if os.path.exists(p):
+        obj = _read_json_file(p)
+        present.add("dns")
+        if isinstance(obj, list):
+            for row in obj:
+                if not isinstance(row, dict):
+                    continue
+                dom = row.get("domain") or ""
+                for f in (row.get("findings") or []):
+                    if isinstance(f, dict) and f.get("type"):
+                        records.append(_norm_record(
+                            "dns", f["type"], f.get("severity", "info"),
+                            dom, f.get("evidence", ""),
+                            key_extra=f.get("ref") or ""))
+
+    # oidc: discovery document + JWKS findings (keyed by issuer URL + ref)
+    p = os.path.join(outdir, "oidc.json")
+    if os.path.exists(p):
+        obj = _read_json_file(p)
+        present.add("oidc")
+        if isinstance(obj, list):
+            for row in obj:
+                if not isinstance(row, dict):
+                    continue
+                iu = row.get("issuer_url") or ""
+                for f in (row.get("findings") or []):
+                    if isinstance(f, dict) and f.get("type"):
+                        records.append(_norm_record(
+                            "oidc", f["type"], f.get("severity", "info"),
+                            iu, f.get("evidence", ""),
+                            key_extra=f.get("ref") or ""))
     return records, present
 
 
@@ -7923,7 +8655,8 @@ def cmd_diff(args):
 RUN_MODULE_FILES = ("hosts.json", "secrets.json", "dirs.json", "fuzz.json",
                     "cors.json", "takeover.json", "graphql.json", "api.json",
                     "jwt.json", "sourcemaps.json", "headers.json", "redirects.json",
-                    "params.json", "exposure.json", "wellknown.json")
+                    "params.json", "exposure.json", "wellknown.json", "dns.json",
+                    "oidc.json")
 
 
 def _natural_key(name):
@@ -8203,8 +8936,9 @@ def cmd_history(args):
 
 WATCH_MODULES = ("recon", "urls", "secrets", "jwt", "takeover", "cors", "fuzz",
                  "graphql", "api", "sourcemaps", "headers", "redirects", "params",
-                 "exposure", "wellknown")
-WATCH_URL_MODULES = ("cors", "fuzz", "graphql", "api", "params", "exposure", "wellknown")
+                 "exposure", "wellknown", "dns", "oidc")
+WATCH_URL_MODULES = ("cors", "fuzz", "graphql", "api", "params", "exposure",
+                     "wellknown", "dns", "oidc")
 WATCH_URL_DEFAULT = ("cors", "fuzz", "graphql", "params")
 
 
@@ -8212,10 +8946,10 @@ def normalize_watch_modules(spec, url_mode, include_params=False):
     """Return (modules, error) for the watch command.
 
     URL mode (`watch -u URL`) only allows URL-capable modules (cors/fuzz/graphql/api/
-    params/exposure/wellknown) and defaults to cors,fuzz,graphql,params. Domain mode
-    defaults to the full pipeline (recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,
-    api,sourcemaps,headers,redirects,exposure,wellknown), plus params when
-    include_params is set. Explicit `spec` is comma-separated module names.
+    params/exposure/wellknown/dns/oidc) and defaults to cors,fuzz,graphql,params.
+    Domain mode defaults to the full pipeline (recon,urls,secrets,jwt,takeover,cors,
+    fuzz,graphql,api,sourcemaps,headers,redirects,exposure,wellknown,dns,oidc), plus
+    params when include_params is set. Explicit `spec` is comma-separated module names.
     """
     if spec:
         raw = [m.strip().lower() for m in str(spec).split(",") if m.strip()]
@@ -8235,7 +8969,8 @@ def normalize_watch_modules(spec, url_mode, include_params=False):
     if url_mode:
         return list(WATCH_URL_DEFAULT), None
     base = ["recon", "urls", "secrets", "jwt", "takeover", "cors", "fuzz", "graphql",
-            "api", "sourcemaps", "headers", "redirects", "exposure", "wellknown"]
+            "api", "sourcemaps", "headers", "redirects", "exposure", "wellknown",
+            "dns", "oidc"]
     if include_params:
         base.append("params")
     return base, None
@@ -8323,7 +9058,8 @@ def cmd_watch(args):
             "takeover": cmd_takeover, "cors": cmd_cors, "fuzz": cmd_fuzz,
             "graphql": cmd_graphql, "api": cmd_api, "sourcemaps": cmd_sourcemaps,
             "headers": cmd_headers, "redirects": cmd_redirects, "params": cmd_params,
-            "exposure": cmd_exposure, "wellknown": cmd_wellknown}
+            "exposure": cmd_exposure, "wellknown": cmd_wellknown, "dns": cmd_dns,
+            "oidc": cmd_oidc}
     cycles = []
     total_new = total_nhm = total_resolved = 0
     cyc = 0
@@ -8746,6 +9482,91 @@ FINDING_HINTS = (
     (r"^wellknown-",
      "Well-known files are inventory, not bugs by themselves; verify reachability without auth, "
      "note what they disclose, and only raise severity with a demonstrated impact chain."),
+    (r"^dns-spf-missing$",
+     "Publish an SPF TXT record listing your legitimate senders and ending with -all; confirm "
+     "with a read-only TXT lookup (two resolvers) before reporting."),
+    (r"^dns-spf-multiple$",
+     "Multiple SPF records make receivers return permerror (mail breaks); merge them into one "
+     "record and confirm the exact RR data with two independent DoH lookups."),
+    (r"^dns-spf-all$",
+     "+all/?all lets anyone spoof this domain; confirm the record verbatim (read-only lookup) "
+     "and recommend -all once all legitimate senders are included."),
+    (r"^dns-dmarc-missing$",
+     "No DMARC record means receivers ignore sender alignment; recommend starting at p=none "
+     "with rua= then moving to quarantine/reject — verify via a _dmarc TXT lookup."),
+    (r"^dns-dmarc-none$",
+     "p=none only monitors; confirm the policy record and recommend graduating to "
+     "p=quarantine/reject once aggregate reports look clean."),
+    (r"^dns-dkim-not-found$",
+     "Selector guessing is not conclusive — check the DKIM selector in authorized test-mail "
+     "headers or ask the operator before treating a missing selector as a finding."),
+    (r"^dns-caa-missing$",
+     "Missing CAA lets any public CA issue certificates for the domain; recommend adding CAA "
+     "records — usually informational hardening."),
+    (r"^dns-mta-sts-missing$",
+     "Without an MTA-STS policy SMTP TLS can be silently downgraded; publish an _mta-sts TXT "
+     "record (mode=testing first) and confirm via a read-only lookup."),
+    (r"^dns-tls-rpt-missing$",
+     "No TLS-RPT record means TLS delivery failures are invisible; recommend a _smtp._tls TXT "
+     "record — informational."),
+    (r"^dns-ns-dangling$",
+     "A nameserver with no A/AAAA record means the delegation is broken or the NS was deleted "
+     "carelessly. Confirm with two independent resolvers before reporting takeover potential."),
+    (r"^dns-mx-dangling$",
+     "An MX target that no longer resolves drops mail silently; confirm with two resolvers and "
+     "check whether the provider re-issued the host before reporting."),
+    (r"^dns-ns-single$",
+     "A single nameserver is an availability risk, not a vulnerability; recommend a secondary "
+     "NS — usually informational."),
+    (r"^dns-wildcard$",
+     "Wildcard DNS is often intentional (CDN/hosts); verify it is not masking dangling records "
+     "or catching typosquat traffic before reporting."),
+    (r"^dns-",
+     "Confirm the record with a second read-only DNS lookup (DoH or dig), note the exact RR "
+     "data, and check whether the configuration is intentional before reporting."),
+    (r"^oidc-issuer-mismatch$",
+     "An issuer mismatch breaks token-validation assumptions; re-fetch the discovery document "
+     "and compare the issuer field byte-for-byte (read-only) before reporting."),
+    (r"^oidc-http-endpoint$",
+     "Plaintext http endpoints leak authorization codes and tokens in transit; confirm the URL "
+     "is advertised in the live discovery document and recommend forcing https."),
+    (r"^oidc-no-pkce$",
+     "Missing PKCE (S256) enables authorization-code interception; confirm against the live "
+     "discovery document and recommend enabling S256 for public clients."),
+    (r"^oidc-implicit-grant$",
+     "Implicit/hybrid response types put tokens in the URL fragment; confirm the provider still "
+     "honors them and recommend code+PKCE instead — usually low."),
+    (r"^oidc-jwks-unreachable$",
+     "An unreachable JWKS breaks token signature validation; retry the fetch once (read-only) "
+     "and check for a rotation race or misconfigured URI before reporting."),
+    (r"^oidc-jwks-empty$",
+     "An empty JWKS means no key can validate tokens; confirm with a second fetch and check for "
+     "a rotation race before reporting."),
+    (r"^oidc-jwks-symmetric$",
+     "A symmetric (oct) key published in the JWKS exposes the signing secret; confirm the key "
+     "material is returned unauthenticated and recommend immediate rotation."),
+    (r"^oidc-jwks-alg-none$",
+     "alg=none keys mean tokens can be forged without a secret; confirm via a second fetch and "
+     "recommend removing the key immediately."),
+    (r"^oidc-jwks-weak-key$",
+     "An RSA key below 2048 bits is factorable with current hardware; confirm the modulus "
+     "length from the live JWKS and recommend key rotation."),
+    (r"^oidc-jwks-no-kid$",
+     "Keys without a kid make selection/rotation ambiguous; confirm and recommend adding kid "
+     "identifiers — usually low."),
+    (r"^oidc-open-registration$",
+     "Unauthenticated dynamic client registration can let attackers register malicious clients; "
+     "verify from the discovery document (read-only) and the provider docs that no "
+     "authentication is required before reporting."),
+    (r"^oidc-registration-open$",
+     "A dynamic registration endpoint is inventory, not a bug; check whether it requires "
+     "authentication before raising severity."),
+    (r"^oidc-doc-exposed$",
+     "Public discovery documents are normal for OIDC; use the endpoint inventory for authorized "
+     "testing — informational only."),
+    (r"^oidc-",
+     "Re-fetch the live discovery document (read-only), confirm the exact endpoint/config, and "
+     "document a demonstrated impact chain before reporting."),
     (r"^secret$",
      "Verify whether the key/token is live (read-only call within scope), do not abuse it, and "
      "recommend rotation; redact the value in reports."),
@@ -9412,6 +10233,10 @@ examples:
   python bh.py exposure -u https://example.com --timeout 8
   python bh.py wellknown -d example.com
   python bh.py wellknown -u https://example.com
+  python bh.py dns      -d example.com
+  python bh.py dns      -u https://example.com --selectors default,google,selector1
+  python bh.py oidc     -u https://example.com
+  python bh.py oidc     -d example.com --max-candidates 6
   python bh.py dirs     -u https://example.com --preset backup --ext backup
   python bh.py diff     --old ./out_before --new ./out_after --fail-on-new
   python bh.py history  --root ./bh_runs
@@ -9437,7 +10262,7 @@ examples:
 
     def common(sp):
         sp.add_argument("-d", "--domain", help="target domain")
-        sp.add_argument("-u", "--url", help="single target URL (dirs/secrets/sourcemaps/headers/redirects/fuzz/cors/takeover/graphql/api/params/exposure/wellknown)")
+        sp.add_argument("-u", "--url", help="single target URL (dirs/secrets/sourcemaps/headers/redirects/fuzz/cors/takeover/graphql/api/params/exposure/wellknown/dns/oidc)")
         sp.add_argument("-o", "--out", help="output directory")
         sp.add_argument("--proxy", help="http(s) proxy, e.g. http://127.0.0.1:8080")
         sp.add_argument("--timeout", type=int, default=None,
@@ -9588,6 +10413,18 @@ examples:
     sp.add_argument("--max-urls", type=int, default=None,
                     help="max base origins to probe when using -d (default 10)")
 
+    sp = sub.add_parser("dns",
+                        help="DNS record audit over DoH: SPF/DMARC/DKIM/CAA/MTA-STS, dangling NS/MX, wildcard")
+    common(sp)
+    sp.add_argument("--selectors", metavar="LIST",
+                    help="comma list of DKIM selectors to probe (default: common set)")
+
+    sp = sub.add_parser("oidc",
+                        help="OIDC discovery audit: openid-configuration inventory, issuer match, JWKS hygiene")
+    common(sp)
+    sp.add_argument("--max-candidates", type=int, default=4,
+                    help="max issuer candidates to probe (default 4)")
+
     sp = sub.add_parser("diff", help="retest diff: compare two output dirs, highlight new/resolved findings")
     sp.add_argument("--old", required=True, help="baseline output directory (previous run)")
     sp.add_argument("--new", required=True, help="current output directory (new run)")
@@ -9629,7 +10466,7 @@ examples:
     sp.add_argument("--interval", type=float, default=0.0,
                     help="seconds to wait between cycles (default 0)")
     sp.add_argument("--modules", metavar="LIST",
-                    help="comma list: recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps,headers,redirects,params,exposure,wellknown "
+                    help="comma list: recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps,headers,redirects,params,exposure,wellknown,dns,oidc "
                          "(default domain: full pipeline; -u: cors,fuzz,graphql,params)")
     sp.add_argument("--params", action="store_true",
                     help="include hidden-param discovery in the default domain pipeline")
@@ -9771,7 +10608,7 @@ def main():
 
     if args.cmd in ("recon", "urls", "secrets", "all", "fuzz", "cors", "takeover",
                     "graphql", "api", "sourcemaps", "headers", "redirects", "params",
-                    "exposure", "wellknown", "watch") \
+                    "exposure", "wellknown", "dns", "oidc", "watch") \
             and not args.domain and not args.url:
         p.error("--domain or --url required")
     if args.cmd == "history" and not (getattr(args, "runs", None) or getattr(args, "root", None)):
@@ -9821,7 +10658,7 @@ def main():
                   "takeover": cmd_takeover, "graphql": cmd_graphql, "api": cmd_api,
                   "sourcemaps": cmd_sourcemaps, "headers": cmd_headers,
                   "redirects": cmd_redirects, "exposure": cmd_exposure,
-                  "wellknown": cmd_wellknown,
+                  "wellknown": cmd_wellknown, "dns": cmd_dns, "oidc": cmd_oidc,
                   "params": cmd_params, "diff": cmd_diff,
                   "history": cmd_history, "watch": cmd_watch, "export": cmd_export,
                   "all": cmd_all}[args.cmd](args)

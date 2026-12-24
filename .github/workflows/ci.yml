@@ -43,6 +43,8 @@ jobs:
           python bh.py params -h
           python bh.py exposure -h
           python bh.py wellknown -h
+          python bh.py dns -h
+          python bh.py oidc -h
           python bh.py diff -h
           python bh.py history -h
           python bh.py watch -h
@@ -298,9 +300,9 @@ jobs:
 
           # v1.7: watch module selection + cycle args
           wm, werr = bh.normalize_watch_modules(None, False, False)
-          assert werr is None and wm == ["recon", "urls", "secrets", "jwt", "takeover", "cors", "fuzz", "graphql", "api", "sourcemaps", "headers", "redirects", "exposure", "wellknown"], wm
+          assert werr is None and wm == ["recon", "urls", "secrets", "jwt", "takeover", "cors", "fuzz", "graphql", "api", "sourcemaps", "headers", "redirects", "exposure", "wellknown", "dns", "oidc"], wm
           wm, werr = bh.normalize_watch_modules(None, False, True)
-          assert wm[-2:] == ["wellknown", "params"] and len(wm) == 15 and "jwt" in wm, wm
+          assert wm[-2:] == ["oidc", "params"] and len(wm) == 17 and "jwt" in wm, wm
           wm, werr = bh.normalize_watch_modules(None, True, False)
           assert wm == ["cors", "fuzz", "graphql", "params"], wm
           wm, werr = bh.normalize_watch_modules("params, fuzz,cors", True, False)
@@ -637,12 +639,12 @@ jobs:
                   "openapi-sensitive-endpoint", "openapi-sensitive-unauth-endpoint"]
               h9 = bh.compute_history([new9, old9])
               assert h9["timeline"][1]["new_high_medium"] == 1 and "api" in h9["timeline"][0]["modules"]
-              assert bh.RUN_MODULE_FILES[-8] == "api.json" and bh.RUN_MODULE_FILES[-7] == "jwt.json"
+              assert bh.RUN_MODULE_FILES[-10] == "api.json" and bh.RUN_MODULE_FILES[-9] == "jwt.json"
 
           wm9, werr9 = bh.normalize_watch_modules(None, False, False)
-          assert "api" in wm9 and wm9[-5:] == ["sourcemaps", "headers", "redirects", "exposure", "wellknown"], wm9
+          assert "api" in wm9 and wm9[-7:] == ["sourcemaps", "headers", "redirects", "exposure", "wellknown", "dns", "oidc"], wm9
           wm9, werr9 = bh.normalize_watch_modules(None, False, True)
-          assert wm9[-2:] == ["wellknown", "params"] and len(wm9) == 15, wm9
+          assert wm9[-2:] == ["oidc", "params"] and len(wm9) == 17, wm9
           wm9, werr9 = bh.normalize_watch_modules("api,fuzz", True, False)
           assert werr9 is None and wm9 == ["fuzz", "api"], (wm9, werr9)
           wm9, werr9 = bh.normalize_watch_modules("api", True, False)
@@ -746,7 +748,7 @@ jobs:
               with open(_wlp, "w", encoding="utf-8") as f:
                   f.write("# c" + chr(10) + " alpha " + chr(10) + chr(10) + "beta" + chr(10))
               assert bh.load_jwt_wordlist(_wlp) == ["alpha", "beta"]
-          assert len(bh.FINDING_HINTS) == 96
+          assert len(bh.FINDING_HINTS) == 124
           for _t in ("jwt-alg-none", "jwt-unsigned", "jwt-weak-secret", "jwt-missing-exp",
                      "jwt-expired", "jwt-long-lived", "jwt-not-yet-valid", "jwt-kid-header",
                      "jwt-remote-key-header", "jwt-privileged-claims", "jwt-pii-claims",
@@ -778,7 +780,7 @@ jobs:
               assert "## JWT Analysis" in _rt and "| JWTs analyzed | 2 |" in _rt
               assert "| JWT findings | %d |" % len(_jr) in _rt
               assert "Tokens signed with a cracked HMAC secret" in _rt
-              assert "authorized test account" in _rt and "14. Re-run later" in _rt
+              assert "authorized test account" in _rt and "15. Re-run later" in _rt
               _rdir = _os.path.join(td, "jwt_redact")
               _os.makedirs(_rdir)
               _rtok = _mkjwt({"sub": "r", "exp": _now + 3600}, secret="secret")
@@ -846,9 +848,9 @@ jobs:
           wm10, werr10 = bh.normalize_watch_modules(None, False, False)
           assert wm10 == ["recon", "urls", "secrets", "jwt", "takeover", "cors", "fuzz",
                           "graphql", "api", "sourcemaps", "headers", "redirects",
-                          "exposure", "wellknown"], wm10
+                          "exposure", "wellknown", "dns", "oidc"], wm10
           wm10, werr10 = bh.normalize_watch_modules(None, False, True)
-          assert wm10[-2:] == ["wellknown", "params"] and len(wm10) == 15 and "jwt" in wm10, wm10
+          assert wm10[-2:] == ["oidc", "params"] and len(wm10) == 17 and "jwt" in wm10, wm10
           wm10, werr10 = bh.normalize_watch_modules("jwt", True, False)
           assert wm10 is None and "require --domain" in werr10, werr10
           wm10, werr10 = bh.normalize_watch_modules("jwt,params", False, False)
@@ -859,7 +861,7 @@ jobs:
                                               "--no-crack", "--max-tokens", "5", "--json"])
           assert _jp.cmd == "jwt" and _jp.token == ["a.b.c", "d.e.f"] and _jp.no_crack is True
           assert _jp.max_tokens == 5 and _jp.json is True and _jp.out is None
-          assert bh.RUN_MODULE_FILES[-6:] == ("sourcemaps.json", "headers.json", "redirects.json", "params.json", "exposure.json", "wellknown.json")
+          assert bh.RUN_MODULE_FILES[-8:] == ("sourcemaps.json", "headers.json", "redirects.json", "params.json", "exposure.json", "wellknown.json", "dns.json", "oidc.json")
           _src_all = __import__("inspect").getsource(bh.cmd_all)
           assert "cmd_jwt(" in _src_all and "jwt findings" in _src_all
 
@@ -1043,7 +1045,7 @@ jobs:
                                encoding="utf-8").read()
                   assert "## Source Map Exposure" in _rt11 and "| Source maps found | 1 |" in _rt11
                   assert "| Source map findings | 5 |" in _rt11
-                  assert "10. For exposed source maps" in _rt11 and "14. Re-run later" in _rt11
+                  assert "10. For exposed source maps" in _rt11 and "15. Re-run later" in _rt11
                   assert _jwt11 not in _rt11 and "(redacted)" in _rt11
 
                   # domain mode from urls.json + out-of-scope filter + stale removal on re-run
@@ -1133,7 +1135,7 @@ jobs:
           assert _wm11 is None and "require --domain" in _we11, _we11
           _wm11, _we11 = bh.normalize_watch_modules("sourcemaps", False, False)
           assert _wm11 == ["sourcemaps"] and _we11 is None
-          assert bh.WATCH_MODULES[-4:] == ("redirects", "params", "exposure", "wellknown")
+          assert bh.WATCH_MODULES[-6:] == ("redirects", "params", "exposure", "wellknown", "dns", "oidc")
           assert "sourcemaps" not in bh.WATCH_URL_MODULES
           _ap11 = bh.build_parser().parse_args(["all", "-d", "example.com", "--active"])
           assert _ap11.max_files is None and _ap11.no_guess is False
@@ -1218,7 +1220,7 @@ jobs:
           _rk12 = [bh.HEADERS_SEV_ORDER[f["severity"]] for f in _rec12["findings"]]
           assert _rk12 == sorted(_rk12)
           assert "v0" not in _json.dumps(_rec12) and "v59" not in _json.dumps(_rec12)
-          assert len(bh.FINDING_HINTS) == 96
+          assert len(bh.FINDING_HINTS) == 124
           for _hint_t12 in ("header-csp-missing", "header-csp-report-only", "header-csp-unsafe-inline",
                             "header-csp-unsafe-eval", "header-csp-wildcard", "header-hsts-missing",
                             "header-hsts-short", "header-hsts-no-subdomains", "header-xcto-missing",
@@ -1407,7 +1409,7 @@ jobs:
                   _rep12 = open(_os.path.join(_hd_out12, "report.md"), encoding="utf-8").read()
                   assert "## HTTP Header & Cookie Audit" in _rep12
                   assert "| Header audits | 1 |" in _rep12 and "| Header audit findings | 19 |" in _rep12
-                  assert "11. For header/cookie findings" in _rep12 and "14. Re-run later" in _rep12
+                  assert "11. For header/cookie findings" in _rep12 and "15. Re-run later" in _rep12
                   assert "| `session` | **no** | **no** | - | / | - | yes |" in _rep12
                   for _s12 in _secrets12:
                       assert _s12 not in _rep12, _s12
@@ -1515,14 +1517,14 @@ jobs:
 
           _hp12 = bh.build_parser().parse_args(["headers", "-u", "https://x.test", "--max-urls", "4"])
           assert _hp12.cmd == "headers" and _hp12.max_urls == 4
-          assert bh.WATCH_MODULES[-4:] == ("redirects", "params", "exposure", "wellknown"), bh.WATCH_MODULES
+          assert bh.WATCH_MODULES[-6:] == ("redirects", "params", "exposure", "wellknown", "dns", "oidc"), bh.WATCH_MODULES
           assert "headers" not in bh.WATCH_URL_MODULES
           _wm12, _we12 = bh.normalize_watch_modules(None, False, False)
           assert _we12 is None and _wm12 == ["recon", "urls", "secrets", "jwt", "takeover", "cors",
                                              "fuzz", "graphql", "api", "sourcemaps", "headers",
-                                             "redirects", "exposure", "wellknown"], _wm12
+                                             "redirects", "exposure", "wellknown", "dns", "oidc"], _wm12
           _wm12, _we12 = bh.normalize_watch_modules(None, False, True)
-          assert _wm12[-2:] == ["wellknown", "params"] and len(_wm12) == 15, _wm12
+          assert _wm12[-2:] == ["oidc", "params"] and len(_wm12) == 17, _wm12
           _wm12, _we12 = bh.normalize_watch_modules("headers", True, False)
           assert _wm12 is None and "require --domain" in _we12, _we12
           _wm12, _we12 = bh.normalize_watch_modules("headers", False, False)
@@ -1856,7 +1858,7 @@ jobs:
                   _rep13 = open(_os.path.join(_out13, "report.md"), encoding="utf-8").read()
                   assert "## Redirect Chain Audit" in _rep13
                   assert "| Redirect audits | 1 |" in _rep13 and "| Redirect findings | 2 |" in _rep13
-                  assert "12. For redirect findings" in _rep13 and "14. Re-run later" in _rep13
+                  assert "12. For redirect findings" in _rep13 and "15. Re-run later" in _rep13
                   assert "| URL | Final URL | Final status | Redirects | Loop | Stopped | Findings |" in _rep13
                   assert "| Hop | Status | Target |" in _rep13
                   _rr13, _rm13 = bh.collect_outdir_findings(_out13)
@@ -2000,20 +2002,20 @@ jobs:
           assert _rp13a.cmd == "redirects" and _rp13a.max_hops == 3 and _rp13a.no_probe is True and _rp13a.max_urls == 4
           _rp13b = bh.build_parser().parse_args(["redirects", "-u", "https://x.test"])
           assert _rp13b.max_hops == 10 and _rp13b.no_probe is False
-          assert bh.WATCH_MODULES[-4:] == ("redirects", "params", "exposure", "wellknown"), bh.WATCH_MODULES
+          assert bh.WATCH_MODULES[-6:] == ("redirects", "params", "exposure", "wellknown", "dns", "oidc"), bh.WATCH_MODULES
           assert "redirects" not in bh.WATCH_URL_MODULES
           _wm13, _we13 = bh.normalize_watch_modules(None, False, False)
           assert _we13 is None and _wm13 == ["recon", "urls", "secrets", "jwt", "takeover", "cors", "fuzz", "graphql",
                                              "api", "sourcemaps", "headers", "redirects",
-                                             "exposure", "wellknown"] and len(_wm13) == 14, _wm13
+                                             "exposure", "wellknown", "dns", "oidc"] and len(_wm13) == 16, _wm13
           _wm13, _we13 = bh.normalize_watch_modules(None, False, True)
-          assert _we13 is None and _wm13[-2:] == ["wellknown", "params"] and len(_wm13) == 15, _wm13
+          assert _we13 is None and _wm13[-2:] == ["oidc", "params"] and len(_wm13) == 17, _wm13
           _wm13, _we13 = bh.normalize_watch_modules("redirects", True, False)
           assert _wm13 is None and "require --domain" in _we13, _we13
           _wm13, _we13 = bh.normalize_watch_modules("redirects,headers", False, False)
           assert _wm13 == ["headers", "redirects"] and _we13 is None, _wm13
-          assert bh.RUN_MODULE_FILES[-6:] == ("sourcemaps.json", "headers.json", "redirects.json", "params.json", "exposure.json", "wellknown.json")
-          assert len(bh.FINDING_HINTS) == 96
+          assert bh.RUN_MODULE_FILES[-8:] == ("sourcemaps.json", "headers.json", "redirects.json", "params.json", "exposure.json", "wellknown.json", "dns.json", "oidc.json")
+          assert len(bh.FINDING_HINTS) == 124
           for _ht13 in ("redirect-open-param", "redirect-downgrade", "redirect-external", "redirect-loop", "redirect-chain-long",
                         "redirect-chain-truncated", "redirect-to-non-http", "redirect-meta-refresh", "redirect-js-redirect", "redirect-future"):
               assert bh.finding_hint(_ht13) != bh.EXPORT_FALLBACK_HINT, _ht13
@@ -2039,10 +2041,10 @@ jobs:
           import threading as _th14, urllib.parse as _up14, contextlib as _ctx14, io as _io14, shutil as _sh14
           from http.server import BaseHTTPRequestHandler as _H14B, ThreadingHTTPServer as _S14S
 
-          assert bh.VERSION == "1.14"
+          assert bh.VERSION == "1.15"
           assert "exposure.json" in bh.RUN_MODULE_FILES and "wellknown.json" in bh.RUN_MODULE_FILES
-          assert len(bh.RUN_MODULE_FILES) == 15
-          assert len(bh.WATCH_MODULES) == 15
+          assert len(bh.RUN_MODULE_FILES) == 17
+          assert len(bh.WATCH_MODULES) == 17
           assert "exposure" in bh.WATCH_URL_MODULES and "wellknown" in bh.WATCH_URL_MODULES
           assert len(bh.EXPOSURE_PATHS) >= 20 and len(bh.WELLKNOWN_TARGETS) >= 8
 
@@ -2146,7 +2148,7 @@ jobs:
               assert "## Sensitive File Exposure" in _rtd14
               assert "## Well-Known Files & Configuration" in _rtd14
               assert "Exposed sensitive paths" in _rtd14 and "Well-known files found" in _rtd14
-              assert "13. For exposed sensitive files" in _rtd14 and "14. Re-run later" in _rtd14
+              assert "13. For exposed sensitive files" in _rtd14 and "15. Re-run later" in _rtd14
               _ei14 = bh.build_export_items(td14)
               assert _ei14["summary"]["by_module"].get("exposure") == 1
               assert _ei14["summary"]["by_module"].get("wellknown") == 1
@@ -2250,6 +2252,326 @@ jobs:
               _srv14.shutdown()
               _srv14.server_close()
               _sh14.rmtree(_root14, ignore_errors=True)
+
+          # v1.15: DNS record audit + OIDC discovery audit (unit + local HTTP E2E)
+          import base64 as _b64_15, threading as _th15
+          from http.server import BaseHTTPRequestHandler as _H15, ThreadingHTTPServer as _S15
+
+          assert bh.VERSION == "1.15"
+          assert "dns.json" in bh.RUN_MODULE_FILES and "oidc.json" in bh.RUN_MODULE_FILES
+          assert len(bh.RUN_MODULE_FILES) == 17 and len(bh.WATCH_MODULES) == 17
+          assert "dns" in bh.WATCH_URL_MODULES and "oidc" in bh.WATCH_URL_MODULES
+          assert len(bh.FINDING_HINTS) == 124
+
+          # watch normalization
+          _wm15, _we15 = bh.normalize_watch_modules(None, False, False)
+          assert _we15 is None and _wm15[-2:] == ["dns", "oidc"] and len(_wm15) == 16, _wm15
+          _wm15, _we15 = bh.normalize_watch_modules(None, False, True)
+          assert _wm15[-2:] == ["oidc", "params"] and len(_wm15) == 17, _wm15
+          _wm15, _we15 = bh.normalize_watch_modules("dns,oidc,cors", True, False)
+          assert _we15 is None and _wm15 == ["cors", "dns", "oidc"], (_wm15, _we15)
+          _wm15, _we15 = bh.normalize_watch_modules("nope", False, False)
+          assert _wm15 is None and "unknown" in _we15, _we15
+
+          # dns helpers
+          assert bh._txt_clean('"v=spf1 -all"') == "v=spf1 -all"
+          assert bh._txt_clean('"part-one" "part-two"') == "part-onepart-two"
+          assert bh._mx_clean("10 Mail.Example.COM.") == "mail.example.com"
+          assert bh._ns_clean("Ns1.Example.COM.") == "ns1.example.com"
+          assert bh._find_spf(["v=spf1 -all", "x"]) == ["v=spf1 -all"]
+
+          # analyze_dns (pure)
+          _clean15 = {"domain": "x.test",
+                      "records": {"A": ["1.2.3.4"], "AAAA": [], "NS": ["ns1.x.test", "ns2.x.test"],
+                                  "MX": ["mail.x.test"], "TXT": ["v=spf1 -all"],
+                                  "CAA": ["0 issue letsencrypt.org"]},
+                      "spf": ["v=spf1 -all"], "dmarc": "v=DMARC1; p=reject",
+                      "dkim": ["selector1"], "mta_sts": "v=STSv1; mode=enforce",
+                      "tls_rpt": "v=TLSRPTv1", "ns_dangling": [], "mx_dangling": [],
+                      "wildcard": [], "dnssec": True, "ad": True,
+                      "selectors": list(bh.DKIM_SELECTORS), "queries": 30,
+                      "failed": [], "findings": []}
+          assert bh.analyze_dns(_clean15) == [], bh.analyze_dns(_clean15)
+          _bad15 = dict(_clean15, records={"MX": ["mail.x.test"], "NS": ["ns1.x.test"],
+                                           "A": ["1.2.3.4"], "TXT": [], "CAA": []},
+                        spf=[], dmarc="", dkim=[], mta_sts="", tls_rpt="", dnssec=False)
+          _t15 = [f["type"] for f in bh.analyze_dns(_bad15)]
+          for _t in ("dns-spf-missing", "dns-dmarc-missing", "dns-dkim-not-found",
+                     "dns-caa-missing", "dns-mta-sts-missing", "dns-tls-rpt-missing",
+                     "dns-ns-single"):
+              assert _t in _t15, (_t, _t15)
+          _spfall15 = dict(_clean15, spf=["v=spf1 +all"],
+                           records=dict(_clean15["records"], TXT=["v=spf1 +all"]))
+          assert any(f["type"] == "dns-spf-all" and f["severity"] == "medium"
+                     for f in bh.analyze_dns(_spfall15))
+          _spfq15 = dict(_clean15, spf=["v=spf1 ?all"],
+                         records=dict(_clean15["records"], TXT=["v=spf1 ?all"]))
+          assert any(f["type"] == "dns-spf-all" and f["severity"] == "low"
+                     for f in bh.analyze_dns(_spfq15))
+          _dmn15 = dict(_clean15, dmarc="v=DMARC1; p=none")
+          assert any(f["type"] == "dns-dmarc-none" and f["severity"] == "low"
+                     for f in bh.analyze_dns(_dmn15))
+          _dang15 = dict(_clean15, ns_dangling=["ns-old.x.test"],
+                         mx_dangling=["mail-old.x.test"])
+          _tt15 = [f["type"] for f in bh.analyze_dns(_dang15)]
+          assert "dns-ns-dangling" in _tt15 and "dns-mx-dangling" in _tt15, _tt15
+          assert [f["ref"] for f in bh.analyze_dns(_dang15)
+                  if f["type"] == "dns-ns-dangling"] == ["ns-old.x.test"]
+          _wc15 = dict(_clean15, wildcard=["5.6.7.8"])
+          assert any(f["type"] == "dns-wildcard" and f["severity"] == "info"
+                     for f in bh.analyze_dns(_wc15))
+          # transport failure must never yield false "record missing" findings
+          _fail15 = dict(_bad15,
+                         records=dict(_bad15["records"], NS=["ns1.x.test", "ns2.x.test"]),
+                         failed=["x.test/TXT", "_dmarc.x.test/TXT", "x.test/CAA",
+                                 "_mta-sts.x.test/TXT", "_smtp._tls.x.test/TXT"]
+                                + ["%s._domainkey.x.test/TXT" % s for s in bh.DKIM_SELECTORS])
+          assert bh.analyze_dns(_fail15) == [], bh.analyze_dns(_fail15)
+
+          # audit_dns with patched DoH (offline, deterministic)
+          _fake15 = {("x.test", "A"): ["1.2.3.4"], ("x.test", "AAAA"): [],
+                     ("x.test", "NS"): ["ns1.x.test.", "ns2.x.test."],
+                     ("x.test", "MX"): ["10 mail.x.test."],
+                     ("x.test", "TXT"): ['"v=spf1 -all"', '"google-site-verification=zz"'],
+                     ("x.test", "CNAME"): [], ("x.test", "SOA"): [],
+                     ("x.test", "CAA"): ['0 issue "letsencrypt.org"'], ("x.test", "DS"): [],
+                     ("_dmarc.x.test", "TXT"): ['"v=DMARC1; p=none"'],
+                     ("_mta-sts.x.test", "TXT"): ['"v=STSv1; mode=testing"'],
+                     ("_smtp._tls.x.test", "TXT"): ['"v=TLSRPTv1"'],
+                     ("selector1._domainkey.x.test", "TXT"): ['"v=DKIM1; k=rsa; p=AAA"'],
+                     ("ns1.x.test", "A"): ["10.0.0.1"], ("ns2.x.test", "A"): ["10.0.0.2"],
+                     ("mail.x.test", "A"): ["10.0.0.3"]}
+
+          def _fdoh15(name, rtype="CNAME", timeout=10):
+              if (name, rtype) in _fake15:
+                  return {"Status": 0, "AD": False,
+                          "Answer": [{"name": name, "type": 1, "data": d}
+                                     for d in _fake15[(name, rtype)]]}
+              return {"Status": 3, "AD": False}
+
+          def _ddoh15(name, rtype="CNAME", timeout=10):
+              return None
+
+          _odoh15 = bh.doh_json
+          bh.doh_json = _fdoh15
+          try:
+              _rec15 = bh.audit_dns("x.test", timeout=2, threads=6)
+          finally:
+              bh.doh_json = _odoh15
+          assert _rec15["records"]["MX"] == ["mail.x.test"], _rec15["records"]
+          assert _rec15["records"]["NS"] == ["ns1.x.test", "ns2.x.test"], _rec15["records"]
+          assert _rec15["spf"] == ["v=spf1 -all"], _rec15["spf"]
+          assert _rec15["dmarc"].startswith("v=DMARC1") and _rec15["mta_sts"].startswith("v=STSv1")
+          assert _rec15["dkim"] == ["selector1"], _rec15["dkim"]
+          assert _rec15["failed"] == [] and _rec15["ns_dangling"] == []
+          assert _rec15["wildcard"] == [] and _rec15["queries"] >= 24, _rec15["queries"]
+          _ft15 = [f["type"] for f in _rec15["findings"]]
+          assert "dns-dmarc-none" in _ft15, _ft15
+          assert "dns-spf-missing" not in _ft15 and "dns-caa-missing" not in _ft15, _ft15
+          bh.doh_json = _ddoh15
+          try:
+              _recd15 = bh.audit_dns("dead.test", timeout=1, threads=4)
+          finally:
+              bh.doh_json = _odoh15
+          assert len(_recd15["failed"]) >= 9 and _recd15["findings"] == [], _recd15
+
+          # oidc candidates + pure analysis
+          assert bh._oidc_candidates(url="https://a.test/") == ["https://a.test/"]
+          assert bh._oidc_candidates(
+              url="https://a.test/auth/realms/r1/protocol/openid-connect") == [
+              "https://a.test/", "https://a.test/auth/", "https://a.test/auth/realms/"]
+          assert bh._oidc_candidates(domain="a.test", max_cand=2) == [
+              "https://a.test/", "https://www.a.test/"]
+          assert bh._oidc_candidates(url="http://127.0.0.1:8080/app/x") == [
+              "http://127.0.0.1:8080/", "http://127.0.0.1:8080/app/",
+              "http://127.0.0.1:8080/app/x/"]
+          _doc15 = {"issuer": "https://id.a.test/",
+                    "authorization_endpoint": "https://id.a.test/authorize",
+                    "token_endpoint": "https://id.a.test/token",
+                    "jwks_uri": "https://id.a.test/jwks",
+                    "code_challenge_methods_supported": ["S256"],
+                    "response_types_supported": ["code"]}
+          assert [f["type"] for f in bh.analyze_oidc_doc(
+              "https://id.a.test/", _doc15)] == ["oidc-doc-exposed"]
+          assert any(f["type"] == "oidc-issuer-mismatch" and f["severity"] == "medium"
+                     for f in bh.analyze_oidc_doc("https://other.a.test/", _doc15))
+          assert any(f["type"] == "oidc-http-endpoint" and f["severity"] == "high"
+                     for f in bh.analyze_oidc_doc(
+                         "https://id.a.test/", dict(_doc15,
+                                                    token_endpoint="http://id.a.test/token")))
+          assert not any(f["type"] == "oidc-http-endpoint"
+                         for f in bh.analyze_oidc_doc(
+                             "https://id.a.test/", dict(_doc15,
+                                                        token_endpoint="http://localhost:8080/t")))
+          assert any(f["type"] == "oidc-no-pkce" and f["severity"] == "medium"
+                     for f in bh.analyze_oidc_doc(
+                         "https://id.a.test/", dict(_doc15,
+                                                    code_challenge_methods_supported=None)))
+          assert any(f["type"] == "oidc-implicit-grant" and f["severity"] == "low"
+                     for f in bh.analyze_oidc_doc(
+                         "https://id.a.test/", dict(
+                             _doc15, response_types_supported=["code", "id_token token"])))
+          assert any(f["type"] == "oidc-open-registration" and f["severity"] == "low"
+                     for f in bh.analyze_oidc_doc(
+                         "https://id.a.test/", dict(
+                             _doc15, registration_endpoint="https://id.a.test/reg",
+                             registration_endpoint_auth_methods_supported=["none"])))
+          _n1024_15 = _b64_15.urlsafe_b64encode(b"\x01" + b"\x00" * 127).decode().rstrip("=")
+          _n2048_15 = _b64_15.urlsafe_b64encode(b"\x01" + b"\x00" * 255).decode().rstrip("=")
+          assert any(f["type"] == "oidc-jwks-empty" and f["severity"] == "medium"
+                     for f in bh.analyze_oidc_jwks("u", {"keys": []}))
+          assert any(f["type"] == "oidc-jwks-symmetric" and f["severity"] == "high"
+                     for f in bh.analyze_oidc_jwks(
+                         "u", {"keys": [{"kty": "oct", "k": "c2VjcmV0"}]}))
+          assert any(f["type"] == "oidc-jwks-alg-none" and f["severity"] == "high"
+                     for f in bh.analyze_oidc_jwks(
+                         "u", {"keys": [{"kty": "RSA", "alg": "none", "n": _n2048_15}]}))
+          assert any(f["type"] == "oidc-jwks-weak-key" and f["severity"] == "medium"
+                     for f in bh.analyze_oidc_jwks(
+                         "u", {"keys": [{"kty": "RSA", "alg": "RS256", "n": _n1024_15}]}))
+          assert bh.analyze_oidc_jwks(
+              "u", {"keys": [{"kty": "RSA", "alg": "RS256", "n": _n2048_15}]}) == []
+          assert any(f["type"] == "oidc-jwks-no-kid" and f["severity"] == "low"
+                     for f in bh.analyze_oidc_jwks(
+                         "u", {"keys": [{"kty": "RSA", "n": _n2048_15},
+                                        {"kty": "RSA", "n": _n2048_15}]}))
+
+          # report / collect / export wiring
+          with _tempfile.TemporaryDirectory() as td:
+              def _wj15(n, o):
+                  with open(_os.path.join(td, n), "w", encoding="utf-8") as f:
+                      _json.dump(o, f)
+              _wj15("dns.json", [{
+                  "domain": "x.test",
+                  "records": {"A": ["1.2.3.4"], "AAAA": [], "NS": ["ns1.x.test", "ns2.x.test"],
+                              "MX": ["mail.x.test"], "TXT": ["v=spf1 -all"], "CAA": []},
+                  "spf": ["v=spf1 -all"], "dmarc": "", "dkim": [], "mta_sts": "",
+                  "tls_rpt": "", "ns_dangling": [], "mx_dangling": [], "wildcard": [],
+                  "dnssec": False, "ad": False, "selectors": list(bh.DKIM_SELECTORS),
+                  "queries": 30, "failed": [],
+                  "findings": [{"type": "dns-dmarc-missing", "severity": "low", "ref": "",
+                                "evidence": "no _dmarc TXT record"}]}])
+              _wj15("oidc.json", [{
+                  "issuer_url": "https://id.x/",
+                  "doc_url": "https://id.x/.well-known/openid-configuration",
+                  "found": True, "status": 200, "issuer": "https://id.x/",
+                  "endpoints": {"token_endpoint": "https://id.x/token"},
+                  "features": {},
+                  "jwks": {"url": "https://id.x/jwks", "status": 200, "key_count": 2,
+                           "algs": ["RS256"], "kids": ["a", "b"]},
+                  "findings": [{"type": "oidc-no-pkce", "severity": "medium", "ref": "",
+                                "evidence": "PKCE absent"}]}])
+              _r15, _m15 = bh.collect_outdir_findings(td)
+              assert {"dns", "oidc"} <= _m15 and len(_r15) == 2, (_m15, _r15)
+              assert {r["module"] for r in _r15} == {"dns", "oidc"}, _r15
+              _lp15 = bh.load_previous(td)
+              assert len(_lp15.get("dns") or []) == 1 and len(_lp15.get("oidc") or []) == 1
+              _rp15 = bh.write_report(td, "x", _lp15)
+              _rt15 = open(_rp15, encoding="utf-8").read()
+              assert "## DNS Record Audit" in _rt15 and "## OIDC Discovery Audit" in _rt15
+              assert "DNS audit findings" in _rt15 and "OIDC docs found" in _rt15
+              assert "14. For DNS/OIDC findings" in _rt15 and "15. Re-run later" in _rt15
+              _ex15 = bh.build_export_items(td)
+              assert _ex15["summary"]["by_module"].get("dns") == 1, _ex15["summary"]
+              assert _ex15["summary"]["by_module"].get("oidc") == 1, _ex15["summary"]
+              _hint15 = [i["hint"] for i in _ex15["items"] if i["module"] == "dns"][0]
+              assert "SPF" in _hint15 or "DMARC" in _hint15, _hint15
+              _p15 = bh.build_parser().parse_args(["dns", "-d", "x.test", "--selectors", "a,b"])
+              assert _p15.cmd == "dns" and _p15.selectors == "a,b"
+              _p15 = bh.build_parser().parse_args(["oidc", "-u", "https://x/",
+                                                   "--max-candidates", "6"])
+              assert _p15.cmd == "oidc" and _p15.max_candidates == 6
+          _src15 = __import__("inspect").getsource(bh.cmd_all)
+          assert "cmd_dns(ns)" in _src15 and "cmd_oidc(ns)" in _src15
+          _srcw15 = __import__("inspect").getsource(bh.cmd_watch)
+          assert '"dns": cmd_dns' in _srcw15 and '"oidc": cmd_oidc' in _srcw15
+          for _t15h in ("dns-spf-missing", "dns-dmarc-missing", "dns-ns-dangling",
+                        "dns-mx-dangling", "dns-wildcard", "oidc-issuer-mismatch",
+                        "oidc-http-endpoint", "oidc-no-pkce", "oidc-jwks-symmetric",
+                        "oidc-jwks-alg-none", "oidc-jwks-weak-key", "oidc-open-registration",
+                        "oidc-jwks-unreachable", "oidc-future"):
+              assert bh.finding_hint(_t15h) != bh.EXPORT_FALLBACK_HINT, _t15h
+
+          # local HTTP E2E: oidc discovery + dns offline-safe CLI
+          _doc15e = {"issuer": "", "authorization_endpoint": "",
+                     "token_endpoint": "http://legacy.example.com/token",
+                     "jwks_uri": "", "response_types_supported": ["code", "id_token token"],
+                     "registration_endpoint": "",
+                     "registration_endpoint_auth_methods_supported": ["none"],
+                     "scopes_supported": ["openid"]}
+          _jwks15 = {"keys": [{"kty": "oct", "k": "c2VjcmV0LWtleQ", "kid": "sym1"}]}
+
+          class _H15E(_H15):
+              base = ""
+              def log_message(self, *a):
+                  pass
+              def _s15(self, obj, code=200):
+                  _b = _json.dumps(obj).encode("utf-8") if not isinstance(obj, bytes) else obj
+                  self.send_response(code)
+                  self.send_header("Content-Type",
+                                   "application/json" if not isinstance(obj, bytes)
+                                   else "text/plain")
+                  self.send_header("Content-Length", str(len(_b)))
+                  self.end_headers()
+                  self.wfile.write(_b)
+              def do_GET(self):
+                  _p = self.path.split("?")[0]
+                  if _p == "/.well-known/openid-configuration":
+                      _d = dict(_doc15e)
+                      _d["issuer"] = self.base
+                      _d["authorization_endpoint"] = self.base + "authorize"
+                      _d["jwks_uri"] = self.base + "jwks"
+                      _d["registration_endpoint"] = self.base + "register"
+                      self._s15(_d)
+                  elif _p == "/jwks":
+                      self._s15(_jwks15)
+                  else:
+                      self._s15(b"<html>404</html>", 404)
+
+          _srv15 = _S15(("127.0.0.1", 0), _H15E)
+          _base15 = "http://127.0.0.1:%d/" % _srv15.server_address[1]
+          _H15E.base = _base15
+          _th15.Thread(target=_srv15.serve_forever, daemon=True).start()
+          _e15 = dict(_os.environ, PYTHONIOENCODING="utf-8", NO_COLOR="1")
+          try:
+              _or15 = bh.audit_oidc([_base15], timeout=5)
+              assert _or15[0]["found"] is True, _or15[0]
+              _ft15e = [f["type"] for f in _or15[0]["findings"]]
+              for _t in ("oidc-doc-exposed", "oidc-http-endpoint", "oidc-no-pkce",
+                         "oidc-implicit-grant", "oidc-open-registration",
+                         "oidc-jwks-symmetric"):
+                  assert _t in _ft15e, (_t, _ft15e)
+              assert (_or15[0]["jwks"] or {}).get("key_count") == 1, _or15[0]["jwks"]
+              assert not any(f["type"] == "oidc-issuer-mismatch"
+                             for f in _or15[0]["findings"])
+              with _tempfile.TemporaryDirectory() as td:
+                  _p15e = _sp.run([sys.executable, "bh.py", "oidc", "-u", _base15,
+                                   "-o", _os.path.join(td, "o"), "--quiet", "--timeout", "5"],
+                                  capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", env=_e15, timeout=120)
+                  assert _p15e.returncode == 0, _p15e.stdout + _p15e.stderr
+                  _rows15 = _json.load(open(_os.path.join(td, "o", "oidc.json"),
+                                            encoding="utf-8"))
+                  assert len(_rows15) == 1 and _rows15[0]["found"], _rows15
+                  assert "## OIDC Discovery Audit" in open(
+                      _os.path.join(td, "o", "report.md"), encoding="utf-8").read()
+                  assert "oidc-jwks-symmetric" in open(
+                      _os.path.join(td, "o", "report.md"), encoding="utf-8").read()
+                  # dns CLI: reserved .invalid domain must never crash or emit false findings
+                  _p15d = _sp.run([sys.executable, "bh.py", "dns", "-d", "invalid.invalid",
+                                   "-o", _os.path.join(td, "d"), "--quiet", "--timeout", "3",
+                                   "--threads", "4"],
+                                  capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", env=_e15, timeout=180)
+                  assert _p15d.returncode == 0, _p15d.stdout + _p15d.stderr
+                  _drows15 = _json.load(open(_os.path.join(td, "d", "dns.json"),
+                                             encoding="utf-8"))
+                  assert len(_drows15) == 1 and _drows15[0]["domain"] == "invalid.invalid"
+                  assert _drows15[0]["findings"] == [], _drows15[0]["findings"]
+                  assert isinstance(_drows15[0].get("failed"), list)
+          finally:
+              _srv15.shutdown()
+              _srv15.server_close()
 
           print("offline logic tests passed")
           PY
