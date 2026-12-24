@@ -84,7 +84,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
-VERSION = "1.13"
+VERSION = "1.14"
 MAXBODY = 3 * 1024 * 1024
 
 # Runtime output mode (set from CLI before any command runs).
@@ -1387,6 +1387,16 @@ def load_previous(outdir):
             d["params"] = json.load(f)
     except Exception:
         pass
+    try:
+        with open(os.path.join(outdir, "exposure.json"), encoding="utf-8") as f:
+            d["exposure"] = json.load(f)
+    except Exception:
+        pass
+    try:
+        with open(os.path.join(outdir, "wellknown.json"), encoding="utf-8") as f:
+            d["wellknown"] = json.load(f)
+    except Exception:
+        pass
     return d
 
 
@@ -1439,6 +1449,10 @@ def write_report(outdir, domain, data):
                                          if isinstance(r, dict)))
     a("| Hidden params accepted | %d |" % sum(len(p.get("accepted") or []) for p in (data.get("params") or [])
                                                if isinstance(p, dict)))
+    a("| Exposed sensitive paths | %d |" % sum(len(r.get("hits") or []) for r in (data.get("exposure") or [])
+                                               if isinstance(r, dict)))
+    a("| Well-known files found | %d |" % sum(len(r.get("found") or []) for r in (data.get("wellknown") or [])
+                                               if isinstance(r, dict)))
     a("")
 
     if live:
@@ -1843,6 +1857,56 @@ def write_report(outdir, domain, data):
                     (f.get("evidence") or "-").replace("|", "\\|")[:180]))
             a("")
 
+    exp_rows = [r for r in (data.get("exposure") or []) if isinstance(r, dict)]
+    exp_hits = [(r.get("base") or "?", h) for r in exp_rows
+                for h in (r.get("hits") or []) if isinstance(h, dict)]
+    if exp_hits:
+        a("## Sensitive File Exposure")
+        a("")
+        a("| Severity | Type | URL | Status | Size | Evidence |")
+        a("|---|---|---|---|---|---|")
+        for _base, h in exp_hits[:200]:
+            a("| %s | %s | %s | %s | %s | %s |" % (
+                h.get("severity", "-"), h.get("type", "-"),
+                str(h.get("url") or "-").replace("|", "\\|"),
+                h.get("status", "-"), h.get("len", "-"),
+                str(h.get("snippet") or "-").replace("|", "\\|")[:140]))
+        if len(exp_hits) > 200:
+            a("")
+            a("_... and %d more hit(s) (see exposure.json)_" % (len(exp_hits) - 200))
+        a("")
+
+    wk_rows = [r for r in (data.get("wellknown") or []) if isinstance(r, dict)]
+    wk_found = [(r.get("base") or "?", f) for r in wk_rows
+                for f in (r.get("found") or []) if isinstance(f, dict)]
+    wk_findings = [(r.get("base") or "?", f) for r in wk_rows
+                   for f in (r.get("findings") or []) if isinstance(f, dict)]
+    if wk_found or wk_findings:
+        a("## Well-Known Files & Configuration")
+        a("")
+        if wk_found:
+            a("| Base | File | Status | Size | Detail |")
+            a("|---|---|---|---|---|")
+            for base, f in wk_found[:100]:
+                a("| %s | `%s` | %s | %s | %s |" % (
+                    str(base).replace("|", "\\|"),
+                    str(f.get("path") or "-").replace("`", "'"),
+                    f.get("status", "-"), f.get("len", "-"),
+                    str(f.get("detail") or "-").replace("|", "\\|")[:100]))
+            if len(wk_found) > 100:
+                a("")
+                a("_... and %d more file(s) (see wellknown.json)_" % (len(wk_found) - 100))
+            a("")
+        if wk_findings:
+            a("| Severity | Type | Base | Evidence |")
+            a("|---|---|---|---|")
+            for base, f in wk_findings:
+                a("| %s | %s | %s | %s |" % (
+                    f.get("severity", "-"), f.get("type", "-"),
+                    str(base).replace("|", "\\|"),
+                    (f.get("evidence") or "-").replace("|", "\\|")[:160]))
+            a("")
+
     params_res = [p for p in (data.get("params") or []) if isinstance(p, dict)]
     if params_res:
         a("## Hidden Parameter Discovery")
@@ -1883,7 +1947,8 @@ def write_report(outdir, domain, data):
     a("10. For exposed source maps, verify the map is publicly reachable and confirm it is not intended as public source; check leaked sources/secrets before reporting.")
     a("11. For header/cookie findings, confirm impact with your own authorized session (CSP/XSS chain, clickjacking framing, cookie capture) — never use other users' cookies.")
     a("12. For redirect findings, confirm open redirects manually with a neutral domain you control, capture the 302 Location and document the impact chain; verify downgrade/loop hops with curl -sI.")
-    a("13. Re-run later into a new directory and use `bh.py diff --old <prev> --new <cur>`.")
+    a("13. For exposed sensitive files (.env/.git/backups/actuator), re-check reachability without credentials, confirm the content is production data, and recommend removal + credential rotation — redact any secret values in the report.")
+    a("14. Re-run later into a new directory and use `bh.py diff --old <prev> --new <cur>`.")
     a("")
 
     with open(path, "w", encoding="utf-8") as f:
@@ -5281,6 +5346,564 @@ def _redirects_candidates(domain, outdir, timeout=12, max_urls=10):
     return out[:limit], stats
 
 
+# ------------------------------------------------------- sensitive exposure
+
+EXPOSURE_MAX_BODY = 512 * 1024
+EXPOSURE_MAX_FINDINGS = 60
+EXPOSURE_SNIPPET = 140
+WELLKNOWN_MAX_BODY = 512 * 1024
+WELLKNOWN_MAX_FINDINGS = 60
+EXPOSURE_SENSITIVE_KEY_RE = re.compile(
+    r"(?im)^\s*[A-Za-z0-9_.\-]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API[_-]?KEY|"
+    r"PRIVATE[_-]?KEY|CREDENTIAL|ACCESS[_-]?KEY)[A-Za-z0-9_.\-]*\s*=")
+WELLKNOWN_ROBOT_KEYWORDS = (
+    "admin", "backup", "internal", "staging", "stage", "private", "config",
+    ".git", ".env", ".svn", "wp-admin", "console", "manager", "actuator",
+    "debug", "phpmyadmin", "upload", "secret", "old", "test", "db", "sql")
+
+
+def _exposure_is_env(body, ctype=""):
+    """True for a real .env: several KEY=value lines, not an HTML/JSON page."""
+    lines = [l.strip() for l in (body or "").splitlines()
+             if l.strip() and not l.strip().startswith("#")]
+    if len(lines) < 2:
+        return False
+    kv = [l for l in lines if re.match(r"^[A-Za-z_][A-Za-z0-9_.\-]*\s*=\s*\S", l)]
+    return len(kv) >= 2 and len(kv) * 2 >= len(lines)
+
+
+def _exposure_is_git_head(body, ctype=""):
+    b = (body or "").strip()
+    return bool(re.match(r"(?m)^ref:\s*refs/(heads|remotes)/", b)) or \
+        bool(re.match(r"^[0-9a-f]{40}$", b))
+
+
+def _exposure_is_git_config(body, ctype=""):
+    low = (body or "").lower()
+    return "[core]" in low or "[remote \"" in low or "[remote '" in low
+
+
+def _exposure_is_svn(body, ctype=""):
+    b = body or ""
+    if "<?xml" in b[:400] and "<svn" in b:
+        return True
+    first = (b.strip().splitlines() or [""])[0].strip()
+    return bool(re.match(r"^\d{1,3}$", first)) and "dir" in b[:400].lower()
+
+
+def _exposure_is_package_json(body, ctype=""):
+    try:
+        obj = json.loads(body or "")
+    except Exception:
+        return False
+    return isinstance(obj, dict) and any(
+        k in obj for k in ("name", "scripts", "dependencies", "devDependencies"))
+
+
+def _exposure_is_composer_json(body, ctype=""):
+    try:
+        obj = json.loads(body or "")
+    except Exception:
+        return False
+    return isinstance(obj, dict) and any(k in obj for k in ("require", "name", "autoload"))
+
+
+def _exposure_is_phpinfo(body, ctype=""):
+    low = (body or "").lower()
+    return "phpinfo()" in low or ("<title>phpinfo" in low) or \
+        ("php version" in low and "configuration" in low and "php.ini" in low)
+
+
+def _exposure_is_actuator(body, ctype=""):
+    try:
+        obj = json.loads(body or "")
+    except Exception:
+        return False
+    return isinstance(obj, dict) and any(
+        k in obj for k in ("_links", "status", "components", "propertySources",
+                           "activeProfiles", "contexts"))
+
+
+def _exposure_is_server_status(body, ctype=""):
+    low = (body or "").lower()
+    return "apache server status" in low or ("server uptime" in low and "cpu usage" in low)
+
+
+def _exposure_is_server_info(body, ctype=""):
+    low = (body or "").lower()
+    return "tomcat" in low and ("jvm" in low or "connector" in low or "server status" in low)
+
+
+def _exposure_is_prometheus(body, ctype=""):
+    return bool(re.search(r"(?m)^# HELP ", body or "")) or \
+        bool(re.search(r"(?m)^# TYPE ", body or ""))
+
+
+def _exposure_is_pprof(body, ctype=""):
+    low = (body or "").lower()
+    return bool(re.search(r"(?m)^goroutine profile:", body or "")) or \
+        ("pprof" in low and "goroutine" in low)
+
+
+def _exposure_is_backup_text(body, ctype=""):
+    low = (body or "").lower()
+    markers = ("<?php", "<%", "<html", "<!doctype", "function ", "class ",
+               "def ", "import ", "package ", "#include", "module.exports",
+               "require(", "require ", "from ")
+    return len(body or "") >= 40 and any(m in low for m in markers)
+
+
+def _exposure_is_sql_dump(body, ctype=""):
+    up = (body or "").upper()
+    return any(m in up for m in ("CREATE TABLE", "INSERT INTO", "DROP TABLE",
+                                 "PRIMARY KEY", "-- MySQL dump"))
+
+
+def _exposure_is_zip(body, ctype=""):
+    if "zip" in (ctype or "").lower():
+        return True
+    return (body or "").startswith("PK")
+
+
+_EXPOSURE_VALIDATORS = {
+    "env": _exposure_is_env,
+    "git_head": _exposure_is_git_head,
+    "git_config": _exposure_is_git_config,
+    "svn": _exposure_is_svn,
+    "package_json": _exposure_is_package_json,
+    "composer_json": _exposure_is_composer_json,
+    "phpinfo": _exposure_is_phpinfo,
+    "actuator": _exposure_is_actuator,
+    "server_status": _exposure_is_server_status,
+    "server_info": _exposure_is_server_info,
+    "prometheus": _exposure_is_prometheus,
+    "pprof": _exposure_is_pprof,
+    "backup_text": _exposure_is_backup_text,
+    "sql_dump": _exposure_is_sql_dump,
+    "zip": _exposure_is_zip,
+}
+
+# (path, finding-type-suffix, severity, validator, baseline-check?)
+EXPOSURE_PATHS = (
+    (".env", "env-file", "high", "env", False),
+    (".env.local", "env-file", "high", "env", False),
+    (".env.production", "env-file", "high", "env", False),
+    (".git/HEAD", "git-repo", "high", "git_head", False),
+    (".git/config", "git-repo", "medium", "git_config", False),
+    (".svn/entries", "svn-metadata", "medium", "svn", False),
+    ("package.json", "dependency-file", "medium", "package_json", False),
+    ("composer.json", "dependency-file", "medium", "composer_json", False),
+    ("phpinfo.php", "phpinfo", "medium", "phpinfo", False),
+    ("info.php", "phpinfo", "medium", "phpinfo", False),
+    ("actuator", "actuator", "medium", "actuator", False),
+    ("actuator/health", "actuator", "info", "actuator", False),
+    ("actuator/env", "actuator-env", "high", "actuator", False),
+    ("actuator/mappings", "actuator", "medium", "actuator", False),
+    ("server-status", "server-status", "low", "server_status", False),
+    ("server-info", "server-info", "low", "server_info", False),
+    ("metrics", "metrics", "low", "prometheus", False),
+    ("debug/pprof/", "pprof", "medium", "pprof", False),
+    ("index.php.bak", "backup-file", "high", "backup_text", True),
+    ("index.bak", "backup-file", "medium", "backup_text", True),
+    ("backup.sql", "backup-file", "high", "sql_dump", True),
+    ("dump.sql", "backup-file", "high", "sql_dump", True),
+    ("www.zip", "backup-file", "high", "zip", True),
+    ("site.zip", "backup-file", "high", "zip", True),
+)
+
+# (path, analysis-kind, validator)
+WELLKNOWN_TARGETS = (
+    ("robots.txt", "robots", "_wk_val_robots"),
+    ("sitemap.xml", "sitemap", "_wk_val_sitemap"),
+    (".well-known/security.txt", "security_txt", "_wk_val_security"),
+    (".well-known/change-password", "change_password", "_wk_val_changepw"),
+    ("host-meta", "host_meta", "_wk_val_hostmeta"),
+    (".well-known/assetlinks.json", "assetlinks", "_wk_val_assetlinks"),
+    ("apple-app-site-association", "aasa", "_wk_val_aasa"),
+    (".well-known/apple-app-site-association", "aasa", "_wk_val_aasa"),
+    ("manifest.json", "manifest", "_wk_val_manifest"),
+)
+
+
+def _wk_val_robots(body, ctype=""):
+    return "user-agent" in (body or "").lower()
+
+
+def _wk_val_sitemap(body, ctype=""):
+    low = (body or "").lower()
+    return "<urlset" in low or "<sitemapindex" in low
+
+
+def _wk_val_security(body, ctype=""):
+    low = (body or "").lower()
+    return "contact:" in low or "expires:" in low or (body or "").lstrip().startswith("#")
+
+
+def _wk_val_changepw(body, ctype=""):
+    low = (body or "").lower()
+    return "type=\"password\"" in low or "type='password'" in low or \
+        "name=\"password\"" in low or "change password" in low or \
+        "new password" in low
+
+
+def _wk_val_hostmeta(body, ctype=""):
+    low = (body or "").lower()
+    return "<xrd" in low or "<link" in low or "webfinger" in low
+
+
+def _wk_val_assetlinks(body, ctype=""):
+    try:
+        obj = json.loads(body or "")
+    except Exception:
+        return False
+    return isinstance(obj, list) and any(
+        isinstance(x, dict) and x.get("relation") for x in obj)
+
+
+def _wk_val_aasa(body, ctype=""):
+    low = (body or "").lower()
+    if "applinks" in low or "webcredentials" in low or "continue" in low:
+        return True
+    try:
+        obj = json.loads(body or "")
+    except Exception:
+        return False
+    return isinstance(obj, dict) and any(
+        k in obj for k in ("applinks", "webcredentials", "activitycontinuation"))
+
+
+def _wk_val_manifest(body, ctype=""):
+    try:
+        obj = json.loads(body or "")
+    except Exception:
+        return False
+    return isinstance(obj, dict) and any(
+        k in obj for k in ("name", "short_name", "icons", "start_url"))
+
+
+_WELLKNOWN_VALIDATORS = {
+    "_wk_val_robots": _wk_val_robots,
+    "_wk_val_sitemap": _wk_val_sitemap,
+    "_wk_val_security": _wk_val_security,
+    "_wk_val_changepw": _wk_val_changepw,
+    "_wk_val_hostmeta": _wk_val_hostmeta,
+    "_wk_val_assetlinks": _wk_val_assetlinks,
+    "_wk_val_aasa": _wk_val_aasa,
+    "_wk_val_manifest": _wk_val_manifest,
+}
+
+
+def _wellknown_analyze(kind, path, url, body, ctype, base_host):
+    """Analyze one well-known/config file -> (findings, detail). Content-validated."""
+    findings = []
+    detail = ""
+    b = body or ""
+    low = b.lower()
+
+    def add(ftype, sev, evidence):
+        findings.append({"type": ftype, "severity": sev, "ref": path,
+                         "evidence": evidence[:300]})
+
+    if kind == "robots":
+        disallows = [m.strip() for m in re.findall(r"(?im)^\s*disallow\s*:\s*(\S*)", b)]
+        sitemaps = [m.strip() for m in re.findall(r"(?im)^\s*sitemap\s*:\s*(\S+)", b)]
+        real = [d for d in disallows if d]
+        sens = [d for d in real if d != "/" and
+                any(k in d.lower() for k in WELLKNOWN_ROBOT_KEYWORDS)]
+        detail = "%d disallow rule(s), %d sitemap ref(s)" % (len(real), len(sitemaps))
+        if sens:
+            add("wellknown-robots-sensitive-path", "low",
+                "robots.txt disallows sensitive path(s): %s" % ", ".join(sens[:5]))
+        if real == ["/"]:
+            add("wellknown-robots-all-disallow", "info",
+                "robots.txt disallows everything (Disallow: /)")
+    elif kind == "sitemap":
+        locs = [m.strip() for m in re.findall(r"<loc>\s*([^<\s]+)\s*</loc>", b, re.I)]
+        detail = "%d URL(s)" % len(locs)
+        http_locs = [l for l in locs if l.lower().startswith("http://")]
+        if http_locs:
+            add("wellknown-sitemap-http", "low",
+                "%d sitemap URL(s) use plain http: %s" % (len(http_locs), http_locs[0][:120]))
+        ext = []
+        for l in locs[:500]:
+            try:
+                h = (urllib.parse.urlparse(l).hostname or "").lower()
+            except Exception:
+                continue
+            if h and base_host and not is_sub_of(h, base_host):
+                ext.append(h)
+        if ext:
+            uniq = sorted(set(ext))
+            add("wellknown-sitemap-external", "info",
+                "sitemap references off-host URL(s): %s" % ", ".join(uniq[:4]))
+    elif kind == "security_txt":
+        contacts = [m.strip() for m in re.findall(r"(?im)^contact\s*:\s*(\S+)", b)]
+        expires = [m.strip() for m in re.findall(r"(?im)^expires\s*:\s*(\S+)", b)]
+        detail = "%d contact(s)%s" % (
+            len(contacts), (", expires " + expires[0][:30]) if expires else "")
+        add("wellknown-security-txt", "info",
+            "security.txt present (%d contact(s))" % len(contacts))
+        if not contacts:
+            add("wellknown-security-txt-no-contact", "low",
+                "security.txt has no Contact: field")
+        if expires:
+            try:
+                exp = datetime.strptime(expires[0][:19], "%Y-%m-%dT%H:%M:%S")
+                if exp < datetime.now():
+                    add("wellknown-security-txt-expired", "low",
+                        "security.txt expired on %s" % expires[0][:30])
+            except Exception:
+                pass
+    elif kind == "change_password":
+        detail = "reachable"
+        add("wellknown-change-password", "info",
+            "change-password endpoint reachable at %s" % url[:160])
+    elif kind == "host_meta":
+        detail = "XRD host-meta document"
+        add("wellknown-host-meta", "info",
+            "host-meta (webfinger) document exposed at %s" % url[:160])
+    elif kind == "assetlinks":
+        try:
+            obj = json.loads(b)
+        except Exception:
+            obj = []
+        pkgs = sorted({str(x.get("package_name")) for x in obj
+                       if isinstance(x, dict) and x.get("package_name")})
+        detail = "%d statement(s)" % len(obj)
+        add("wellknown-assetlinks", "info",
+            "assetlinks.json exposes Android app link statements%s" % (
+                (": " + ", ".join(pkgs[:3])) if pkgs else ""))
+    elif kind == "aasa":
+        detail = "apple-app-site-association"
+        add("wellknown-aasa", "info",
+            "apple-app-site-association exposes iOS app link mappings")
+    elif kind == "manifest":
+        try:
+            obj = json.loads(b)
+        except Exception:
+            obj = {}
+        detail = "name=%s" % str(obj.get("name") or obj.get("short_name") or "?")[:60]
+        add("wellknown-manifest", "info",
+            "web app manifest exposed (%s)" % detail)
+    return findings, detail
+
+
+def _probe_origin_bases(domain, outdir, timeout=12, max_urls=10):
+    """Collect scheme://host/ base origins: cached hosts.json first, then live bases."""
+    return _headers_candidates(domain, outdir, timeout=timeout, max_urls=max_urls)
+
+
+def _url_origin(u):
+    try:
+        p = urllib.parse.urlparse(str(u or ""))
+    except Exception:
+        return ""
+    if p.scheme not in ("http", "https") or not p.hostname:
+        return ""
+    return "%s://%s/" % (p.scheme, p.netloc.lower())
+
+
+def _run_probe_tasks(tasks, worker, threads, delay, label):
+    """Run worker(task) concurrently with optional min-delay throttle -> list of results."""
+    results = []
+    throttle_lock = threading.Lock()
+    next_slot = [0.0]
+
+    def throttle():
+        if delay <= 0:
+            return
+        with throttle_lock:
+            now = time.time()
+            wait = max(0.0, next_slot[0] - now)
+            next_slot[0] = max(now, next_slot[0]) + delay
+        if wait > 0:
+            time.sleep(wait)
+
+    def run_one(task):
+        throttle()
+        try:
+            return worker(task)
+        except Exception:
+            return None
+
+    prog = Progress(len(tasks), label)
+    with ThreadPoolExecutor(max_workers=max(1, int(threads))) as ex:
+        futs = [ex.submit(run_one, t) for t in tasks]
+        for fut in as_completed(futs):
+            prog.update()
+            try:
+                r = fut.result()
+            except Exception:
+                r = None
+            if r:
+                results.append(r)
+    prog.clear()
+    return results
+
+
+def _exposure_build_hit(base, path, ftype, sev, st, body, ctype):
+    """Build one exposure hit record + finding (content already validated)."""
+    snippet = re.sub(r"\s+", " ", str(body or ""))[:EXPOSURE_SNIPPET]
+    if ftype == "env-file" and EXPOSURE_SENSITIVE_KEY_RE.search(body or ""):
+        sev = "critical"
+    hit = {
+        "path": path,
+        "url": urllib.parse.urljoin(base, path),
+        "status": st,
+        "len": len(body or ""),
+        "ctype": (ctype or "")[:80],
+        "severity": sev,
+        "type": "exposure-" + ftype,
+        "snippet": snippet,
+    }
+    finding = {
+        "type": "exposure-" + ftype,
+        "severity": sev,
+        "ref": path,
+        "evidence": "GET /%s -> %d, %dB, %s | %s" % (
+            path, st, hit["len"], hit["ctype"] or "-", snippet),
+    }
+    return hit, finding
+
+
+def audit_exposure_bases(bases, timeout=12, delay=0.0, threads=25, baseline_cache=None):
+    """Probe sensitive paths on each base origin (read-only GET, content-validated).
+
+    Returns a list of per-base records: {base, checked, hits, findings, blocked}.
+    """
+    baseline_cache = baseline_cache if baseline_cache is not None else {}
+    tasks = [(base, ent) for base in bases for ent in EXPOSURE_PATHS]
+    for base in bases:
+        if base in baseline_cache:
+            continue
+        try:
+            baseline_cache[base] = soft404_len(base, timeout=timeout)
+        except Exception:
+            baseline_cache[base] = (0, 0, False)
+
+    def worker(task):
+        base, ent = task
+        path, ftype, sev, vkey, base_check = ent
+        url = urllib.parse.urljoin(base, path)
+        st, hdrs, body = http(url, timeout=timeout, maxbody=EXPOSURE_MAX_BODY)
+        if st == 0:
+            return None
+        if is_challenge_response(hdrs, body):
+            return {"base": base, "challenge": True}
+        if st >= 400 or st in (404, 410):
+            return None
+        val = _EXPOSURE_VALIDATORS.get(vkey)
+        if not val or not val(body or "", hdrs.get("content-type", "")):
+            return None
+        bst, blen, _chal = baseline_cache.get(base) or (0, 0, False)
+        if base_check and st == bst and abs(len(body or "") - blen) < 60:
+            return None
+        hit, finding = _exposure_build_hit(
+            base, path, ftype, sev, st, body, hdrs.get("content-type", ""))
+        return {"base": base, "hit": hit, "finding": finding}
+
+    raw = _run_probe_tasks(tasks, worker, threads, delay, "checking exposure")
+    by_base = {}
+    blocked = set()
+    for r in raw:
+        if not isinstance(r, dict):
+            continue
+        if r.get("challenge"):
+            blocked.add(r.get("base"))
+            continue
+        rec = by_base.setdefault(r["base"], {"base": r["base"], "hits": [],
+                                             "findings": []})
+        rec["hits"].append(r["hit"])
+        rec["findings"].append(r["finding"])
+    records = []
+    for base in bases:
+        rec = by_base.get(base) or {"base": base, "hits": [], "findings": []}
+        rec["checked"] = len(EXPOSURE_PATHS)
+        rec["blocked"] = base in blocked
+        rec["findings"] = rec["findings"][:EXPOSURE_MAX_FINDINGS]
+        records.append(rec)
+    return records
+
+
+def audit_wellknown_bases(bases, timeout=12, delay=0.0, threads=25, baseline_cache=None):
+    """Probe well-known/config files on each base origin (read-only GET).
+
+    Returns a list of per-base records: {base, checked, found, findings, blocked}.
+    """
+    baseline_cache = baseline_cache if baseline_cache is not None else {}
+    tasks = [(base, ent) for base in bases for ent in WELLKNOWN_TARGETS]
+    for base in bases:
+        if base in baseline_cache:
+            continue
+        try:
+            baseline_cache[base] = soft404_len(base, timeout=timeout)
+        except Exception:
+            baseline_cache[base] = (0, 0, False)
+
+    def worker(task):
+        base, ent = task
+        path, kind, vkey = ent
+        # dedupe dual-path targets (AASA): first hit per (base, kind) wins
+        url = urllib.parse.urljoin(base, path)
+        st, hdrs, body = http(url, timeout=timeout, maxbody=WELLKNOWN_MAX_BODY)
+        if st == 0:
+            return None
+        if is_challenge_response(hdrs, body):
+            return {"base": base, "challenge": True}
+        if st >= 400:
+            return None
+        val = _WELLKNOWN_VALIDATORS.get(vkey)
+        if not val or not val(body or "", hdrs.get("content-type", "")):
+            return None
+        bst, blen, _chal = baseline_cache.get(base) or (0, 0, False)
+        if st == bst and abs(len(body or "") - blen) < 60:
+            return None
+        base_host = ""
+        try:
+            base_host = (urllib.parse.urlparse(base).hostname or "").lower()
+        except Exception:
+            pass
+        findings, detail = _wellknown_analyze(
+            kind, path, url, body, hdrs.get("content-type", ""), base_host)
+        found = {
+            "path": path,
+            "url": url,
+            "status": st,
+            "len": len(body or ""),
+            "ctype": (hdrs.get("content-type") or "")[:80],
+            "kind": kind,
+            "detail": detail,
+        }
+        return {"base": base, "kind": kind, "found": found, "findings": findings}
+
+    raw = _run_probe_tasks(tasks, worker, threads, delay, "checking well-known")
+    by_base = {}
+    blocked = set()
+    seen_kinds = set()
+    for r in raw:
+        if not isinstance(r, dict):
+            continue
+        if r.get("challenge"):
+            blocked.add(r.get("base"))
+            continue
+        key = (r["base"], r["kind"])
+        if key in seen_kinds:
+            continue
+        seen_kinds.add(key)
+        rec = by_base.setdefault(r["base"], {"base": r["base"], "found": [],
+                                             "findings": []})
+        rec["found"].append(r["found"])
+        rec["findings"].extend(r["findings"])
+    records = []
+    for base in bases:
+        rec = by_base.get(base) or {"base": base, "found": [], "findings": []}
+        rec["checked"] = len(WELLKNOWN_TARGETS)
+        rec["blocked"] = base in blocked
+        rec["findings"] = rec["findings"][:WELLKNOWN_MAX_FINDINGS]
+        records.append(rec)
+    return records
+
+
 # ----------------------------------------------------------------- commands
 
 def cmd_recon(args):
@@ -5481,6 +6104,33 @@ def cmd_secrets(args):
     return data
 
 
+DIR_PRESETS = {
+    "backup": ("index.php.bak", "index.bak", "index.old", "backup.bak", "www.zip",
+               "site.zip", "backup.zip", "backup.tar.gz", "dump.sql", "backup.sql",
+               "db.sql", "old", "backup", "dump", "copy", "orig", "archive"),
+    "config": (".env", ".env.local", ".env.backup", "config.php", "config.php.bak",
+               "settings.py", "wp-config.php", "wp-config.php.bak",
+               "configuration.php", "appsettings.json", "web.config",
+               "application.yml", "application.properties", "database.yml",
+               "credentials.json", "secrets.json"),
+    "cms": ("wp-admin", "wp-config.php", "wp-content", "xmlrpc.php", "administrator",
+            "joomla", "sites/all", "sites/default/files", "typo3", "adminer.php",
+            "user/login", "core/misc/drupal.js", "media/js"),
+    "api": ("api", "v1", "v2", "swagger", "swagger.json", "openapi.json", "graphql",
+            "graphiql", "playground", "api-docs", "redoc", "api/v1", "rest",
+            "api/health", "api/status", "graphql/console"),
+    "dev": (".git", ".git/config", ".git/HEAD", ".svn", ".svn/entries", ".hg",
+            "server-status", "server-info", "debug", "console", "actuator",
+            "actuator/env", "actuator/health", "trace", "phpinfo.php", "info.php",
+            ".DS_Store", ".idea", ".vscode", "metrics", "debug/pprof/"),
+}
+EXT_PRESETS = {
+    "backup": "bak,old,orig,save,swp,bkp,copy,zip,tar,gz,sql,dump",
+    "web": "html,htm,txt,bak,old",
+    "src": "php,asp,aspx,jsp,js,ts,py,rb,java,go",
+}
+
+
 def cmd_dirs(args):
     base = args.url.rstrip("/")
     host = urllib.parse.urlparse(base).hostname or "target"
@@ -5491,9 +6141,25 @@ def cmd_dirs(args):
     if args.wordlist:
         with open(args.wordlist, encoding="utf-8", errors="replace") as f:
             words = [l.strip() for l in f if l.strip() and not l.startswith("#")]
+    preset = (getattr(args, "preset", None) or "").strip().lower()
+    if preset:
+        extra = DIR_PRESETS.get(preset)
+        if not extra:
+            log("  [!] unknown --preset %r (allowed: %s)"
+                % (preset, ", ".join(sorted(DIR_PRESETS))))
+        else:
+            before = len(words)
+            words = list(words) + [w for w in extra if w not in words]
+            log("  [*] preset %s: +%d word(s)" % (preset, len(words) - before))
     log("  [*] %d words, %d threads" % (len(words), args.threads))
 
-    ext = args.ext.split(",") if args.ext else None
+    ext = None
+    if args.ext:
+        key = str(args.ext).strip().lower()
+        ext_src = EXT_PRESETS.get(key, args.ext)
+        if key in EXT_PRESETS:
+            log("  [*] ext preset %s: %s" % (key, ext_src))
+        ext = ext_src.split(",")
     found = brute_dirs(base, words, threads=args.threads, timeout=args.timeout,
                        extra_ext=ext, delay=args.delay)
     for r in found:
@@ -6547,6 +7213,170 @@ def cmd_params(args):
     return data
 
 
+def cmd_exposure(args):
+    domain = norm_host(args.domain) if getattr(args, "domain", None) else None
+    url = getattr(args, "url", None)
+    if url:
+        host = urllib.parse.urlparse(url).hostname or "target"
+    else:
+        host = domain or "target"
+    outdir = getattr(args, "out", None) or os.path.join("bh_out", host)
+    timeout = getattr(args, "timeout", None) or 12
+    delay = getattr(args, "delay", None) or 0.0
+    threads = min(getattr(args, "threads", None) or 25, 20)
+    max_urls = getattr(args, "max_urls", None) or 10
+    banner("SENSITIVE EXPOSURE: %s" % (url or domain))
+
+    if url:
+        origin = _url_origin(url)
+        bases = [origin] if origin else []
+        bstats = {"cached_hosts": 1 if bases else 0, "live_bases": 0}
+    elif domain:
+        log("  [*] collecting base origins from hosts.json + live discovery...")
+        bases, bstats = _probe_origin_bases(domain, outdir, timeout=timeout,
+                                            max_urls=max_urls)
+        log("  [*] cached hosts: %d | live bases: %d"
+            % (bstats["cached_hosts"], bstats["live_bases"]))
+        if not bases:
+            log("  [!] no base origins found (pass -u URL or run recon -d %s first)" % domain)
+    else:
+        bases = []
+
+    total = len(bases) * len(EXPOSURE_PATHS)
+    log("  [*] %d base origin(s) x %d path(s) = %d GET(s), %d thread(s), delay %.2fs"
+        % (len(bases), len(EXPOSURE_PATHS), total, threads, delay))
+    records = audit_exposure_bases(bases, timeout=timeout, delay=delay, threads=threads)
+
+    for rec in records:
+        if rec.get("blocked"):
+            log("  [!] %s returns a bot-challenge page — path checks skipped there" % rec["base"])
+        for hit in rec["hits"]:
+            log("  [+] EXPOSED %-18s %s | %s" % (
+                hit["type"].replace("exposure-", ""), hit["url"],
+                (hit["snippet"] or "")[:110]))
+            emit({"event": "exposure", "module": "exposure", "base": rec["base"],
+                  "path": hit["path"], "url": hit["url"], "status": hit["status"],
+                  "len": hit["len"], "ctype": hit["ctype"],
+                  "type": hit["type"], "severity": hit["severity"]})
+        for f in rec["findings"]:
+            sev = f.get("severity", "info")
+            log("  [%s] %-8s %-24s %s | %s" % (
+                "!" if sev in ("critical", "high", "medium", "low") else "+",
+                sev.upper(), f["type"], rec["base"],
+                (f.get("evidence") or "")[:140]))
+            emit({"event": "finding", "module": "exposure", "url": rec["base"],
+                  "type": f["type"], "severity": sev,
+                  "ref": f.get("ref"), "evidence": f.get("evidence")})
+    if not any(r["hits"] for r in records):
+        log("  [-] no sensitive files/surfaces confirmed (%d path(s) checked)" % total)
+
+    data = load_previous(outdir)
+    data.setdefault("domain", host)
+    prev = {a["base"]: a for a in (data.get("exposure") or [])
+            if isinstance(a, dict) and a.get("base")}
+    for r in records:
+        prev[r["base"]] = r
+    data["exposure"] = sorted(prev.values(), key=lambda x: str(x.get("base") or ""))
+    save_json(outdir, "exposure.json", data["exposure"])
+    rp = write_report(outdir, host, data)
+
+    hits_n = sum(len(r.get("hits") or []) for r in records)
+    all_f = [f for r in records for f in (r.get("findings") or [])]
+    medhigh = sum(1 for f in all_f if f.get("severity") in ("critical", "high", "medium"))
+    blocked_n = sum(1 for r in records if r.get("blocked"))
+    rows = [
+        ("bases", len(bases)),
+        ("paths/base", len(EXPOSURE_PATHS)),
+        ("exposed", hits_n, BRED if hits_n else GREEN),
+        ("findings", "%d (%d med/high)" % (len(all_f), medhigh),
+         BRED if medhigh else (YELLOW if all_f else GREEN)),
+    ]
+    if blocked_n:
+        rows.append(("challenge-blocked", blocked_n, YELLOW))
+    rows.append(("report", rp))
+    summary_box("SENSITIVE EXPOSURE COMPLETE", rows)
+    return data
+
+
+def cmd_wellknown(args):
+    domain = norm_host(args.domain) if getattr(args, "domain", None) else None
+    url = getattr(args, "url", None)
+    if url:
+        host = urllib.parse.urlparse(url).hostname or "target"
+    else:
+        host = domain or "target"
+    outdir = getattr(args, "out", None) or os.path.join("bh_out", host)
+    timeout = getattr(args, "timeout", None) or 12
+    delay = getattr(args, "delay", None) or 0.0
+    threads = min(getattr(args, "threads", None) or 25, 20)
+    max_urls = getattr(args, "max_urls", None) or 10
+    banner("WELL-KNOWN FILES: %s" % (url or domain))
+
+    if url:
+        origin = _url_origin(url)
+        bases = [origin] if origin else []
+        bstats = {"cached_hosts": 1 if bases else 0, "live_bases": 0}
+    elif domain:
+        log("  [*] collecting base origins from hosts.json + live discovery...")
+        bases, bstats = _probe_origin_bases(domain, outdir, timeout=timeout,
+                                            max_urls=max_urls)
+        log("  [*] cached hosts: %d | live bases: %d"
+            % (bstats["cached_hosts"], bstats["live_bases"]))
+        if not bases:
+            log("  [!] no base origins found (pass -u URL or run recon -d %s first)" % domain)
+    else:
+        bases = []
+
+    total = len(bases) * len(WELLKNOWN_TARGETS)
+    log("  [*] %d base origin(s) x %d target(s) = %d GET(s), %d thread(s), delay %.2fs"
+        % (len(bases), len(WELLKNOWN_TARGETS), total, threads, delay))
+    records = audit_wellknown_bases(bases, timeout=timeout, delay=delay, threads=threads)
+
+    for rec in records:
+        if rec.get("blocked"):
+            log("  [!] %s returns a bot-challenge page — checks skipped there" % rec["base"])
+        for fnd in rec["found"]:
+            log("  [+] %-42s %s | %s" % (fnd["path"], fnd["url"], fnd["detail"] or "-"))
+            emit({"event": "wellknown", "module": "wellknown", "base": rec["base"],
+                  "path": fnd["path"], "url": fnd["url"], "status": fnd["status"],
+                  "len": fnd["len"], "kind": fnd["kind"], "detail": fnd["detail"]})
+        for f in rec["findings"]:
+            sev = f.get("severity", "info")
+            log("  [%s] %-5s %-34s %s | %s" % (
+                "!" if sev in ("critical", "high", "medium", "low") else "+",
+                sev.upper(), f["type"], rec["base"],
+                (f.get("evidence") or "")[:140]))
+            emit({"event": "finding", "module": "wellknown", "url": rec["base"],
+                  "type": f["type"], "severity": sev,
+                  "ref": f.get("ref"), "evidence": f.get("evidence")})
+    if not any(r["found"] for r in records):
+        log("  [-] no well-known/config files confirmed (%d target(s) checked)" % total)
+
+    data = load_previous(outdir)
+    data.setdefault("domain", host)
+    prev = {a["base"]: a for a in (data.get("wellknown") or [])
+            if isinstance(a, dict) and a.get("base")}
+    for r in records:
+        prev[r["base"]] = r
+    data["wellknown"] = sorted(prev.values(), key=lambda x: str(x.get("base") or ""))
+    save_json(outdir, "wellknown.json", data["wellknown"])
+    rp = write_report(outdir, host, data)
+
+    found_n = sum(len(r.get("found") or []) for r in records)
+    all_f = [f for r in records for f in (r.get("findings") or [])]
+    medhigh = sum(1 for f in all_f if f.get("severity") in ("critical", "high", "medium"))
+    rows = [
+        ("bases", len(bases)),
+        ("targets/base", len(WELLKNOWN_TARGETS)),
+        ("files found", found_n, YELLOW if found_n else GREEN),
+        ("findings", "%d (%d med/high)" % (len(all_f), medhigh),
+         BRED if medhigh else (YELLOW if all_f else GREEN)),
+        ("report", rp),
+    ]
+    summary_box("WELL-KNOWN FILES COMPLETE", rows)
+    return data
+
+
 def cmd_all(args):
     d = cmd_recon(args)
     u = cmd_urls(args)
@@ -6575,6 +7405,8 @@ def cmd_all(args):
         cmd_sourcemaps(ns)
         cmd_headers(ns)
         cmd_redirects(ns)
+        cmd_exposure(ns)
+        cmd_wellknown(ns)
         d = load_previous(outdir)
         d["domain"] = norm_host(args.domain)
     rp = write_report(outdir, norm_host(args.domain), d)
@@ -6625,6 +7457,14 @@ def cmd_all(args):
                      BRED if hdr_hi else GREEN))
         rows.append(("active redirects", "redirects %d" % rdr_hi,
                      BRED if rdr_hi else GREEN))
+        exp_hi = sum(1 for a in (d.get("exposure") or []) if isinstance(a, dict)
+                     for f in (a.get("findings") or [])
+                     if f.get("severity") in ("critical", "high", "medium"))
+        wk_hi = sum(1 for a in (d.get("wellknown") or []) if isinstance(a, dict)
+                    for f in (a.get("findings") or [])
+                    if f.get("severity") in ("critical", "high", "medium"))
+        rows.append(("active exposure", "exposure %d | wellknown %d" % (exp_hi, wk_hi),
+                     BRED if (exp_hi or wk_hi) else GREEN))
     rows.append(("report", rp))
     summary_box("FULL PIPELINE COMPLETE", rows)
     return d
@@ -6883,6 +7723,40 @@ def collect_outdir_findings(outdir):
                         records.append(_norm_record(
                             "params", f["type"], f.get("severity", "info"), u,
                             f.get("evidence", ""), param=f.get("param")))
+
+    # exposure: content-validated sensitive file / surface hits
+    p = os.path.join(outdir, "exposure.json")
+    if os.path.exists(p):
+        obj = _read_json_file(p)
+        present.add("exposure")
+        if isinstance(obj, list):
+            for row in obj:
+                if not isinstance(row, dict):
+                    continue
+                base = row.get("base") or ""
+                for f in (row.get("findings") or []):
+                    if isinstance(f, dict) and f.get("type"):
+                        records.append(_norm_record(
+                            "exposure", f["type"], f.get("severity", "info"),
+                            f.get("url") or base, f.get("evidence", ""),
+                            key_extra=f.get("ref") or ""))
+
+    # wellknown: robots/sitemap/security.txt/app-link manifest findings
+    p = os.path.join(outdir, "wellknown.json")
+    if os.path.exists(p):
+        obj = _read_json_file(p)
+        present.add("wellknown")
+        if isinstance(obj, list):
+            for row in obj:
+                if not isinstance(row, dict):
+                    continue
+                base = row.get("base") or ""
+                for f in (row.get("findings") or []):
+                    if isinstance(f, dict) and f.get("type"):
+                        records.append(_norm_record(
+                            "wellknown", f["type"], f.get("severity", "info"),
+                            f.get("url") or base, f.get("evidence", ""),
+                            key_extra=f.get("ref") or ""))
     return records, present
 
 
@@ -7049,7 +7923,7 @@ def cmd_diff(args):
 RUN_MODULE_FILES = ("hosts.json", "secrets.json", "dirs.json", "fuzz.json",
                     "cors.json", "takeover.json", "graphql.json", "api.json",
                     "jwt.json", "sourcemaps.json", "headers.json", "redirects.json",
-                    "params.json")
+                    "params.json", "exposure.json", "wellknown.json")
 
 
 def _natural_key(name):
@@ -7328,18 +8202,20 @@ def cmd_history(args):
 # ------------------------------------------------------------------- watch
 
 WATCH_MODULES = ("recon", "urls", "secrets", "jwt", "takeover", "cors", "fuzz",
-                 "graphql", "api", "sourcemaps", "headers", "redirects", "params")
-WATCH_URL_MODULES = ("cors", "fuzz", "graphql", "api", "params")
+                 "graphql", "api", "sourcemaps", "headers", "redirects", "params",
+                 "exposure", "wellknown")
+WATCH_URL_MODULES = ("cors", "fuzz", "graphql", "api", "params", "exposure", "wellknown")
 WATCH_URL_DEFAULT = ("cors", "fuzz", "graphql", "params")
 
 
 def normalize_watch_modules(spec, url_mode, include_params=False):
     """Return (modules, error) for the watch command.
 
-    URL mode (`watch -u URL`) only allows URL-capable modules (cors/fuzz/graphql/api/params)
-    and defaults to cors,fuzz,graphql,params. Domain mode defaults to the full pipeline
-    (recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps,headers,redirects),
-    plus params when include_params is set. Explicit `spec` is comma-separated module names.
+    URL mode (`watch -u URL`) only allows URL-capable modules (cors/fuzz/graphql/api/
+    params/exposure/wellknown) and defaults to cors,fuzz,graphql,params. Domain mode
+    defaults to the full pipeline (recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,
+    api,sourcemaps,headers,redirects,exposure,wellknown), plus params when
+    include_params is set. Explicit `spec` is comma-separated module names.
     """
     if spec:
         raw = [m.strip().lower() for m in str(spec).split(",") if m.strip()]
@@ -7359,7 +8235,7 @@ def normalize_watch_modules(spec, url_mode, include_params=False):
     if url_mode:
         return list(WATCH_URL_DEFAULT), None
     base = ["recon", "urls", "secrets", "jwt", "takeover", "cors", "fuzz", "graphql",
-            "api", "sourcemaps", "headers", "redirects"]
+            "api", "sourcemaps", "headers", "redirects", "exposure", "wellknown"]
     if include_params:
         base.append("params")
     return base, None
@@ -7446,7 +8322,8 @@ def cmd_watch(args):
     cmds = {"recon": cmd_recon, "urls": cmd_urls, "secrets": cmd_secrets, "jwt": cmd_jwt,
             "takeover": cmd_takeover, "cors": cmd_cors, "fuzz": cmd_fuzz,
             "graphql": cmd_graphql, "api": cmd_api, "sourcemaps": cmd_sourcemaps,
-            "headers": cmd_headers, "redirects": cmd_redirects, "params": cmd_params}
+            "headers": cmd_headers, "redirects": cmd_redirects, "params": cmd_params,
+            "exposure": cmd_exposure, "wellknown": cmd_wellknown}
     cycles = []
     total_new = total_nhm = total_resolved = 0
     cyc = 0
@@ -7808,6 +8685,67 @@ FINDING_HINTS = (
     (r"^redirect-",
      "Trace the chain with curl -sIL, capture each Location header, and only raise severity when "
      "the redirect is attacker-influenced or crosses into untrusted hosts."),
+    (r"^exposure-env-file$",
+     "A public .env means every credential in it is compromised. Re-check it is reachable "
+     "unauthenticated, confirm the values are live (read-only, in scope), recommend removal + "
+     "immediate rotation, and redact all secret values in the report."),
+    (r"^exposure-git-repo$",
+     "A reachable .git directory exposes full source history. Confirm you can read tracked files "
+     "without auth, scan the history for committed secrets (then report them redacted), and "
+     "recommend blocking .git at the web server."),
+    (r"^exposure-svn-metadata$",
+     "SVN metadata discloses repository structure and sometimes source. Confirm reachability "
+     "without auth, note what it reveals, and recommend blocking .svn access."),
+    (r"^exposure-dependency-file$",
+     "A public package manifest discloses the exact dependency stack. Map versions to known CVEs "
+     "and check for leaked scripts/tokens inside the file before reporting (usually medium/low)."),
+    (r"^exposure-phpinfo$",
+     "phpinfo() leaks paths, versions and configuration. Confirm it is reachable unauthenticated, "
+     "note any credentials visible in the output (redacted), and recommend removal."),
+    (r"^exposure-actuator-env$",
+     "Actuator /env can expose live configuration including credentials. Confirm it responds "
+     "unauthenticated, capture a redacted sample, and recommend auth + disabling sensitive "
+     "endpoints; chain any exposed keys read-only within scope."),
+    (r"^exposure-actuator$",
+     "Exposed Spring Actuator endpoints disclose health/config/mappings. Map the enabled "
+     "endpoints, check for sensitive data or state-changing actuators, and recommend restricting "
+     "them to an internal network."),
+    (r"^exposure-backup-file$",
+     "A reachable backup/archive usually means source or DB disclosure. Download only as proof, "
+     "check it for credentials (redact), and recommend deleting backups from the web root."),
+    (r"^exposure-pprof$",
+     "Go pprof exposes runtime internals (goroutines, heap, sometimes request paths). Confirm "
+     "reachability, note data sensitivity, and recommend blocking /debug/pprof externally."),
+    (r"^exposure-",
+     "Confirm the path is publicly reachable without authentication, capture the request/response "
+     "with sensitive content redacted, and recommend access restriction or removal."),
+    (r"^wellknown-robots-sensitive-path$",
+     "Robots disallow rules often map hidden admin/backup paths. Verify each path manually "
+     "(read-only, in scope) — a real hidden surface raises severity, an empty rule does not."),
+    (r"^wellknown-robots-all-disallow$",
+     "Disallow: / is usually intentional; check whether the site is meant to be public "
+     "(staging/development host) before reporting."),
+    (r"^wellknown-sitemap-http$",
+     "Plain-http sitemap URLs enable MITM/content injection on those pages; confirm the http URL "
+     "is in scope and reachable before raising severity."),
+    (r"^wellknown-sitemap-external$",
+     "Off-host sitemap entries are usually CDN/analytics; only report when they point at "
+     "attacker-controllable or untrusted hosts."),
+    (r"^wellknown-security-txt-expired$",
+     "An expired security.txt means researchers have no current contact; recommend refreshing "
+     "the Expires field — usually informational."),
+    (r"^wellknown-security-txt-no-contact$",
+     "security.txt without Contact: gives researchers nowhere to report; recommend adding a "
+     "Contact URI — usually informational."),
+    (r"^wellknown-security-txt$",
+     "A present security.txt is good hygiene; note the contact channels and expiry for the "
+     "scope documentation — informational only."),
+    (r"^wellknown-change-password$",
+     "Confirm the endpoint requires an authenticated session and is not an open account-takeover "
+     "vector; check for CSRF/old-password bypass with an authorized test account."),
+    (r"^wellknown-",
+     "Well-known files are inventory, not bugs by themselves; verify reachability without auth, "
+     "note what they disclose, and only raise severity with a demonstrated impact chain."),
     (r"^secret$",
      "Verify whether the key/token is live (read-only call within scope), do not abuse it, and "
      "recommend rotation; redact the value in reports."),
@@ -8470,6 +9408,11 @@ examples:
   python bh.py redirects -d example.com --max-urls 10 --max-hops 10
   python bh.py params   -u https://example.com/search --probe
   python bh.py params   -d example.com --max-urls 3 -w params.txt
+  python bh.py exposure -d example.com
+  python bh.py exposure -u https://example.com --timeout 8
+  python bh.py wellknown -d example.com
+  python bh.py wellknown -u https://example.com
+  python bh.py dirs     -u https://example.com --preset backup --ext backup
   python bh.py diff     --old ./out_before --new ./out_after --fail-on-new
   python bh.py history  --root ./bh_runs
   python bh.py history  --runs ./run1 ./run2 ./run3 --json --quiet
@@ -8494,7 +9437,7 @@ examples:
 
     def common(sp):
         sp.add_argument("-d", "--domain", help="target domain")
-        sp.add_argument("-u", "--url", help="single target URL (dirs/secrets/sourcemaps/headers/redirects/fuzz/cors/takeover/graphql/api/params)")
+        sp.add_argument("-u", "--url", help="single target URL (dirs/secrets/sourcemaps/headers/redirects/fuzz/cors/takeover/graphql/api/params/exposure/wellknown)")
         sp.add_argument("-o", "--out", help="output directory")
         sp.add_argument("--proxy", help="http(s) proxy, e.g. http://127.0.0.1:8080")
         sp.add_argument("--timeout", type=int, default=None,
@@ -8557,7 +9500,10 @@ examples:
     sp = sub.add_parser("dirs", help="directory brute force")
     common(sp)
     sp.add_argument("-w", "--wordlist", help="wordlist path (default builtin)")
-    sp.add_argument("--ext", help="comma ext list to append, e.g. php,bak,old")
+    sp.add_argument("--ext", help="comma ext list (php,bak,old) or ext preset (backup,web,src)")
+    sp.add_argument("--preset", metavar="NAME",
+                    choices=sorted(DIR_PRESETS),
+                    help="append a preset wordlist: backup, config, cms, api, dev")
 
     sp = sub.add_parser("fuzz", help="parameter fuzzer + host-header probes")
     common(sp)
@@ -8630,6 +9576,18 @@ examples:
     sp.add_argument("--max-fuzz", type=int, default=5,
                     help="max accepted params per URL to fully probe with --probe (default 5)")
 
+    sp = sub.add_parser("exposure",
+                        help="sensitive public file & surface audit (.env/.git/backups/actuator, content-validated)")
+    common(sp)
+    sp.add_argument("--max-urls", type=int, default=None,
+                    help="max base origins to probe when using -d (default 10)")
+
+    sp = sub.add_parser("wellknown",
+                        help="well-known & config file audit (robots/sitemap/security.txt/AASA/assetlinks/manifest)")
+    common(sp)
+    sp.add_argument("--max-urls", type=int, default=None,
+                    help="max base origins to probe when using -d (default 10)")
+
     sp = sub.add_parser("diff", help="retest diff: compare two output dirs, highlight new/resolved findings")
     sp.add_argument("--old", required=True, help="baseline output directory (previous run)")
     sp.add_argument("--new", required=True, help="current output directory (new run)")
@@ -8671,7 +9629,7 @@ examples:
     sp.add_argument("--interval", type=float, default=0.0,
                     help="seconds to wait between cycles (default 0)")
     sp.add_argument("--modules", metavar="LIST",
-                    help="comma list: recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps,headers,redirects,params "
+                    help="comma list: recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps,headers,redirects,params,exposure,wellknown "
                          "(default domain: full pipeline; -u: cors,fuzz,graphql,params)")
     sp.add_argument("--params", action="store_true",
                     help="include hidden-param discovery in the default domain pipeline")
@@ -8737,7 +9695,7 @@ examples:
     sp.add_argument("--limit", type=int, default=5000)
     sp.add_argument("--max-js", type=int, default=150)
     sp.add_argument("--active", action="store_true",
-                    help="also run takeover + cors + fuzz + graphql + api + sourcemaps + headers + redirects after recon/urls/secrets")
+                    help="also run takeover + cors + fuzz + graphql + api + sourcemaps + headers + redirects + exposure + wellknown after recon/urls/secrets")
     sp.add_argument("--max-urls", type=int, default=None,
                     help="max URLs for cors/fuzz when --active (default 10)")
     sp.add_argument("--max-params", type=int, default=None,
@@ -8812,7 +9770,8 @@ def main():
                                          getattr(args, "user_agent", None))
 
     if args.cmd in ("recon", "urls", "secrets", "all", "fuzz", "cors", "takeover",
-                    "graphql", "api", "sourcemaps", "headers", "redirects", "params", "watch") \
+                    "graphql", "api", "sourcemaps", "headers", "redirects", "params",
+                    "exposure", "wellknown", "watch") \
             and not args.domain and not args.url:
         p.error("--domain or --url required")
     if args.cmd == "history" and not (getattr(args, "runs", None) or getattr(args, "root", None)):
@@ -8861,7 +9820,8 @@ def main():
                   "jwt": cmd_jwt, "dirs": cmd_dirs, "fuzz": cmd_fuzz, "cors": cmd_cors,
                   "takeover": cmd_takeover, "graphql": cmd_graphql, "api": cmd_api,
                   "sourcemaps": cmd_sourcemaps, "headers": cmd_headers,
-                  "redirects": cmd_redirects,
+                  "redirects": cmd_redirects, "exposure": cmd_exposure,
+                  "wellknown": cmd_wellknown,
                   "params": cmd_params, "diff": cmd_diff,
                   "history": cmd_history, "watch": cmd_watch, "export": cmd_export,
                   "all": cmd_all}[args.cmd](args)

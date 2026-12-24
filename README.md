@@ -13,6 +13,8 @@ passive subdomain enum → DNS resolve → live probe → tech fingerprint
       → source map exposure + embedded-source secret scan
       → HTTP security header / CSP / HSTS / cookie-flag audit
       → redirect chain audit (hop-by-hop) + open-redirect param probes
+      → sensitive file exposure audit (.env/.git/backups/actuator, content-validated)
+      → well-known & config file audit (robots/sitemap/security.txt/app-link manifests)
       → report → diff vs baseline → multi-run history → scheduled watch
       → export (HTML/PDF report, checklist.md, findings.csv)
 ```
@@ -98,6 +100,22 @@ What it does differently:
   URL-valued query parameters (or `--no-probe` to skip) with a reserved `bhro<hex>.example`
   payload that is never fetched; reflection in the `Location` header, meta refresh or JS redirect
   becomes a high `redirect-open-param` finding (ref `redirect:param:<name>`).
+- **Sensitive file exposure audit** — `bh.py exposure` probes well-known sensitive paths on each
+  base origin (`-u URL` or `-d domain` via `hosts.json` + live discovery, `--max-urls` cap) with
+  **content validation**, not just status codes: `.env` needs several `KEY=value` lines,
+  `.git/HEAD` needs `ref: refs/…` or a SHA, `package.json`/`composer.json` must parse as JSON,
+  `phpinfo()`, Spring Actuator (`/actuator`, `/actuator/env`, `/actuator/mappings`),
+  `server-status`/`server-info`, Prometheus `/metrics`, Go `debug/pprof/`, and backup
+  `.sql`/`.zip`/`.bak` files are matched by content (weak validators also require a soft-404
+  baseline mismatch). A `.env` containing secret-looking keys is escalated to **critical**.
+  401/403 are not counted as hits; bot-challenge pages skip the base.
+- **Well-known & config file audit** — `bh.py wellknown` fetches `robots.txt`, `sitemap.xml`,
+  `.well-known/security.txt`, `.well-known/change-password`, `host-meta`,
+  `assetlinks.json`, `apple-app-site-association` and `manifest.json` on each base origin and
+  **analyzes** them: robots `Disallow` rules naming sensitive paths, sitemap plain-`http` or
+  off-host `<loc>` entries, security.txt expiry/contact gaps, reachable change-password
+  endpoints, Android/iOS app-link statements and web-manifest inventory. Dual-path targets
+  (AASA) are deduplicated per base.
 - **Retest diff mode** — `bh.py diff --old <prev> --new <cur>` compares two output directories
   and highlights **new** and **resolved** findings/modules, writes `diff.md` + `diff.json`, and
   `--fail-on-new` exits 2 when new medium/high/critical findings appear (CI-friendly).
@@ -151,7 +169,9 @@ python bh.py recon -d target.com
 | `sourcemaps` | Source map exposure audit: `SourceMap`/`X-SourceMap` headers, `sourceMappingURL` directives, inline `data:` maps, guessed `<js>.map`; parses v3 maps + scans embedded `sourcesContent` for secrets |
 | `headers` | HTTP security header + cookie audit (read-only GET): CSP `unsafe-inline`/`unsafe-eval`/wildcard/report-only, HSTS, XFO/XCTO/Referrer-Policy/Permissions-Policy, server banner disclosure, cookie `Secure`/`HttpOnly`/`SameSite`/prefix flags (cookie values never stored) |
 | `redirects` | Redirect chain audit (hop-by-hop, no auto-follow, never follows off-scope hosts) + open-redirect query-parameter probes (`--no-probe` to skip): downgrade, non-HTTP `Location`, loop, long/truncated chain, meta-refresh, external JS redirect, open param |
-| `dirs`    | Directory brute force with soft-404 detection, WAF/challenge filtering, redirect reporting, adaptive retry and `--delay` throttling |
+| `exposure` | Sensitive public file & surface audit (content-validated vs soft-404): `.env` (critical when secret keys present), `.git`/`.svn`, `package.json`/`composer.json`, `phpinfo()`, Spring Actuator (`/actuator/env` high), `server-status`, Prometheus `/metrics`, Go pprof, backup `.sql`/`.zip`/`.bak` |
+| `wellknown` | Well-known & config file audit: robots.txt sensitive `Disallow` paths, sitemap http/off-host `<loc>`, security.txt expiry/contact, change-password endpoint, `assetlinks.json`/AASA app-link statements, `manifest.json`, host-meta |
+| `dirs`    | Directory brute force with soft-404 detection, WAF/challenge filtering, redirect reporting, adaptive retry, `--delay` throttling and `--preset` wordlists (`backup,config,cms,api,dev`) + `--ext` presets (`backup,web,src`) |
 | `fuzz`    | Parameter fuzzer: raw XSS reflection, SQL error strings, open redirect, path traversal + `Host` / `X-Forwarded-Host` injection probes; opt-in `--post-json` / `--post-form` body fuzzing |
 | `cors`    | CORS check: arbitrary-origin reflection, `null` origin, wildcard, credentialed preflight |
 | `takeover`| Subdomain takeover: DoH CNAME chain + provider fingerprint + dangling-DNS detection |
@@ -163,7 +183,7 @@ python bh.py recon -d target.com
 | `watch`   | Monitor cycles into `ROOT/run-<timestamp>`: full/selected modules per cycle, diff vs accumulated state, auto history, `--fail-on-new` exits 2 |
 | `export`  | Export a run dir to self-contained `report.html`, native `report.pdf`, `checklist.md`, formula-safe `findings.csv`, `export.json` (filters, hints, finding IDs) |
 | `config`  | Show resolved config/profile (secrets redacted), print path, or write an example `--init` |
-| `all`     | `recon` + `urls` + `secrets` + offline `jwt` in one pass; add `--active` to chain `takeover` + `cors` + `fuzz` + `graphql` + `api` + `sourcemaps` + `headers` + `redirects` |
+| `all`     | `recon` + `urls` + `secrets` + offline `jwt` in one pass; add `--active` to chain `takeover` + `cors` + `fuzz` + `graphql` + `api` + `sourcemaps` + `headers` + `redirects` + `exposure` + `wellknown` |
 
 ## Usage
 
@@ -190,6 +210,11 @@ python bh.py dirs -u https://target.com --threads 5 --delay 0.3
 python bh.py dirs -u https://target.com \
   -w SecLists/Discovery/Web-Content/raft-medium-directories.txt \
   --ext php,bak,old,zip
+
+# 6b. Preset wordlists / extension packs (backup, config, cms, api, dev)
+python bh.py dirs -u https://target.com --preset backup --ext backup
+python bh.py dirs -u https://target.com --preset config
+python bh.py dirs -u https://target.com --preset dev --ext src
 
 # 7. Full pipeline into one report
 python bh.py all -d target.com -o ./out_target
@@ -247,6 +272,16 @@ python bh.py redirects -d target.com --max-urls 10 --max-hops 10
 python bh.py redirects -u "https://target.com/login?next=/home" --no-probe
 python bh.py redirects -d target.com --json --quiet | jq -c 'select(.event=="finding")'
 
+# 10i. Sensitive file & surface exposure (content-validated, read-only GET)
+python bh.py exposure -u https://target.com
+python bh.py exposure -d target.com --max-urls 10
+python bh.py exposure -d target.com --json --quiet | jq -c 'select(.event=="finding")'
+
+# 10j. Well-known & config file audit (robots/sitemap/security.txt/app-link manifests)
+python bh.py wellknown -u https://target.com
+python bh.py wellknown -d target.com --max-urls 10
+python bh.py wellknown -d target.com --json --quiet | jq -c 'select(.event=="finding")'
+
 # 11. NDJSON for jq / CI (logs stay on stderr)
 python bh.py fuzz -d target.com --json --quiet | jq -c 'select(.severity=="high")'
 
@@ -286,9 +321,9 @@ python bh.py history --root ./bh_runs --only fuzz,params,graphql
 # 13f. Continuous monitoring / scheduled regression cycles
 python bh.py watch -d target.com --root ./bh_runs                 # one full cycle
 python bh.py watch -d target.com --root ./bh_runs --params        # full cycle + hidden params
-python bh.py watch -d target.com --root ./bh_runs --modules takeover,cors,fuzz,graphql,api,sourcemaps,headers,redirects,params
+python bh.py watch -d target.com --root ./bh_runs --modules takeover,cors,fuzz,graphql,api,sourcemaps,headers,redirects,params,exposure,wellknown
 python bh.py watch -d target.com --root ./bh_runs --iterations 6 --interval 3600
-python bh.py watch -u https://target.com/api/me --root ./bh_runs --modules params,fuzz,cors,graphql,api
+python bh.py watch -u https://target.com/api/me --root ./bh_runs --modules params,fuzz,cors,graphql,api,exposure,wellknown
 python bh.py watch -d target.com --root ./bh_runs --fail-on-new   # exit 2 on new med/high
 
 # 13g. Export a run dir to HTML/PDF/checklist/CSV
@@ -766,6 +801,86 @@ open-redirect reflection. Only GET requests are sent.
   External hops, meta-refresh and long chains are usually benign/hygiene issues — see the
   built-in finding hints.
 
+## Sensitive file exposure (`exposure`)
+
+```bash
+# single origin (read-only GET, content-validated)
+python bh.py exposure -u https://target.com
+
+# domain mode: base origins from hosts.json + live discovery (fallback domain / www)
+python bh.py exposure -d target.com --max-urls 10
+
+# NDJSON findings for jq / CI
+python bh.py exposure -d target.com --json --quiet | jq -c 'select(.event=="finding")'
+```
+
+`exposure` probes **base origins** (`scheme://host/`, not every harvested URL): with `-u URL`
+the URL's origin, with `-d domain` the live hosts from `hosts.json` plus live HTML discovery
+(fallback `https://<domain>/` + `https://www.<domain>/`, capped by `--max-urls`), up to
+24 sensitive paths per origin. Every hit is **content-validated** — a status-200 soft-404
+catch-all page never becomes a finding:
+
+- **Strong validators** (content alone decides): `.env` / `.env.local` / `.env.production`
+  (several `KEY=value` lines), `.git/HEAD` (`ref: refs/…` or a 40-hex SHA), `.git/config`
+  (`[core]` / `[remote …]`), `.svn/entries` (SVN XML or version+`dir` header),
+  `package.json` / `composer.json` (parses as JSON with expected keys), `phpinfo.php` /
+  `info.php` (`phpinfo()` markers), `actuator` + `/actuator/health|env|mappings`
+  (Spring-JSON keys: `_links`, `propertySources`, `activeProfiles`…), `server-status`
+  (Apache status page), `server-info` (Tomcat), `metrics` (`# HELP`/`# TYPE` lines),
+  `debug/pprof/` (`goroutine profile:`).
+- **Weak validators** (need a soft-404 baseline mismatch): `index.php.bak` / `index.bak`
+  (backup source text ≥ 40 bytes), `backup.sql` / `dump.sql` (SQL DDL/DML markers),
+  `www.zip` / `site.zip` (PK magic or `application/zip`). The baseline is fetched once per
+  origin (random-path probe), and a hit is only kept when status/length differ from it.
+- **Severity** — the path's base severity (`high`: env/git-repo/backup/actuator-env,
+  `medium`: package/composer/phpinfo/actuator/pprof, `low`: server-status/metrics), escalated
+  to **critical** when a `.env` contains secret-looking keys (`SECRET|TOKEN|PASSWORD|API_KEY|
+  PRIVATE_KEY|CREDENTIAL|ACCESS_KEY`). Only status < 400 counts; 401/403 are not findings;
+  bot-challenge pages mark the origin `blocked` and skip it.
+- **Output** — `exposure.json` (one record per origin: `base`, `checked`, `blocked`, `hits`
+  with `path/url/status/len/ctype/severity/type/snippet`, `findings` with `type/severity/
+  ref/evidence`), a **Sensitive File Exposure** report section + `Exposed sensitive paths`
+  summary row, NDJSON `event: "exposure"` per hit and `event: "finding"` per finding, and
+  full integration with `export`, `diff`, `history`, `watch` (URL-mode capable) and
+  `all --active`.
+
+## Well-known & config files (`wellknown`)
+
+```bash
+# single origin (read-only GET, content-validated)
+python bh.py wellknown -u https://target.com
+
+# domain mode: base origins from hosts.json + live discovery
+python bh.py wellknown -d target.com --max-urls 10
+
+# NDJSON findings for jq / CI
+python bh.py wellknown -d target.com --json --quiet | jq -c 'select(.event=="finding")'
+```
+
+`wellknown` fetches 9 well-known/config targets per base origin and **analyzes** the content
+(dual-path targets like `apple-app-site-association` are deduplicated per origin; a target is
+only reported when its validator matches and the soft-404 baseline differs):
+
+- `robots.txt` — counts `Disallow`/`Sitemap` rules; `Disallow` paths naming sensitive areas
+  (`admin`, `backup`, `internal`, `staging`, `.git`, `.env`, `wp-admin`, `actuator`,
+  `phpmyadmin`… → `wellknown-robots-sensitive-path`, low) and `Disallow: /` alone
+  (`wellknown-robots-all-disallow`, info).
+- `sitemap.xml` — extracts `<loc>` URLs; flags plain-`http` entries (`wellknown-sitemap-http`,
+  low) and off-host references (`wellknown-sitemap-external`, info).
+- `.well-known/security.txt` — presence (`wellknown-security-txt`, info), missing `Contact:`
+  (low), expired `Expires:` (low).
+- `.well-known/change-password` — reachable password-change endpoint
+  (`wellknown-change-password`, info).
+- `host-meta` — WebFinger/XRD document inventory (info).
+- `.well-known/assetlinks.json` — Android app-link statements + package names (info).
+- `apple-app-site-association` (root or `.well-known/`) — iOS app-link mappings (info).
+- `manifest.json` — web-app manifest name/start_url inventory (info).
+- **Output** — `wellknown.json` (per origin: `found` with `path/url/status/len/ctype/kind/
+  detail` + `findings`), a **Well-Known Files & Configuration** report section +
+  `Well-known files found` summary row, NDJSON `event: "wellknown"` per file and
+  `event: "finding"` per finding; integrated with `export`, `diff`, `history`, `watch`
+  (URL-mode capable) and `all --active`.
+
 ## Retest / diff mode
 
 ```bash
@@ -781,7 +896,9 @@ paths with status, `fuzz.json` → fuzz findings + reflected host headers, `cors
 `takeover.json` → confirmed/dangling/potential, `graphql.json`, `api.json`, `jwt.json` → offline
 token findings, `sourcemaps.json` → source map exposure + embedded-source secrets,
 `headers.json` → security header/CSP/HSTS/cookie-flag findings, `redirects.json` → redirect
-chain + open-redirect findings, `params.json`) and compares by stable keys, so wording/token
+chain + open-redirect findings, `params.json`, `exposure.json` → sensitive file/surface hits +
+findings per origin, `wellknown.json` → well-known file inventory + analysis findings) and
+compares by stable keys, so wording/token
 changes in evidence don't create false "new" findings.
 
 - Outputs `diff.md` and `diff.json` into `-o DIR` (default `<new>/diff`).
@@ -846,7 +963,8 @@ across them.
 - **Run selection** — `--runs DIR [DIR...]` uses the directories in the order given. `--root DIR`
   takes every immediate subdirectory containing a known module JSON file (`hosts.json`,
   `secrets.json`, `dirs.json`, `fuzz.json`, `cors.json`, `takeover.json`, `graphql.json`,
-  `api.json`, `jwt.json`, `sourcemaps.json`, `headers.json`, `redirects.json`, `params.json`), sorted naturally (`run2` before `run10`); if the root itself is a run dir it is
+  `api.json`, `jwt.json`, `sourcemaps.json`, `headers.json`, `redirects.json`, `params.json`,
+  `exposure.json`, `wellknown.json`), sorted naturally (`run2` before `run10`); if the root itself is a run dir it is
   used directly.
 - **Per-module state** — each module is compared against its latest known state, so a module
   that was skipped in an intermediate run is carried over (listed under `skipped_modules`) and is
@@ -865,16 +983,16 @@ across them.
 ## Continuous monitoring (`watch`)
 
 ```bash
-# one full cycle (recon → urls → secrets → jwt → takeover → cors → fuzz → graphql → api → sourcemaps → headers → redirects)
+# one full cycle (recon → urls → secrets → jwt → takeover → cors → fuzz → graphql → api → sourcemaps → headers → redirects → exposure → wellknown)
 python bh.py watch -d target.com --root ./bh_runs
 
 # include hidden-param discovery, then monitor hourly for 6 cycles
 python bh.py watch -d target.com --root ./bh_runs --params --iterations 6 --interval 3600
 
 # active-only cycle on cached runs (fast; needs a previous run or --seed)
-python bh.py watch -d target.com --root ./bh_runs --modules takeover,cors,fuzz,graphql,api,sourcemaps,headers,redirects,params
+python bh.py watch -d target.com --root ./bh_runs --modules takeover,cors,fuzz,graphql,api,sourcemaps,headers,redirects,params,exposure,wellknown
 
-# monitor one endpoint (URL mode: cors,fuzz,graphql,api,params)
+# monitor one endpoint (URL mode: cors,fuzz,graphql,api,params,exposure,wellknown)
 python bh.py watch -u https://target.com/api/me --root ./bh_runs --modules params,fuzz,cors,api
 
 # CI / cron: exit 2 when a new medium/high/critical finding appears
@@ -885,17 +1003,18 @@ python bh.py watch -d target.com --root ./bh_runs --fail-on-new --color never
 
 - **Cycles** — each cycle writes `ROOT/run-<timestamp>/` and runs the selected modules into it.
   `--iterations N` (default 1, `0` = until Ctrl+C) and `--interval SECONDS` control the loop.
-- **Module selection** — `--modules recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps,headers,redirects,params`
+- **Module selection** — `--modules recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps,headers,redirects,params,exposure,wellknown`
   (canonical order is always used). Defaults: domain mode = full pipeline without `params`
-  (add `--params`), i.e. `recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps,headers,redirects`;
+  (add `--params`), i.e. `recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps,headers,redirects,exposure,wellknown`;
   URL mode (`-u`)
-  = `cors,fuzz,graphql,params` (`api` is URL-capable and allowed when selected explicitly).
+  = `cors,fuzz,graphql,params` (`api`, `exposure` and `wellknown` are URL-capable and allowed
+  when selected explicitly).
   Domain-only modules (`recon`, `urls`, `secrets`, `jwt`, `takeover`, `sourcemaps`, `headers`,
   `redirects`) are rejected with `-u`.
   `-w/--wordlist` is passed to `params` (param names) and to `jwt` (HMAC secret candidates);
   `--max-files` (default 25) and `--no-guess` are passed to `sourcemaps`; `--max-urls` is passed
-  to `headers` and `redirects` (domain mode); `--max-hops` (default 10) and `--no-probe` are
-  passed to `redirects`.
+  to `headers`, `redirects`, `exposure` and `wellknown` (domain mode); `--max-hops` (default 10)
+  and `--no-probe` are passed to `redirects`.
 - **Cache seeding** — when a cycle skips `recon`/`urls`/`secrets`, `hosts.json`/`urls.json`/
   `secrets.json` are copied from `--seed DIR` or the newest previous run dir that has them, so
   active-only cycles (including `jwt`-only cycles) work across invocations. The seeded files
@@ -1004,7 +1123,7 @@ box at the end of every command.
 
 ```
   ────────────────────────────────────────────────────────────────
-  ◆ bh.py v1.13  · Bug Hunter Lite  · zero-dep recon
+  ◆ bh.py v1.14  · Bug Hunter Lite  · zero-dep recon
   ────────────────────────────────────────────────────────────────
 
   ╭────────────────────────────────────────────────────────────────╮
@@ -1053,6 +1172,8 @@ bh_out/<domain>/
 ├── headers.json   # per-URL security headers/CSP/HSTS summary, cookie attributes (no values), findings
 ├── redirects.json # per-URL redirect chain hops, final status, probes, meta/JS redirects, findings
 ├── params.json    # per-URL hidden-param discovery: baseline/control, accepted params, findings
+├── exposure.json  # per-origin sensitive file/surface hits (content-validated) + findings
+├── wellknown.json # per-origin well-known/config file inventory + analysis findings
 └── report.md      # cumulative report
 ```
 
@@ -1070,7 +1191,9 @@ misconfiguration, takeover candidates, GraphQL endpoints/findings, OpenAPI/Swagg
 (sensitive operations + declared auth), offline JWT analysis (token metadata, claims keys,
 findings), source map exposure (map table, findings, sample source paths), HTTP header & cookie
 audit (per-URL table, findings, cookie attributes without values), redirect chain audit
-(per-URL final status/hops/stopped, hop table, findings), hidden parameter
+(per-URL final status/hops/stopped, hop table, findings), sensitive file exposure
+(per-origin hits with severity/evidence), well-known files & configuration (inventory +
+analysis findings), hidden parameter
 discovery (accepted params + follow-up findings), and a next-steps checklist.
 
 ## How detection works
@@ -1220,6 +1343,24 @@ params (max 5) are probed with `https://bhro<hex>.example/` (reserved TLD, never
 reflection of the probe host in `Location`, a meta-refresh or a JS redirect is a high
 `redirect-open-param` finding. Findings are sorted by severity and capped at 40 per URL.
 
+**Exposure** (`exposure`) — GETs each sensitive path on every base origin with a per-origin
+soft-404 baseline (random path) and a content validator per path type: `.env` needs ≥2
+`KEY=value` lines among the body lines, `.git/HEAD` a `ref: refs/…` line or 40-hex SHA,
+`.git/config` an INI section, `.svn/entries` SVN XML/version+`dir`, `package.json`/
+`composer.json` parsed JSON with expected keys, `phpinfo.php` phpinfo markers, Actuator
+Spring-JSON keys, Apache/Tomcat status markers, Prometheus `# HELP`/`# TYPE` lines, pprof
+`goroutine profile:`. Weak validators (backup source text, SQL dumps, ZIP magic) additionally
+require the status/length to differ from the baseline, so catch-all 200 pages never match.
+401/403 are ignored; challenge pages mark the origin blocked. Secret-looking keys inside a
+`.env` escalate the finding to critical.
+
+**Well-known** (`wellknown`) — GETs 9 config/manifest files per origin (same baseline +
+validator discipline), then analyzes content: robots `Disallow` paths against a sensitive-path
+keyword list, sitemap `<loc>` schemes and host scope, security.txt `Contact:`/`Expires:`
+(fields parsed with a bounded date parse), change-password form markers, WebFinger XRD tags,
+assetlinks/AASA JSON app-link keys, manifest name/icons/start_url keys. Dual-path targets are
+deduplicated per origin; findings are analysis results, not raw fetches.
+
 **Diff** (`diff`) — loads module files from the baseline and current directories, normalizes
 each finding to a stable key (module, type, URL, param, location, plus status/digest where it
 matters: dirs status, secret value hash, host name), and compares. Modules absent from the new
@@ -1250,7 +1391,7 @@ dirs. No extra requests beyond the selected modules' normal behavior.
 
 **Export** (`export`) — collects the same normalized findings as `diff`/`history` from a local
 run directory (no network requests), deduplicates by key, clamps severities, sorts by severity
-and assigns `F-NNN` IDs. Each item gets a verification hint matched from its type (77 specific
+and assigns `F-NNN` IDs. Each item gets a verification hint matched from its type (96 specific
 patterns plus a generic fallback) and a fixed 5-step checklist. The HTML report is generated
 from escaped strings with inline CSS/JS only; the PDF is assembled directly (PDF 1.4 objects,
 Helvetica/Bold/Courier base-14 fonts, simple word wrapping using the standard AFM widths, xref
@@ -1383,6 +1524,7 @@ table and trailer); CSV cells are passed through formula-injection neutralizatio
 - [x] JS source map exposure audit + embedded-source secret scan (`sourcemaps`) — v1.11
 - [x] HTTP security header / CSP / HSTS / cookie-flag audit (`headers`) — v1.12
 - [x] Redirect chain audit + open-redirect param probes (`redirects`) — v1.13
+- [x] Sensitive file exposure + well-known/config file audit (`exposure`, `wellknown`) + `dirs --preset` — v1.14
 
 ## Legal
 

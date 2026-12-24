@@ -41,6 +41,8 @@ jobs:
           python bh.py headers -h
           python bh.py redirects -h
           python bh.py params -h
+          python bh.py exposure -h
+          python bh.py wellknown -h
           python bh.py diff -h
           python bh.py history -h
           python bh.py watch -h
@@ -296,9 +298,9 @@ jobs:
 
           # v1.7: watch module selection + cycle args
           wm, werr = bh.normalize_watch_modules(None, False, False)
-          assert werr is None and wm == ["recon", "urls", "secrets", "jwt", "takeover", "cors", "fuzz", "graphql", "api", "sourcemaps", "headers", "redirects"], wm
+          assert werr is None and wm == ["recon", "urls", "secrets", "jwt", "takeover", "cors", "fuzz", "graphql", "api", "sourcemaps", "headers", "redirects", "exposure", "wellknown"], wm
           wm, werr = bh.normalize_watch_modules(None, False, True)
-          assert wm[-2:] == ["redirects", "params"] and len(wm) == 13 and "jwt" in wm, wm
+          assert wm[-2:] == ["wellknown", "params"] and len(wm) == 15 and "jwt" in wm, wm
           wm, werr = bh.normalize_watch_modules(None, True, False)
           assert wm == ["cors", "fuzz", "graphql", "params"], wm
           wm, werr = bh.normalize_watch_modules("params, fuzz,cors", True, False)
@@ -635,12 +637,12 @@ jobs:
                   "openapi-sensitive-endpoint", "openapi-sensitive-unauth-endpoint"]
               h9 = bh.compute_history([new9, old9])
               assert h9["timeline"][1]["new_high_medium"] == 1 and "api" in h9["timeline"][0]["modules"]
-              assert bh.RUN_MODULE_FILES[-6] == "api.json" and bh.RUN_MODULE_FILES[-5] == "jwt.json"
+              assert bh.RUN_MODULE_FILES[-8] == "api.json" and bh.RUN_MODULE_FILES[-7] == "jwt.json"
 
           wm9, werr9 = bh.normalize_watch_modules(None, False, False)
-          assert "api" in wm9 and wm9[-5:] == ["graphql", "api", "sourcemaps", "headers", "redirects"], wm9
+          assert "api" in wm9 and wm9[-5:] == ["sourcemaps", "headers", "redirects", "exposure", "wellknown"], wm9
           wm9, werr9 = bh.normalize_watch_modules(None, False, True)
-          assert wm9[-2:] == ["redirects", "params"] and len(wm9) == 13, wm9
+          assert wm9[-2:] == ["wellknown", "params"] and len(wm9) == 15, wm9
           wm9, werr9 = bh.normalize_watch_modules("api,fuzz", True, False)
           assert werr9 is None and wm9 == ["fuzz", "api"], (wm9, werr9)
           wm9, werr9 = bh.normalize_watch_modules("api", True, False)
@@ -744,7 +746,7 @@ jobs:
               with open(_wlp, "w", encoding="utf-8") as f:
                   f.write("# c" + chr(10) + " alpha " + chr(10) + chr(10) + "beta" + chr(10))
               assert bh.load_jwt_wordlist(_wlp) == ["alpha", "beta"]
-          assert len(bh.FINDING_HINTS) == 77
+          assert len(bh.FINDING_HINTS) == 96
           for _t in ("jwt-alg-none", "jwt-unsigned", "jwt-weak-secret", "jwt-missing-exp",
                      "jwt-expired", "jwt-long-lived", "jwt-not-yet-valid", "jwt-kid-header",
                      "jwt-remote-key-header", "jwt-privileged-claims", "jwt-pii-claims",
@@ -776,7 +778,7 @@ jobs:
               assert "## JWT Analysis" in _rt and "| JWTs analyzed | 2 |" in _rt
               assert "| JWT findings | %d |" % len(_jr) in _rt
               assert "Tokens signed with a cracked HMAC secret" in _rt
-              assert "authorized test account" in _rt and "13. Re-run later" in _rt
+              assert "authorized test account" in _rt and "14. Re-run later" in _rt
               _rdir = _os.path.join(td, "jwt_redact")
               _os.makedirs(_rdir)
               _rtok = _mkjwt({"sub": "r", "exp": _now + 3600}, secret="secret")
@@ -843,9 +845,10 @@ jobs:
 
           wm10, werr10 = bh.normalize_watch_modules(None, False, False)
           assert wm10 == ["recon", "urls", "secrets", "jwt", "takeover", "cors", "fuzz",
-                          "graphql", "api", "sourcemaps", "headers", "redirects"], wm10
+                          "graphql", "api", "sourcemaps", "headers", "redirects",
+                          "exposure", "wellknown"], wm10
           wm10, werr10 = bh.normalize_watch_modules(None, False, True)
-          assert wm10[-2:] == ["redirects", "params"] and len(wm10) == 13 and "jwt" in wm10, wm10
+          assert wm10[-2:] == ["wellknown", "params"] and len(wm10) == 15 and "jwt" in wm10, wm10
           wm10, werr10 = bh.normalize_watch_modules("jwt", True, False)
           assert wm10 is None and "require --domain" in werr10, werr10
           wm10, werr10 = bh.normalize_watch_modules("jwt,params", False, False)
@@ -856,7 +859,7 @@ jobs:
                                               "--no-crack", "--max-tokens", "5", "--json"])
           assert _jp.cmd == "jwt" and _jp.token == ["a.b.c", "d.e.f"] and _jp.no_crack is True
           assert _jp.max_tokens == 5 and _jp.json is True and _jp.out is None
-          assert bh.RUN_MODULE_FILES[-6:] == ("api.json", "jwt.json", "sourcemaps.json", "headers.json", "redirects.json", "params.json")
+          assert bh.RUN_MODULE_FILES[-6:] == ("sourcemaps.json", "headers.json", "redirects.json", "params.json", "exposure.json", "wellknown.json")
           _src_all = __import__("inspect").getsource(bh.cmd_all)
           assert "cmd_jwt(" in _src_all and "jwt findings" in _src_all
 
@@ -1040,7 +1043,7 @@ jobs:
                                encoding="utf-8").read()
                   assert "## Source Map Exposure" in _rt11 and "| Source maps found | 1 |" in _rt11
                   assert "| Source map findings | 5 |" in _rt11
-                  assert "10. For exposed source maps" in _rt11 and "13. Re-run later" in _rt11
+                  assert "10. For exposed source maps" in _rt11 and "14. Re-run later" in _rt11
                   assert _jwt11 not in _rt11 and "(redacted)" in _rt11
 
                   # domain mode from urls.json + out-of-scope filter + stale removal on re-run
@@ -1130,7 +1133,7 @@ jobs:
           assert _wm11 is None and "require --domain" in _we11, _we11
           _wm11, _we11 = bh.normalize_watch_modules("sourcemaps", False, False)
           assert _wm11 == ["sourcemaps"] and _we11 is None
-          assert bh.WATCH_MODULES[-4:] == ("sourcemaps", "headers", "redirects", "params")
+          assert bh.WATCH_MODULES[-4:] == ("redirects", "params", "exposure", "wellknown")
           assert "sourcemaps" not in bh.WATCH_URL_MODULES
           _ap11 = bh.build_parser().parse_args(["all", "-d", "example.com", "--active"])
           assert _ap11.max_files is None and _ap11.no_guess is False
@@ -1215,7 +1218,7 @@ jobs:
           _rk12 = [bh.HEADERS_SEV_ORDER[f["severity"]] for f in _rec12["findings"]]
           assert _rk12 == sorted(_rk12)
           assert "v0" not in _json.dumps(_rec12) and "v59" not in _json.dumps(_rec12)
-          assert len(bh.FINDING_HINTS) == 77
+          assert len(bh.FINDING_HINTS) == 96
           for _hint_t12 in ("header-csp-missing", "header-csp-report-only", "header-csp-unsafe-inline",
                             "header-csp-unsafe-eval", "header-csp-wildcard", "header-hsts-missing",
                             "header-hsts-short", "header-hsts-no-subdomains", "header-xcto-missing",
@@ -1404,7 +1407,7 @@ jobs:
                   _rep12 = open(_os.path.join(_hd_out12, "report.md"), encoding="utf-8").read()
                   assert "## HTTP Header & Cookie Audit" in _rep12
                   assert "| Header audits | 1 |" in _rep12 and "| Header audit findings | 19 |" in _rep12
-                  assert "11. For header/cookie findings" in _rep12 and "13. Re-run later" in _rep12
+                  assert "11. For header/cookie findings" in _rep12 and "14. Re-run later" in _rep12
                   assert "| `session` | **no** | **no** | - | / | - | yes |" in _rep12
                   for _s12 in _secrets12:
                       assert _s12 not in _rep12, _s12
@@ -1512,14 +1515,14 @@ jobs:
 
           _hp12 = bh.build_parser().parse_args(["headers", "-u", "https://x.test", "--max-urls", "4"])
           assert _hp12.cmd == "headers" and _hp12.max_urls == 4
-          assert bh.WATCH_MODULES[-4:] == ("sourcemaps", "headers", "redirects", "params"), bh.WATCH_MODULES
+          assert bh.WATCH_MODULES[-4:] == ("redirects", "params", "exposure", "wellknown"), bh.WATCH_MODULES
           assert "headers" not in bh.WATCH_URL_MODULES
           _wm12, _we12 = bh.normalize_watch_modules(None, False, False)
           assert _we12 is None and _wm12 == ["recon", "urls", "secrets", "jwt", "takeover", "cors",
                                              "fuzz", "graphql", "api", "sourcemaps", "headers",
-                                             "redirects"], _wm12
+                                             "redirects", "exposure", "wellknown"], _wm12
           _wm12, _we12 = bh.normalize_watch_modules(None, False, True)
-          assert _wm12[-2:] == ["redirects", "params"] and len(_wm12) == 13, _wm12
+          assert _wm12[-2:] == ["wellknown", "params"] and len(_wm12) == 15, _wm12
           _wm12, _we12 = bh.normalize_watch_modules("headers", True, False)
           assert _wm12 is None and "require --domain" in _we12, _we12
           _wm12, _we12 = bh.normalize_watch_modules("headers", False, False)
@@ -1853,7 +1856,7 @@ jobs:
                   _rep13 = open(_os.path.join(_out13, "report.md"), encoding="utf-8").read()
                   assert "## Redirect Chain Audit" in _rep13
                   assert "| Redirect audits | 1 |" in _rep13 and "| Redirect findings | 2 |" in _rep13
-                  assert "12. For redirect findings" in _rep13 and "13. Re-run later" in _rep13
+                  assert "12. For redirect findings" in _rep13 and "14. Re-run later" in _rep13
                   assert "| URL | Final URL | Final status | Redirects | Loop | Stopped | Findings |" in _rep13
                   assert "| Hop | Status | Target |" in _rep13
                   _rr13, _rm13 = bh.collect_outdir_findings(_out13)
@@ -1997,19 +2000,20 @@ jobs:
           assert _rp13a.cmd == "redirects" and _rp13a.max_hops == 3 and _rp13a.no_probe is True and _rp13a.max_urls == 4
           _rp13b = bh.build_parser().parse_args(["redirects", "-u", "https://x.test"])
           assert _rp13b.max_hops == 10 and _rp13b.no_probe is False
-          assert bh.WATCH_MODULES[-4:] == ("sourcemaps", "headers", "redirects", "params"), bh.WATCH_MODULES
+          assert bh.WATCH_MODULES[-4:] == ("redirects", "params", "exposure", "wellknown"), bh.WATCH_MODULES
           assert "redirects" not in bh.WATCH_URL_MODULES
           _wm13, _we13 = bh.normalize_watch_modules(None, False, False)
           assert _we13 is None and _wm13 == ["recon", "urls", "secrets", "jwt", "takeover", "cors", "fuzz", "graphql",
-                                             "api", "sourcemaps", "headers", "redirects"] and len(_wm13) == 12, _wm13
+                                             "api", "sourcemaps", "headers", "redirects",
+                                             "exposure", "wellknown"] and len(_wm13) == 14, _wm13
           _wm13, _we13 = bh.normalize_watch_modules(None, False, True)
-          assert _we13 is None and _wm13[-2:] == ["redirects", "params"] and len(_wm13) == 13, _wm13
+          assert _we13 is None and _wm13[-2:] == ["wellknown", "params"] and len(_wm13) == 15, _wm13
           _wm13, _we13 = bh.normalize_watch_modules("redirects", True, False)
           assert _wm13 is None and "require --domain" in _we13, _we13
           _wm13, _we13 = bh.normalize_watch_modules("redirects,headers", False, False)
           assert _wm13 == ["headers", "redirects"] and _we13 is None, _wm13
-          assert bh.RUN_MODULE_FILES[-6:] == ("api.json", "jwt.json", "sourcemaps.json", "headers.json", "redirects.json", "params.json")
-          assert len(bh.FINDING_HINTS) == 77
+          assert bh.RUN_MODULE_FILES[-6:] == ("sourcemaps.json", "headers.json", "redirects.json", "params.json", "exposure.json", "wellknown.json")
+          assert len(bh.FINDING_HINTS) == 96
           for _ht13 in ("redirect-open-param", "redirect-downgrade", "redirect-external", "redirect-loop", "redirect-chain-long",
                         "redirect-chain-truncated", "redirect-to-non-http", "redirect-meta-refresh", "redirect-js-redirect", "redirect-future"):
               assert bh.finding_hint(_ht13) != bh.EXPORT_FALLBACK_HINT, _ht13
@@ -2030,6 +2034,222 @@ jobs:
               with open(_os.path.join(td, "redirects.json"), "w", encoding="utf-8") as f:
                   _json.dump([{"url": "https://x.test/"}], f)
               assert bh.load_previous(td).get("redirects") == [{"url": "https://x.test/"}]
+
+          # v1.14: sensitive exposure + well-known file audit (unit + local HTTP E2E)
+          import threading as _th14, urllib.parse as _up14, contextlib as _ctx14, io as _io14, shutil as _sh14
+          from http.server import BaseHTTPRequestHandler as _H14B, ThreadingHTTPServer as _S14S
+
+          assert bh.VERSION == "1.14"
+          assert "exposure.json" in bh.RUN_MODULE_FILES and "wellknown.json" in bh.RUN_MODULE_FILES
+          assert len(bh.RUN_MODULE_FILES) == 15
+          assert len(bh.WATCH_MODULES) == 15
+          assert "exposure" in bh.WATCH_URL_MODULES and "wellknown" in bh.WATCH_URL_MODULES
+          assert len(bh.EXPOSURE_PATHS) >= 20 and len(bh.WELLKNOWN_TARGETS) >= 8
+
+          # validators (content checks defeat soft-404)
+          assert bh._exposure_is_env("DB_HOST=localhost\nDB_PASSWORD=x\nAPI_KEY=y\n")
+          assert not bh._exposure_is_env("<html><body>hello world page</body></html>")
+          assert not bh._exposure_is_env("ONLY=1\n")
+          assert bh._exposure_is_git_head("ref: refs/heads/main\n")
+          assert bh._exposure_is_git_head("0123456789abcdef0123456789abcdef01234567\n")
+          assert not bh._exposure_is_git_head("<html>ref: not</html>")
+          assert bh._exposure_is_git_config("[core]\n\trepositoryformatversion = 0\n")
+          assert bh._exposure_is_svn("12\ndir\nhttps://svn.example\n")
+          assert bh._exposure_is_package_json('{"name":"app","scripts":{"build":"x"}}')
+          assert not bh._exposure_is_package_json("<html>{}</html>")
+          assert bh._exposure_is_composer_json('{"require":{"php":">=7.4"}}')
+          assert bh._exposure_is_phpinfo("<title>phpinfo()</title><h1>PHP Version 8.2</h1>")
+          assert bh._exposure_is_actuator('{"_links":{"self":{"href":"/actuator"}}}')
+          assert not bh._exposure_is_actuator("<html>status</html>")
+          assert bh._exposure_is_server_status("<h1>Apache Server Status for 127.0.0.1</h1>")
+          assert bh._exposure_is_prometheus("# HELP http_requests_total total\n# TYPE http_requests_total counter\n")
+          assert bh._exposure_is_pprof("goroutine profile: total 12\n")
+          assert bh._exposure_is_backup_text("<?php echo 'hi'; // " + "x" * 40)
+          assert not bh._exposure_is_backup_text("<?php")
+          assert bh._exposure_is_sql_dump("CREATE TABLE users (id INT);\nINSERT INTO users VALUES (1);")
+          assert bh._exposure_is_zip("PK\x03\x04rest", "") and bh._exposure_is_zip("", "application/zip")
+
+          # build hit: secret-bearing .env escalates to critical
+          _hf14, _ff14 = bh._exposure_build_hit("http://x/", ".env", "env-file", "high", 200,
+                                                "DB_PASSWORD=hunter2\nAPI_KEY=zzz", "text/plain")
+          assert _ff14["severity"] == "critical" and _ff14["type"] == "exposure-env-file"
+          _hf14b, _ff14b = bh._exposure_build_hit("http://x/", "metrics", "metrics", "low", 200,
+                                                  "# HELP a b\n", "text/plain")
+          assert _ff14b["severity"] == "low"
+
+          # well-known analysis
+          _fs14, _det14 = bh._wellknown_analyze("robots", "robots.txt", "http://x/robots.txt",
+                                                "User-agent: *\nDisallow: /admin\nDisallow: /backup\nSitemap: http://x/sitemap.xml",
+                                                "text/plain", "x")
+          assert "wellknown-robots-sensitive-path" in [x["type"] for x in _fs14] and "2 disallow" in _det14
+          _fs14b, _ = bh._wellknown_analyze("robots", "robots.txt", "u", "User-agent: *\nDisallow: /", "text/plain", "x")
+          assert any(x["type"] == "wellknown-robots-all-disallow" for x in _fs14b)
+          _fs14c, _ = bh._wellknown_analyze(
+              "sitemap", "sitemap.xml", "u",
+              "<urlset><url><loc>http://127.0.0.1/a</loc></url><url><loc>http://plain.example/b</loc></url>"
+              "<url><loc>https://evil.example/c</loc></url></urlset>", "application/xml", "127.0.0.1")
+          _t14c = [x["type"] for x in _fs14c]
+          assert "wellknown-sitemap-http" in _t14c and "wellknown-sitemap-external" in _t14c, _t14c
+          _fs14d, _ = bh._wellknown_analyze("security_txt", "p", "u",
+                                            "Expires: 2020-01-01T00:00:00.000Z\n", "text/plain", "x")
+          _t14d = [x["type"] for x in _fs14d]
+          assert "wellknown-security-txt-expired" in _t14d and "wellknown-security-txt-no-contact" in _t14d, _t14d
+          _fs14e, _ = bh._wellknown_analyze("security_txt", "p", "u",
+                                            "Contact: mailto:a@b.c\nExpires: 2099-01-01T00:00:00.000Z\n",
+                                            "text/plain", "x")
+          assert [x["type"] for x in _fs14e] == ["wellknown-security-txt"]
+
+          # hints: specific entries beat the generic fallback
+          assert "public .env" in bh.finding_hint("exposure-env-file")
+          assert "Robots disallow" in bh.finding_hint("wellknown-robots-sensitive-path")
+          assert "publicly reachable" in bh.finding_hint("exposure-anything-unknown")
+          assert "Well-known files" in bh.finding_hint("wellknown-random")
+
+          # dirs presets + parser wiring
+          assert set(bh.DIR_PRESETS) == {"backup", "config", "cms", "api", "dev"}
+          assert set(bh.EXT_PRESETS) == {"backup", "web", "src"}
+          assert "sql" in bh.EXT_PRESETS["backup"].split(",")
+          _pa14 = bh.build_parser().parse_args(["dirs", "-u", "http://x/", "--preset", "dev", "--ext", "backup"])
+          assert _pa14.preset == "dev" and _pa14.ext == "backup"
+          assert bh.build_parser().parse_args(["exposure", "-u", "http://x/"]).cmd == "exposure"
+          assert bh.build_parser().parse_args(["wellknown", "-d", "example.com"]).cmd == "wellknown"
+          try:
+              bh.build_parser().parse_args(["dirs", "-u", "http://x/", "--preset", "nope"])
+              raise AssertionError("bad preset accepted")
+          except SystemExit:
+              pass
+
+          # collect / load_previous / report wiring on synthetic module files
+          with _tempfile.TemporaryDirectory() as td14:
+              _json.dump([{"base": "http://x/", "checked": 24, "blocked": False,
+                           "hits": [{"path": ".env", "url": "http://x/.env", "status": 200,
+                                     "len": 10, "ctype": "text/plain", "severity": "high",
+                                     "type": "exposure-env-file", "snippet": "A=b"}],
+                           "findings": [{"type": "exposure-env-file", "severity": "high",
+                                         "ref": ".env", "evidence": "GET /.env -> 200"}]}],
+                          open(_os.path.join(td14, "exposure.json"), "w", encoding="utf-8"))
+              _json.dump([{"base": "http://x/", "checked": 9, "blocked": False,
+                           "found": [{"path": "robots.txt", "url": "http://x/robots.txt",
+                                      "status": 200, "len": 5, "ctype": "text/plain",
+                                      "kind": "robots", "detail": "1 disallow rule(s)"}],
+                           "findings": [{"type": "wellknown-robots-sensitive-path",
+                                         "severity": "low", "ref": "robots.txt",
+                                         "evidence": "disallows /admin"}]}],
+                          open(_os.path.join(td14, "wellknown.json"), "w", encoding="utf-8"))
+              _recs14, _pres14 = bh.collect_outdir_findings(td14)
+              assert {"exposure", "wellknown"} <= {r["module"] for r in _recs14}
+              assert {"exposure", "wellknown"} <= _pres14 and len(_recs14) == 2
+              _lp14 = bh.load_previous(td14)
+              assert len(_lp14.get("exposure") or []) == 1 and len(_lp14.get("wellknown") or []) == 1
+              _rp14 = bh.write_report(td14, "x", _lp14)
+              _rtd14 = open(_rp14, encoding="utf-8").read()
+              assert "## Sensitive File Exposure" in _rtd14
+              assert "## Well-Known Files & Configuration" in _rtd14
+              assert "Exposed sensitive paths" in _rtd14 and "Well-known files found" in _rtd14
+              assert "13. For exposed sensitive files" in _rtd14 and "14. Re-run later" in _rtd14
+              _ei14 = bh.build_export_items(td14)
+              assert _ei14["summary"]["by_module"].get("exposure") == 1
+              assert _ei14["summary"]["by_module"].get("wellknown") == 1
+              assert "public .env" in [i for i in _ei14["items"] if i["module"] == "exposure"][0]["hint"]
+
+          # local HTTP E2E: serve a victim tree, then run exposure/wellknown against it
+          _root14 = _tempfile.mkdtemp(prefix="bh14_www_")
+
+          def _w14(path, content):
+              _full = _os.path.join(_root14, path.replace("/", _os.sep))
+              _os.makedirs(_os.path.dirname(_full), exist_ok=True)
+              with open(_full, "wb") as f:
+                  f.write(content if isinstance(content, bytes) else content.encode("utf-8"))
+
+          _w14(".env", "DB_HOST=localhost\nDB_PASSWORD=hunter2\nAPI_KEY=zzz\n")
+          _w14(".git/HEAD", "ref: refs/heads/main\n")
+          _w14("package.json", '{"name":"victim-app","scripts":{"start":"node server.js"}}')
+          _w14("metrics", "# HELP http_requests_total total requests\n# TYPE http_requests_total counter\n")
+          _w14("robots.txt", "User-agent: *\nDisallow: /admin\nDisallow: /staging\n")
+          _w14(".well-known/security.txt", "Expires: 2020-01-01T00:00:00.000Z\n")
+          _w14("manifest.json", '{"name":"Victim App","start_url":"/"}')
+
+          class _H14(_H14B):
+              def log_message(self, *a):
+                  pass
+
+              def do_GET(self):
+                  _p = self.path.split("?")[0]
+                  if _p == "/":
+                      _b = b"<html><body><h1>home</h1></body></html>"
+                  else:
+                      _fl = _os.path.join(_root14, _p.lstrip("/").replace("/", _os.sep))
+                      _b = open(_fl, "rb").read() if _os.path.isfile(_fl) else b"<html><body>Error 404</body></html>"
+                  self.send_response(200 if _b != b"<html><body>Error 404</body></html>" else 404)
+                  self.send_header("Content-Type", "text/html" if _b.startswith(b"<html") else "text/plain")
+                  self.send_header("Content-Length", str(len(_b)))
+                  self.end_headers()
+                  self.wfile.write(_b)
+
+          _srv14 = _S14S(("127.0.0.1", 0), _H14)
+          _th14.Thread(target=_srv14.serve_forever, daemon=True).start()
+          _base14 = "http://127.0.0.1:%d/" % _srv14.server_address[1]
+          _e14 = dict(_os.environ, PYTHONIOENCODING="utf-8", NO_COLOR="1")
+          try:
+              with _tempfile.TemporaryDirectory() as td14b:
+                  _p14 = _sp.run([sys.executable, "bh.py", "exposure", "-u", _base14,
+                                  "-o", _os.path.join(td14b, "exp"), "--threads", "10", "--quiet"],
+                                 capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                 env=_e14, timeout=300)
+                  assert _p14.returncode == 0, _p14.stdout + _p14.stderr
+                  _rows14 = _json.load(open(_os.path.join(td14b, "exp", "exposure.json"), encoding="utf-8"))
+                  _ft14 = {f["type"] for r in _rows14 for f in r["findings"]}
+                  for _t in ("exposure-env-file", "exposure-git-repo", "exposure-dependency-file",
+                             "exposure-metrics"):
+                      assert _t in _ft14, (_t, sorted(_ft14))
+                  _envf14 = [f for r in _rows14 for f in r["findings"] if f["type"] == "exposure-env-file"]
+                  assert _envf14 and _envf14[0]["severity"] == "critical"
+                  _hits14 = [h["path"] for r in _rows14 for h in r["hits"]]
+                  assert not any(p.endswith(".nothere") for p in _hits14), _hits14
+                  assert "## Sensitive File Exposure" in open(
+                      _os.path.join(td14b, "exp", "report.md"), encoding="utf-8").read()
+
+                  _p14b = _sp.run([sys.executable, "bh.py", "wellknown", "-u", _base14,
+                                   "-o", _os.path.join(td14b, "wk"), "--threads", "10", "--quiet"],
+                                  capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                  env=_e14, timeout=300)
+                  assert _p14b.returncode == 0, _p14b.stdout + _p14b.stderr
+                  _wrows14 = _json.load(open(_os.path.join(td14b, "wk", "wellknown.json"), encoding="utf-8"))
+                  _wt14 = {f["type"] for r in _wrows14 for f in r["findings"]}
+                  for _t in ("wellknown-robots-sensitive-path", "wellknown-security-txt",
+                             "wellknown-security-txt-no-contact", "wellknown-security-txt-expired",
+                             "wellknown-manifest"):
+                      assert _t in _wt14, (_t, sorted(_wt14))
+                  _found14 = [f["path"] for r in _wrows14 for f in r["found"]]
+                  assert "robots.txt" in _found14 and ".well-known/security.txt" in _found14, _found14
+                  assert "## Well-Known Files & Configuration" in open(
+                      _os.path.join(td14b, "wk", "report.md"), encoding="utf-8").read()
+
+                  # json/quiet NDJSON hygiene
+                  _p14c = _sp.run([sys.executable, "bh.py", "exposure", "-u", _base14,
+                                   "-o", _os.path.join(td14b, "expj"), "--json", "--quiet", "--threads", "10"],
+                                  capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                  env=_e14, timeout=300)
+                  assert _p14c.returncode == 0, _p14c.stdout + _p14c.stderr
+                  _j14 = [x for x in (_json.loads(l) for l in _p14c.stdout.splitlines() if l.strip())]
+                  assert any(x.get("event") == "finding" and x.get("module") == "exposure" for x in _j14)
+                  assert "\x1b[" not in _p14c.stdout
+
+                  # watch cycle with exposure+wellknown modules
+                  _p14d = _sp.run([sys.executable, "bh.py", "watch", "-u", _base14,
+                                   "--root", _os.path.join(td14b, "wroot"), "--iterations", "1",
+                                   "--modules", "exposure,wellknown", "--json", "--quiet", "--threads", "10"],
+                                  capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                  env=_e14, timeout=300)
+                  assert _p14d.returncode == 0, _p14d.stdout + _p14d.stderr
+                  _cr14 = [x for x in _os.listdir(_os.path.join(td14b, "wroot")) if x.startswith("run-")]
+                  assert len(_cr14) >= 1, _cr14
+                  assert _os.path.isfile(_os.path.join(td14b, "wroot", _cr14[0], "exposure.json"))
+                  assert _os.path.isfile(_os.path.join(td14b, "wroot", _cr14[0], "wellknown.json"))
+          finally:
+              _srv14.shutdown()
+              _srv14.server_close()
+              _sh14.rmtree(_root14, ignore_errors=True)
 
           print("offline logic tests passed")
           PY
