@@ -749,7 +749,7 @@ jobs:
               with open(_wlp, "w", encoding="utf-8") as f:
                   f.write("# c" + chr(10) + " alpha " + chr(10) + chr(10) + "beta" + chr(10))
               assert bh.load_jwt_wordlist(_wlp) == ["alpha", "beta"]
-          assert len(bh.FINDING_HINTS) == 124
+          assert len(bh.FINDING_HINTS) == 132
           for _t in ("jwt-alg-none", "jwt-unsigned", "jwt-weak-secret", "jwt-missing-exp",
                      "jwt-expired", "jwt-long-lived", "jwt-not-yet-valid", "jwt-kid-header",
                      "jwt-remote-key-header", "jwt-privileged-claims", "jwt-pii-claims",
@@ -1221,7 +1221,7 @@ jobs:
           _rk12 = [bh.HEADERS_SEV_ORDER[f["severity"]] for f in _rec12["findings"]]
           assert _rk12 == sorted(_rk12)
           assert "v0" not in _json.dumps(_rec12) and "v59" not in _json.dumps(_rec12)
-          assert len(bh.FINDING_HINTS) == 124
+          assert len(bh.FINDING_HINTS) == 132
           for _hint_t12 in ("header-csp-missing", "header-csp-report-only", "header-csp-unsafe-inline",
                             "header-csp-unsafe-eval", "header-csp-wildcard", "header-hsts-missing",
                             "header-hsts-short", "header-hsts-no-subdomains", "header-xcto-missing",
@@ -2016,7 +2016,7 @@ jobs:
           _wm13, _we13 = bh.normalize_watch_modules("redirects,headers", False, False)
           assert _wm13 == ["headers", "redirects"] and _we13 is None, _wm13
           assert bh.RUN_MODULE_FILES[-8:] == ("sourcemaps.json", "headers.json", "redirects.json", "params.json", "exposure.json", "wellknown.json", "dns.json", "oidc.json")
-          assert len(bh.FINDING_HINTS) == 124
+          assert len(bh.FINDING_HINTS) == 132
           for _ht13 in ("redirect-open-param", "redirect-downgrade", "redirect-external", "redirect-loop", "redirect-chain-long",
                         "redirect-chain-truncated", "redirect-to-non-http", "redirect-meta-refresh", "redirect-js-redirect", "redirect-future"):
               assert bh.finding_hint(_ht13) != bh.EXPORT_FALLBACK_HINT, _ht13
@@ -2042,7 +2042,7 @@ jobs:
           import threading as _th14, urllib.parse as _up14, contextlib as _ctx14, io as _io14, shutil as _sh14
           from http.server import BaseHTTPRequestHandler as _H14B, ThreadingHTTPServer as _S14S
 
-          assert bh.VERSION == "1.16"
+          assert bh.VERSION == "1.17"
           assert "exposure.json" in bh.RUN_MODULE_FILES and "wellknown.json" in bh.RUN_MODULE_FILES
           assert len(bh.RUN_MODULE_FILES) == 17
           assert len(bh.WATCH_MODULES) == 17
@@ -2258,11 +2258,11 @@ jobs:
           import base64 as _b64_15, threading as _th15
           from http.server import BaseHTTPRequestHandler as _H15, ThreadingHTTPServer as _S15
 
-          assert bh.VERSION == "1.16"
+          assert bh.VERSION == "1.17"
           assert "dns.json" in bh.RUN_MODULE_FILES and "oidc.json" in bh.RUN_MODULE_FILES
           assert len(bh.RUN_MODULE_FILES) == 17 and len(bh.WATCH_MODULES) == 17
           assert "dns" in bh.WATCH_URL_MODULES and "oidc" in bh.WATCH_URL_MODULES
-          assert len(bh.FINDING_HINTS) == 124
+          assert len(bh.FINDING_HINTS) == 132
 
           # watch normalization
           _wm15, _we15 = bh.normalize_watch_modules(None, False, False)
@@ -2578,10 +2578,10 @@ jobs:
           import time as _time16
           from email.utils import formatdate as _fd16
 
-          assert bh.VERSION == "1.16"
+          assert bh.VERSION == "1.17"
           assert "triage.json" not in bh.RUN_MODULE_FILES
           assert len(bh.RUN_MODULE_FILES) == 17 and len(bh.WATCH_MODULES) == 17
-          assert len(bh.FINDING_HINTS) == 124
+          assert len(bh.FINDING_HINTS) == 132
 
           # scope file parsing + gating
           with _tempfile.TemporaryDirectory() as td:
@@ -2789,7 +2789,7 @@ jobs:
                   assert _ptr16.returncode == 0, _ptr16.stdout + _ptr16.stderr
                   _tj16 = _json.load(open(_os.path.join(_rd16, "triage.json"),
                                           encoding="utf-8"))
-                  assert _tj16["version"] == "1.16", _tj16["version"]
+                  assert _tj16["version"] == "1.17", _tj16["version"]
                   assert _tj16["summary"]["total"] == 4, _tj16["summary"]
                   _bp16 = _tj16["summary"]["by_priority"]
                   assert (_bp16["P1"], _bp16["P2"], _bp16["P3"]) == (2, 1, 1), _bp16
@@ -2921,6 +2921,275 @@ jobs:
           finally:
               _srv16.shutdown()
               _srv16.server_close()
+
+          # v1.17: cache audit + CRLF/IDOR/HTTP-method probes (unit + local HTTP E2E)
+          import threading as _th17, urllib.parse as _up17
+          from http.server import BaseHTTPRequestHandler as _H17, ThreadingHTTPServer as _S17
+
+          assert bh.VERSION == "1.17"
+          assert len(bh.RUN_MODULE_FILES) == 17 and len(bh.WATCH_MODULES) == 17
+          assert len(bh.FINDING_HINTS) == 132
+          assert "cache-control" in bh.HEADERS_STORED and "age" in bh.HEADERS_STORED
+
+          # cache analysis units
+          _c17 = bh._headers_cache_analysis(
+              "http://x.test/account",
+              {"cache-control": "public, max-age=60", "age": "120",
+               "x-cache": "HIT from cache"}, 200, ["session=abc; Path=/"])
+          _t17 = [f["type"] for f in _c17["findings"]]
+          assert _t17 == ["cache-auth-shared"], _t17
+          assert _c17["hit"] is True and _c17["sensitive_path"] is True
+          assert _c17["cookies_set"] == ["session"], _c17["cookies_set"]
+          _c17 = bh._headers_cache_analysis(
+              "http://x.test/account", {"cache-control": "public", "age": "5"},
+              200, [])
+          assert [f["type"] for f in _c17["findings"]] == ["cache-hit-sensitive"]
+          _c17 = bh._headers_cache_analysis(
+              "http://x.test/account", {"cache-control": "max-age=60"},
+              200, ["session=abc"])
+          assert [f["type"] for f in _c17["findings"]] == ["cache-no-store-missing"]
+          _c17 = bh._headers_cache_analysis(
+              "http://x.test/", {"cache-control": "public"}, 200, ["track=xyz"])
+          assert [f["type"] for f in _c17["findings"]] == ["cache-shared-private"]
+          _c17 = bh._headers_cache_analysis(
+              "http://x.test/", {"cache-control": "private, no-store"}, 200,
+              ["session=abc"])
+          assert _c17["findings"] == [], _c17["findings"]
+          _c17 = bh._headers_cache_analysis("http://x.test/", {}, 200, [])
+          assert _c17["findings"] == [] and _c17["hit"] is False
+
+          # record integration
+          _r17 = bh._headers_build_record(
+              "http://x.test/account", 200,
+              {"cache-control": "public, max-age=60", "age": "120",
+               "x-cache": "HIT"}, ["session=abc; Path=/"], "")
+          assert isinstance(_r17.get("cache"), dict) and _r17["cache"]["hit"] is True
+          assert "cache-auth-shared" in [f["type"] for f in _r17["findings"]]
+          _r17 = bh._headers_build_record(
+              "http://x.test/", 200, {"content-type": "text/html"}, [], "")
+          assert _r17["cache"]["hit"] is False
+          assert not any(f["type"].startswith("cache-")
+                         for f in _r17["findings"]), _r17["findings"]
+
+          # idor mutation units
+          assert bh._idor_mutation("id", "41") == "42"
+          assert bh._idor_mutation("order_id", "999") == "1000"
+          assert bh._idor_mutation("uid", "123e4567-e89b-12d3-a456-426614174000")
+          assert bh._idor_mutation("hash_id", "d41d8cd98f00b204e9800998ecf8427e")
+          assert bh._idor_mutation("page", "3") is None
+          assert bh._idor_mutation("limit", "10") is None
+          assert bh._idor_mutation("sort", "5") is None
+          assert bh._idor_mutation("count", "5") is None
+          assert bh._idor_mutation("id", "alice") is None
+          assert bh._idor_mutation("id", "") is None
+          assert bh._idor_mutation("grid", "3") is None
+          for _ht17 in ("cache-auth-shared", "cache-hit-sensitive",
+                        "cache-no-store-missing", "cache-shared-private",
+                        "crlf-injection", "idor-suspect", "trace-xst",
+                        "method-unsafe-allowed"):
+              assert bh.finding_hint(_ht17) != bh.EXPORT_FALLBACK_HINT, _ht17
+
+          # parser wiring
+          _pf17 = bh.build_parser().parse_args(
+              ["fuzz", "-u", "https://x/?a=1", "--no-crlf", "--no-idor",
+               "--no-methods"])
+          assert _pf17.no_crlf and _pf17.no_idor and _pf17.no_methods
+          _pf17 = bh.build_parser().parse_args(["fuzz", "-u", "https://x/?a=1"])
+          assert not _pf17.no_crlf and not _pf17.no_idor and not _pf17.no_methods
+          _pw17 = bh.build_parser().parse_args(
+              ["watch", "-d", "x.com", "--root", "r", "--no-crlf", "--no-idor",
+               "--no-methods"])
+          assert _pw17.no_crlf and _pw17.no_idor and _pw17.no_methods
+          import inspect as _insp17
+          _fs17 = _insp17.getsource(bh.cmd_fuzz)
+          assert "crlf=crlf_on" in _fs17 and "idor=idor_on" in _fs17
+          assert "probe_http_methods" in _fs17
+          assert "no_crlf" in _insp17.getsource(bh._watch_cycle_args)
+
+          # local HTTP E2E
+          _hits17 = []
+
+          class _H17S(_H17):
+              def log_message(self, *a):
+                  pass
+
+              def _send17(self, code, body, extra=None, ctype="text/html"):
+                  if isinstance(body, str):
+                      body = body.encode("utf-8")
+                  self.send_response(code)
+                  for _k, _v in (extra or {}).items():
+                      self.send_header(_k, _v)
+                  self.send_header("Content-Type", ctype)
+                  self.send_header("Content-Length", str(len(body)))
+                  self.end_headers()
+                  self.wfile.write(body)
+
+              def do_OPTIONS(self):
+                  self.send_response(204)
+                  self.send_header("Allow", "GET, HEAD, OPTIONS, TRACE, PUT, DELETE")
+                  self.send_header("Content-Length", "0")
+                  self.end_headers()
+
+              def do_TRACE(self):
+                  self._send17(200,
+                               "echo: " + (self.headers.get("X-Bh-Trace") or ""),
+                               ctype="message/http")
+
+              def do_GET(self):
+                  _hits17.append(self.path)
+                  _u17 = _up17.urlparse(self.path)
+                  _q17 = _up17.parse_qs(_u17.query, keep_blank_values=True)
+                  if _u17.path == "/item":
+                      _idv17 = (_q17.get("id") or ["1"])[0]
+                      # simulate a server that writes decoded CRLF into a header
+                      if "\r\n" in _idv17 and "X-Bh-Crlf:" in _idv17:
+                          _mk17 = _idv17.split("X-Bh-Crlf:", 1)[1].strip()
+                          self._send17(200, "<html><body>item page</body></html>",
+                                       {"X-Bh-Crlf": _mk17})
+                          return
+                      if _idv17.isdigit():
+                          _who17 = {1: "alice", 2: "bob"}.get(int(_idv17), "carol")
+                          self._send17(200,
+                                       "<html><body>Order %d for %s, total 10"
+                                       "</body></html>" % (int(_idv17), _who17))
+                      else:
+                          self._send17(200, "<html><body>Order not found"
+                                       "</body></html>")
+                      return
+                  if _u17.path == "/account":
+                      self._send17(200, "<html><body>account</body></html>",
+                                   {"Cache-Control": "public, max-age=60",
+                                    "Age": "120", "X-Cache": "HIT from cache",
+                                    "Set-Cookie": "session=abc123; Path=/"})
+                      return
+                  if _u17.path == "/pub":
+                      self._send17(200, "<html><body>pub</body></html>",
+                                   {"Cache-Control": "public",
+                                    "Set-Cookie": "track=xyz; Path=/"})
+                      return
+                  self._send17(200, "<html><head><title>t</title></head>"
+                               "<body>home</body></html>")
+
+          _srv17 = _S17(("127.0.0.1", 0), _H17S)
+          _base17 = "http://127.0.0.1:%d/" % _srv17.server_address[1]
+          _th17.Thread(target=_srv17.serve_forever, daemon=True).start()
+          _e17 = dict(_os.environ, PYTHONIOENCODING="utf-8", NO_COLOR="1")
+          try:
+              # unit probes
+              _f17 = bh.probe_crlf(_base17 + "item?id=1", "id", timeout=5)
+              assert _f17 and _f17["type"] == "crlf-injection" and \
+                  _f17["severity"] == "high", _f17
+              assert bh.probe_crlf(_base17 + "home", "q", timeout=5) is None
+              _f17 = bh.probe_idor(_base17 + "item?id=1", "id", "1", 200,
+                                   "<html><body>Order 1 for alice, total 10"
+                                   "</body></html>", timeout=5)
+              assert _f17 and _f17["type"] == "idor-suspect", _f17
+              assert _f17["payload"] == "1 -> 2", _f17
+              assert bh.probe_idor(_base17 + "item?id=1", "id", "1", 500,
+                                   "err", timeout=5) is None
+              assert bh.probe_idor(_base17 + "item?id=1", "page", "1", 200,
+                                   "x", timeout=5) is None
+              _m17 = bh.probe_http_methods(_base17 + "home", timeout=5)
+              _mt17 = [f["type"] for f in _m17]
+              assert "trace-xst" in _mt17 and "method-unsafe-allowed" in _mt17, _mt17
+              assert [f["severity"] for f in _m17] == ["medium", "low"], _m17
+
+              # fuzz_url flags
+              _rt17 = [f["type"] for f in
+                       bh.fuzz_url(_base17 + "item?id=1", timeout=5, max_params=4)]
+              assert "crlf-injection" in _rt17 and "idor-suspect" in _rt17, _rt17
+              _rt17 = [f["type"] for f in
+                       bh.fuzz_url(_base17 + "item?id=1", timeout=5,
+                                   max_params=4, crlf=False, idor=False)]
+              assert "crlf-injection" not in _rt17 and \
+                  "idor-suspect" not in _rt17, _rt17
+
+              # CLI E2E: fuzz with the new probes on
+              with _tempfile.TemporaryDirectory() as td:
+                  _o17 = _os.path.join(td, "fz1")
+                  _p17 = _sp.run(
+                      [sys.executable, "bh.py", "fuzz", "-u",
+                       _base17 + "item?id=1", "--no-host-header", "-o", _o17,
+                       "--quiet", "--timeout", "5"],
+                      capture_output=True, text=True, encoding="utf-8",
+                      errors="replace", env=_e17, timeout=180)
+                  assert _p17.returncode == 0, _p17.stdout + _p17.stderr
+                  _d17 = _json.load(open(_os.path.join(_o17, "fuzz.json"),
+                                         encoding="utf-8"))
+                  _ty17 = [f["type"] for f in _d17["findings"]]
+                  for _t17b in ("crlf-injection", "idor-suspect", "trace-xst",
+                                "method-unsafe-allowed"):
+                      assert _t17b in _ty17, (_t17b, _ty17)
+
+                  # CLI E2E: all new probes disabled
+                  _o17 = _os.path.join(td, "fz2")
+                  _p17 = _sp.run(
+                      [sys.executable, "bh.py", "fuzz", "-u",
+                       _base17 + "item?id=1", "--no-host-header", "--no-crlf",
+                       "--no-idor", "--no-methods", "-o", _o17, "--quiet",
+                       "--timeout", "5"],
+                      capture_output=True, text=True, encoding="utf-8",
+                      errors="replace", env=_e17, timeout=180)
+                  assert _p17.returncode == 0, _p17.stdout + _p17.stderr
+                  _d17 = _json.load(open(_os.path.join(_o17, "fuzz.json"),
+                                         encoding="utf-8"))
+                  _ty17 = [f["type"] for f in _d17["findings"]]
+                  for _t17b in ("crlf-injection", "idor-suspect", "trace-xst",
+                                "method-unsafe-allowed"):
+                      assert _t17b not in _ty17, (_t17b, _ty17)
+
+                  # CLI E2E: headers cache audit (sensitive path hit + cookies)
+                  _o17 = _os.path.join(td, "hd1")
+                  _p17 = _sp.run(
+                      [sys.executable, "bh.py", "headers", "-u",
+                       _base17 + "account", "-o", _o17, "--quiet",
+                       "--timeout", "5"],
+                      capture_output=True, text=True, encoding="utf-8",
+                      errors="replace", env=_e17, timeout=180)
+                  assert _p17.returncode == 0, _p17.stdout + _p17.stderr
+                  _h17 = _json.load(open(_os.path.join(_o17, "headers.json"),
+                                         encoding="utf-8"))
+                  _rc17 = _h17 if isinstance(_h17, list) else (
+                      _h17.get("records") or _h17.get("headers") or [])
+                  _acc17 = [r for r in _rc17 if "/account" in str(r.get("url", ""))]
+                  assert len(_acc17) == 1, _rc17
+                  assert isinstance(_acc17[0].get("cache"), dict)
+                  assert "cache-auth-shared" in [f["type"]
+                                                 for f in _acc17[0]["findings"]]
+
+                  # CLI E2E: public + Set-Cookie (non-sensitive path)
+                  _o17 = _os.path.join(td, "hd2")
+                  _p17 = _sp.run(
+                      [sys.executable, "bh.py", "headers", "-u",
+                       _base17 + "pub", "-o", _o17, "--quiet", "--timeout", "5"],
+                      capture_output=True, text=True, encoding="utf-8",
+                      errors="replace", env=_e17, timeout=180)
+                  assert _p17.returncode == 0, _p17.stdout + _p17.stderr
+                  _h17 = _json.load(open(_os.path.join(_o17, "headers.json"),
+                                         encoding="utf-8"))
+                  _rc17 = _h17 if isinstance(_h17, list) else (
+                      _h17.get("records") or _h17.get("headers") or [])
+                  _pub17 = [r for r in _rc17 if "/pub" in str(r.get("url", ""))]
+                  assert _pub17 and "cache-shared-private" in [
+                      f["type"] for f in _pub17[0]["findings"]], _rc17
+
+                  # CLI E2E: clean response emits no cache findings
+                  _o17 = _os.path.join(td, "hd3")
+                  _p17 = _sp.run(
+                      [sys.executable, "bh.py", "headers", "-u", _base17,
+                       "-o", _o17, "--quiet", "--timeout", "5"],
+                      capture_output=True, text=True, encoding="utf-8",
+                      errors="replace", env=_e17, timeout=180)
+                  assert _p17.returncode == 0, _p17.stdout + _p17.stderr
+                  _h17 = _json.load(open(_os.path.join(_o17, "headers.json"),
+                                         encoding="utf-8"))
+                  _rc17 = _h17 if isinstance(_h17, list) else (
+                      _h17.get("records") or _h17.get("headers") or [])
+                  _ft17 = [f["type"] for r in _rc17 for f in r["findings"]]
+                  assert not any(t.startswith("cache-") for t in _ft17), _ft17
+          finally:
+              _srv17.shutdown()
+              _srv17.server_close()
 
           print("offline logic tests passed")
           PY

@@ -11,11 +11,13 @@ Modules:
   secrets  : fetch JS bundles -> regex hunt API keys, tokens, endpoints
   jwt      : offline JWT audit (decode claims, alg=none, weak HMAC secret crack, risky headers/claims)
   sourcemaps: JavaScript source map exposure (sourceMappingURL/SourceMap/.map) + source secret audit
-  headers  : security header / CSP / HSTS / cookie-flag audit (read-only GET)
+  headers  : security header / CSP / HSTS / cookie-flag + cache-policy audit (read-only GET)
   redirects: redirect chain audit (hop-by-hop, no auto-follow) + open-redirect param probes
   dirs     : directory brute force with soft-404 + WAF challenge handling
   fuzz     : parameter fuzzer (XSS reflect, SQL error, open redirect, traversal)
              + Host / X-Forwarded-Host injection probes
+             + CRLF/header-injection + IDOR-mutation param probes
+             + HTTP method probes (OPTIONS Allow, TRACE echo / XST)
              + opt-in POST JSON / form body fuzzing (--post-json / --post-form)
   cors     : CORS misconfiguration check (origin reflection, null origin, credentials)
   takeover : subdomain takeover detector (DoH CNAME chain + dangling fingerprints)
@@ -96,7 +98,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 
-VERSION = "1.16"
+VERSION = "1.17"
 MAXBODY = 3 * 1024 * 1024
 
 # Runtime output mode (set from CLI before any command runs).
@@ -2555,8 +2557,12 @@ def _body_probe_findings(url, param, location, base_has_sql, send, delay, leaf=N
     return findings
 
 
-def fuzz_url(url, timeout=12, delay=0.0, max_params=8):
-    """Active-but-read-only GET fuzzing of one URL's query parameters."""
+def fuzz_url(url, timeout=12, delay=0.0, max_params=8, crlf=True, idor=True):
+    """Active-but-read-only GET fuzzing of one URL's query parameters.
+
+    crlf=True adds a CRLF/header-injection probe per param; idor=True adds a
+    mutation probe for ID-shaped params (numeric/UUID/hex values only).
+    """
     findings = []
     params = query_params(url)[:max_params]
     if not params:
@@ -2566,12 +2572,168 @@ def fuzz_url(url, timeout=12, delay=0.0, max_params=8):
                                            follow_redirects=False, maxbody=400 * 1024)
     base_has_sql = bool(SQL_ERROR_RE.search(base_body or ""))
 
-    for name, _old in params:
+    for name, old in params:
         def send(value, name=name):
             return http(with_param(url, name, value), timeout=timeout,
                         follow_redirects=False, maxbody=400 * 1024)
         findings.extend(_body_probe_findings(url, name, "query", base_has_sql,
                                              send, delay, leaf=name))
+        if crlf:
+            f = probe_crlf(url, name, timeout=timeout, delay=delay)
+            if f:
+                findings.append(f)
+        if idor:
+            f = probe_idor(url, name, old, _base_st, base_body,
+                           timeout=timeout, delay=delay)
+            if f:
+                findings.append(f)
+    return findings
+
+
+# param names that are ID-like (mutation candidates) / that must never be mutated
+IDOR_NAME_RE = re.compile(
+    r"(?:^|_)(?:id|uid|user|userid|account|order|invoice|profile|item|post|product|"
+    r"doc|file|ticket|customer|org|tenant|group|msg|message|pid|tid|sid|oid|subject|"
+    r"entry|node|record|row|reservation|transaction)(?:$|_)", re.I)
+IDOR_EXCLUDE_RE = re.compile(
+    r"^(?:page|p|limit|offset|start|size|sort|dir|lang|language|format|callback|cb|"
+    r"v|ver|version|cache|nocache|t|ts|timestamp|random|per|per_page|rows|view|"
+    r"mode|step|tab|q|query|s|search)$", re.I)
+IDOR_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+IDOR_ERR_MARKERS = ("not found", "unauthorized", "forbidden", "access denied",
+                    "does not exist", "no permission", "invalid id")
+
+
+def _idor_mutation(name, value):
+    """Return a same-shape mutated value for an ID-like param, else None.
+
+    Only numeric, 32-hex (MD5-ish) and UUID values are mutated, and only for
+    ID-like param names — pagination/sort/lang params are excluded.
+    """
+    n = str(name or "").strip().lower()
+    v = str(value or "").strip()
+    if not v or IDOR_EXCLUDE_RE.match(n):
+        return None
+    if not (IDOR_NAME_RE.search(n) or n.endswith("_id") or n == "id"):
+        return None
+    if re.fullmatch(r"\d{1,12}", v):
+        num = int(v)
+        return str(num + 1 if num < 999999999 else num - 1)
+    if re.fullmatch(r"[0-9a-fA-F]{32}", v):
+        return "%032x" % random.getrandbits(128)
+    if IDOR_UUID_RE.match(v):
+        return "%08x-%04x-%04x-%04x-%012x" % (
+            random.getrandbits(32), random.getrandbits(16),
+            random.getrandbits(16), random.getrandbits(16),
+            random.getrandbits(48))
+    return None
+
+
+def probe_idor(url, param, old_value, base_status, base_body,
+               timeout=12, delay=0.0):
+    """Mutate an ID-shaped param and flag a 200 whose body changes (heuristic).
+
+    A real IDOR still needs a second authorized account to prove cross-object
+    access — this is the suspect-grade signal that points at where to look.
+    """
+    new_value = _idor_mutation(param, old_value)
+    if not new_value or base_status != 200:
+        return None
+    if delay:
+        time.sleep(delay)
+    st, _h, body = http(with_param(url, param, new_value), timeout=timeout,
+                        follow_redirects=False, maxbody=400 * 1024)
+    if st != 200:
+        return None
+    body = body or ""
+    base_body = base_body or ""
+    if body == base_body:
+        return None
+    bl, nb = len(base_body), len(body)
+    if bl > 0:
+        ratio = nb / float(bl)
+        if ratio < 0.4 or ratio > 2.5:
+            return None
+        if abs(nb - bl) < 8 and body[:300] == base_body[:300]:
+            return None
+    low = body[:500].lower()
+    for marker in IDOR_ERR_MARKERS:
+        if marker in low:
+            return None
+    return {
+        "url": url, "param": param, "location": "query", "type": "idor-suspect",
+        "severity": "medium", "payload": "%s -> %s" % (old_value, new_value),
+        "evidence": ("mutating %s (%s -> %s) returned 200 with a different body "
+                     "(%d -> %d bytes); verify ownership with a second authorized "
+                     "account" % (param, old_value, new_value, bl, nb)),
+    }
+
+
+def probe_crlf(url, param, timeout=12, delay=0.0):
+    """Send a CRLF-bearing value and look for an injected response header.
+
+    Raw CR/LF in the value becomes %0D%0A on the wire (urlencode); if the server
+    decodes it and writes it into a response header, our marker header shows up
+    as its own entry in the parsed response headers.
+    """
+    mark = "bh%06x" % random.getrandbits(24)
+    value = "x\r\nX-Bh-Crlf: " + mark
+    if delay:
+        time.sleep(delay)
+    st, hdrs, _body = http(with_param(url, param, value), timeout=timeout,
+                           follow_redirects=False, maxbody=200 * 1024)
+    if st <= 0:
+        return None
+    for k, _v in (hdrs or {}).items():
+        if str(k).lower() == "x-bh-crlf":
+            return {
+                "url": url, "param": param, "location": "query",
+                "type": "crlf-injection", "severity": "high",
+                "payload": value.replace("\r", "\\r").replace("\n", "\\n"),
+                "evidence": ("injected response header X-Bh-Crlf: %s reflected for "
+                             "param %s (status %d)" % (mark, param, st)),
+            }
+    return None
+
+
+def probe_http_methods(url, timeout=12, delay=0.0):
+    """OPTIONS Allow parsing + TRACE echo check (read-only, no state change)."""
+    findings = []
+    if delay:
+        time.sleep(delay)
+    st, hdrs, _b = http(url, method="OPTIONS", timeout=timeout,
+                        follow_redirects=False, maxbody=64 * 1024)
+    allow = ""
+    if st > 0:
+        allow = str(hdrs.get("allow") or hdrs.get("public") or "")
+    verbs = [v.strip().upper() for v in allow.split(",") if v.strip()]
+
+    if delay:
+        time.sleep(delay)
+    mark = "bhtrace%06x" % random.getrandbits(24)
+    st2, _h2, body2 = http(url, method="TRACE", headers={"X-Bh-Trace": mark},
+                           timeout=timeout, follow_redirects=False,
+                           maxbody=200 * 1024)
+    body2 = body2 or ""
+    if st2 > 0 and mark in body2:
+        findings.append({
+            "url": url, "param": "TRACE", "location": "method",
+            "type": "trace-xst", "severity": "medium",
+            "payload": "TRACE with X-Bh-Trace: " + mark,
+            "evidence": ("TRACE echoes the X-Bh-Trace request header (cross-site "
+                         "tracing); status %d, Allow: %s" % (st2, allow or "-")),
+        })
+    unsafe = [v for v in verbs if v in ("PUT", "DELETE", "PATCH", "PROPFIND",
+                                        "PROPPATCH", "MKCOL", "MOVE", "COPY")]
+    if unsafe:
+        findings.append({
+            "url": url, "param": "OPTIONS", "location": "method",
+            "type": "method-unsafe-allowed", "severity": "low",
+            "payload": "OPTIONS",
+            "evidence": ("OPTIONS Allow advertises %s (verify auth enforcement; "
+                         "read-only probe)" % ", ".join(unsafe)),
+        })
     return findings
 
 
@@ -4789,7 +4951,17 @@ HEADERS_STORED = ("content-security-policy", "content-security-policy-report-onl
                   "strict-transport-security", "x-frame-options", "x-content-type-options",
                   "referrer-policy", "permissions-policy",
                   "cross-origin-opener-policy", "cross-origin-embedder-policy",
-                  "cross-origin-resource-policy")
+                  "cross-origin-resource-policy",
+                  "cache-control", "age", "x-cache", "cf-cache-status", "vary")
+
+# URL path fragments that usually carry per-user (session-bound) content — cached
+# responses on these paths are worth flagging.
+SENSITIVE_CACHE_PATHS = ("/account", "/profile", "/dashboard", "/checkout", "/cart",
+                         "/order", "/admin", "/settings", "/billing", "/invoice",
+                         "/wallet", "/session", "/api/", "/me", "/user")
+
+# HTTP statuses a shared cache may store (RFC 9111 heuristically cacheable subset).
+CACHEABLE_STATUSES = (200, 203, 204, 301, 302, 303, 307, 404)
 
 
 def _headers_parse_csp(value):
@@ -5010,6 +5182,78 @@ def _headers_get(url, timeout=12, maxbody=32 * 1024):
     return status, hdrs, set_cookies, final_url, decode(raw)
 
 
+def _headers_cache_analysis(url, hdrs, status, set_cookies):
+    """Parse cache-related headers for one response and flag risky shared caching.
+
+    Returns a JSON-safe summary dict plus a list of finding dicts. Findings are
+    evidence-gated: nothing fires unless a cache indicator (Age / X-Cache /
+    CF-Cache-Status / Cache-Control) or a Set-Cookie on a sensitive path is present.
+    """
+    hdrs = hdrs or {}
+    cc = str(hdrs.get("cache-control") or "").strip()
+    directives = [d.strip().lower() for d in cc.split(",") if d.strip()]
+    try:
+        age = int(str(hdrs.get("age") or "0").strip() or 0)
+    except ValueError:
+        age = 0
+    x_cache = str(hdrs.get("x-cache") or "").strip()
+    cf_status = str(hdrs.get("cf-cache-status") or "").strip()
+    vary = str(hdrs.get("vary") or "").strip()
+    try:
+        path = urllib.parse.urlparse(url).path or "/"
+    except Exception:
+        path = "/"
+    path = path.lower()
+    sensitive = any(p in path for p in SENSITIVE_CACHE_PATHS)
+    hit = bool(age > 0
+               or re.search(r"\bhit\b", x_cache, re.I)
+               or re.search(r"\bhit\b", cf_status, re.I)
+               or re.search(r"\bhit\b", str(hdrs.get("x-cache-hits") or ""), re.I))
+    public = "public" in directives
+    restrictive = bool({"no-store", "private"} & set(directives))
+    cookie_names = []
+    for raw in (set_cookies or [])[:8]:
+        c = _headers_parse_cookie(raw)
+        if c:
+            cookie_names.append(c["name"])
+    cacheable = status in CACHEABLE_STATUSES
+
+    findings = []
+
+    def add(ftype, sev, ref, evidence):
+        findings.append({"type": ftype, "severity": sev, "ref": ref,
+                         "evidence": evidence})
+
+    ind = "age=%s x-cache=%s cf-cache-status=%s" % (
+        age, x_cache or "-", cf_status or "-")
+    if sensitive and hit and cookie_names:
+        add("cache-auth-shared", "high", "cache:auth-shared",
+            "sensitive path served from a shared cache WITH Set-Cookie (%s): %s"
+            % (", ".join(cookie_names), ind))
+    elif sensitive and hit:
+        add("cache-hit-sensitive", "medium", "cache:hit-sensitive",
+            "sensitive path served from a shared cache: %s" % ind)
+    elif sensitive and cookie_names and cacheable and not restrictive:
+        add("cache-no-store-missing", "low", "cache:no-store-missing",
+            "Set-Cookie (%s) on a sensitive path with no no-store/private "
+            "(cache-control: %s)" % (", ".join(cookie_names), cc or "(absent)"))
+    if public and cookie_names and not sensitive:
+        add("cache-shared-private", "medium", "cache:public-cookies",
+            "cache-control: public together with Set-Cookie (%s) risks caching a "
+            "session-bearing response" % ", ".join(cookie_names))
+
+    return {"cache_control": cc[:HEADERS_MAX_VALUE],
+            "directives": directives[:12],
+            "age": age,
+            "x_cache": x_cache[:80],
+            "cf_cache_status": cf_status[:80],
+            "vary": vary[:HEADERS_MAX_VALUE],
+            "hit": hit,
+            "sensitive_path": sensitive,
+            "cookies_set": cookie_names[:8],
+            "findings": findings}
+
+
 def _headers_build_record(url, status, hdrs, set_cookies, final_url=""):
     """Build the stored record + findings for one audited URL."""
     hdrs = hdrs or {}
@@ -5132,6 +5376,9 @@ def _headers_build_record(url, status, hdrs, set_cookies, final_url=""):
             add("cookie-prefix-misconfig", "low", prefix + ":prefix",
                 "__Secure- cookie %s missing Secure" % c["name"])
 
+    cache = _headers_cache_analysis(final_url, hdrs, status, set_cookies)
+    findings.extend(cache.pop("findings"))
+
     findings.sort(key=lambda f: (HEADERS_SEV_ORDER.get(f["severity"], 5), f["type"], f["ref"]))
     truncated = len(findings) > HEADERS_MAX_FINDINGS
     if truncated:
@@ -5153,6 +5400,7 @@ def _headers_build_record(url, status, hdrs, set_cookies, final_url=""):
         "hsts": hsts,
         "info_headers": info,
         "cookies": cookies,
+        "cache": cache,
         "findings_truncated": truncated,
         "findings": findings,
     }
@@ -6548,10 +6796,13 @@ def cmd_fuzz(args):
 
         log("  [*] fuzzing %d URL(s), max %d params each, delay %.2fs"
             % (len(urls), args.max_params, args.delay))
+        crlf_on = not getattr(args, "no_crlf", False)
+        idor_on = not getattr(args, "no_idor", False)
         for u in urls:
             try:
                 res = fuzz_url(u, timeout=args.timeout, delay=args.delay,
-                               max_params=args.max_params)
+                               max_params=args.max_params,
+                               crlf=crlf_on, idor=idor_on)
             except Exception as e:
                 log("  [-] %s error: %s" % (u, e))
                 continue
@@ -6570,6 +6821,16 @@ def cmd_fuzz(args):
                       "url": probe_url, "header": h["header"], "severity": "medium",
                       "evidence": h.get("evidence")})
 
+    method_findings = []
+    if probe_url and not getattr(args, "no_methods", False):
+        log("  [*] HTTP method probes (OPTIONS/TRACE) on %s" % probe_url)
+        try:
+            method_findings = probe_http_methods(probe_url, timeout=args.timeout)
+        except Exception as e:
+            log("  [-] method probe error: %s" % e)
+        for f in method_findings:
+            record(f, probe_url)
+
     data = load_previous(outdir)
     data.setdefault("domain", host)
     old = [f for f in (data.get("fuzz") or []) if f.get("url") not in set(urls)]
@@ -6580,10 +6841,12 @@ def cmd_fuzz(args):
     rp = write_report(outdir, host, data)
     high = len([f for f in findings if f.get("severity") in ("high", "medium")])
     hh_hits = len([h for h in host_header if h.get("reflected")])
+    meth_hits = len(method_findings)
     summary_box("PARAM FUZZ COMPLETE", [
         ("urls", len(urls)),
         ("findings", "%d (%d med/high)" % (len(findings), high), BRED if high else GREEN),
         ("host header", "%d reflected" % hh_hits, BRED if hh_hits else GREEN),
+        ("methods", "%d finding(s)" % meth_hits, BRED if meth_hits else GREEN),
         ("report", rp),
     ])
     return data
@@ -8278,6 +8541,9 @@ def cmd_all(args):
         ns.max_urls = getattr(args, "max_urls", 10)
         ns.max_params = getattr(args, "max_params", 8)
         ns.no_host_header = getattr(args, "no_host_header", False)
+        ns.no_crlf = getattr(args, "no_crlf", False)
+        ns.no_idor = getattr(args, "no_idor", False)
+        ns.no_methods = getattr(args, "no_methods", False)
         ns.max_probes = getattr(args, "max_probes", 5)
         ns.no_query_probe = getattr(args, "no_query_probe", False)
         cmd_takeover(ns)
@@ -9208,6 +9474,9 @@ def _watch_cycle_args(args, cycle_dir):
     ns.max_probes = getattr(args, "max_probes", 5)
     ns.no_query_probe = bool(getattr(args, "no_query_probe", False))
     ns.no_host_header = bool(getattr(args, "no_host_header", False))
+    ns.no_crlf = bool(getattr(args, "no_crlf", False))
+    ns.no_idor = bool(getattr(args, "no_idor", False))
+    ns.no_methods = bool(getattr(args, "no_methods", False))
     ns.post_json = None
     ns.post_form = None
     ns.wordlist = getattr(args, "wordlist", None)
@@ -9770,6 +10039,38 @@ FINDING_HINTS = (
     (r"^path$",
      "Confirm the exposed path is intentional and check for sensitive content or source "
      "disclosure; exclude soft-404 noise."),
+    (r"^cache-auth-shared$",
+     "A personalized response was served from a shared cache. Reproduce with two accounts "
+     "(or cache-busting off/on), confirm the cached copy exposes another user's content, "
+     "and recommend Cache-Control: private/no-store plus Vary on the session cookie."),
+    (r"^cache-hit-sensitive$",
+     "A sensitive path came back from a shared cache. Check whose content the cached copy "
+     "contains (your own vs another session), whether cookies influence the key, and "
+     "recommend Cache-Control: private/no-store for that path."),
+    (r"^cache-no-store-missing$",
+     "Set-Cookie on a sensitive path without no-store/private can be stored by shared "
+     "caches. Confirm with a second request that the cookie-bearing response is actually "
+     "cacheable (Age/X-Cache) before reporting; recommend Cache-Control: private, no-store."),
+    (r"^cache-shared-private$",
+     "cache-control: public with Set-Cookie risks caching a session-bearing response. "
+     "Confirm the response is personalized (diff two sessions) and recommend private/no-store."),
+    (r"^crlf-injection$",
+     "A reflected %0d%0a produced an attacker-controlled response header. Capture the raw "
+     "request/response (curl --path-as-is), check whether the split reaches Location/"
+     "Set-Cookie for session fixation or response splitting, and test a browser-visible "
+     "payload before reporting."),
+    (r"^idor-suspect$",
+     "Mutating the ID-like param changed a 200 response body. Prove cross-object access "
+     "with a second authorized account (read-only), document both object IDs and the "
+     "response diff; if access is enforced, this is a false positive."),
+    (r"^trace-xst$",
+     "TRACE echoes request headers (cross-site tracing). Confirm with curl -X TRACE and "
+     "check proxy/cookie handling; modern browsers block TRACE, so severity usually stays "
+     "medium unless a cookie can be stolen via an old client or an in-scope proxy."),
+    (r"^method-unsafe-allowed$",
+     "OPTIONS advertises state-changing methods. Verify whether they actually work "
+     "unauthenticated with a harmless read-only test (e.g. PUT that changes nothing "
+     "destructive) before raising severity; advertised-only is low."),
 )
 
 EXPORT_FALLBACK_HINT = ("Reproduce manually (Burp Repeater/curl), capture request + response, "
@@ -10636,6 +10937,7 @@ examples:
   python bh.py all      -d example.com -o ./out_example
   python bh.py all      -d example.com --active
   python bh.py fuzz     -d example.com --json --quiet | jq -c .
+  python bh.py fuzz     -d example.com --no-crlf --no-idor --no-methods
   python bh.py dirs     -u https://example.com -H "Authorization: Bearer TOKEN"
   python bh.py cors     -u https://example.com/api/me -b "session=abc"
   python bh.py fuzz     -u https://example.com/api/search --post-json '{"q":"test"}'
@@ -10728,7 +11030,7 @@ examples:
                     choices=sorted(DIR_PRESETS),
                     help="append a preset wordlist: backup, config, cms, api, dev")
 
-    sp = sub.add_parser("fuzz", help="parameter fuzzer + host-header probes")
+    sp = sub.add_parser("fuzz", help="parameter fuzzer + host-header/CRLF/IDOR/method probes")
     common(sp)
     sp.add_argument("--max-urls", type=int, default=None,
                     help="max parameterized URLs to fuzz (default 10)")
@@ -10736,6 +11038,12 @@ examples:
                     help="max params/fields per URL (default 8)")
     sp.add_argument("--no-host-header", action="store_true",
                     help="skip Host / X-Forwarded-Host probes")
+    sp.add_argument("--no-crlf", action="store_true",
+                    help="skip CRLF/header-injection param probes")
+    sp.add_argument("--no-idor", action="store_true",
+                    help="skip IDOR mutation probes on ID-like params")
+    sp.add_argument("--no-methods", action="store_true",
+                    help="skip OPTIONS Allow / TRACE echo method probes")
     sp.add_argument("--post-json", metavar="JSON_OR_@FILE",
                     help="opt-in: POST a JSON body template and fuzz its fields (requires -u)")
     sp.add_argument("--post-form", metavar="DATA",
@@ -10889,6 +11197,12 @@ examples:
                     help="skip GraphQL root query field probes")
     sp.add_argument("--no-host-header", action="store_true",
                     help="skip Host / X-Forwarded-Host probes in fuzz")
+    sp.add_argument("--no-crlf", action="store_true",
+                    help="fuzz module: skip CRLF/header-injection param probes")
+    sp.add_argument("--no-idor", action="store_true",
+                    help="fuzz module: skip IDOR mutation probes on ID-like params")
+    sp.add_argument("--no-methods", action="store_true",
+                    help="fuzz module: skip OPTIONS/TRACE method probes")
     sp.add_argument("-w", "--wordlist",
                     help="candidate list for the params module (param names) and jwt module "
                          "(HMAC secrets)")

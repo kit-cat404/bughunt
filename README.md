@@ -11,7 +11,7 @@ passive subdomain enum → DNS resolve → live probe → tech fingerprint
       → parameter/file triage → JS secret hunt → offline JWT audit
       → param fuzz / hidden params / CORS / takeover / GraphQL / OpenAPI
       → source map exposure + embedded-source secret scan
-      → HTTP security header / CSP / HSTS / cookie-flag audit
+      → HTTP security header / CSP / HSTS / cookie-flag / cache-policy audit
       → redirect chain audit (hop-by-hop) + open-redirect param probes
       → sensitive file exposure audit (.env/.git/backups/actuator, content-validated)
       → well-known & config file audit (robots/sitemap/security.txt/app-link manifests)
@@ -44,9 +44,10 @@ What it does differently:
 - **Security header audit** — every live host is checked for CSP, X-Frame-Options, nosniff,
   Referrer-Policy, HSTS and Permissions-Policy; missing headers land in the report.
 - **Active checks with proof** — `fuzz` sends unique markers and reports raw XSS reflection,
-  SQL error strings, open redirects and `/etc/passwd` traversal; `cors` proves origin
-  reflection/null-origin/credentials; `takeover` follows the CNAME chain over DNS-over-HTTPS
-  and matches dangling-provider fingerprints.
+  SQL error strings, open redirects and `/etc/passwd` traversal; per-param CRLF/header-injection
+  and IDOR-mutation probes plus `OPTIONS`/`TRACE` method probes (XST, advertised unsafe verbs);
+  `cors` proves origin reflection/null-origin/credentials; `takeover` follows the CNAME chain
+  over DNS-over-HTTPS and matches dangling-provider fingerprints.
 - **Pipe-friendly output** — `--json` streams NDJSON findings on stdout (logs go to stderr)
   and `--quiet` drops banners/summary so `bh.py ... --json --quiet | jq` is clean.
 - **Authenticated testing** — `-H 'Name: value'` (repeatable), `-b 'cookie=value'` and
@@ -89,7 +90,10 @@ What it does differently:
   disclosure (`Server`, `X-Powered-By`, …), and cookie `Secure`/`HttpOnly`/`SameSite`/prefix
   issues (`__Host-`/`__Secure-`). Cookies with sensitive-sounding names are bumped to medium;
   **cookie values are never stored** — only name and attributes. Duplicate CSP headers are all
-  evaluated (a weakness is only flagged when every policy allows it).
+  evaluated (a weakness is only flagged when every policy allows it). Cache responses are
+  analyzed too: `Cache-Control`/`Age`/`X-Cache`/`CF-Cache-Status`/`Vary` are parsed into a
+  `cache` block, and a shared-cache hit on a sensitive path (`/account`, `/api/`, `/order`…)
+  with `Set-Cookie` becomes a high `cache-auth-shared` finding.
 - **Redirect chain & open-redirect audit** — `bh.py redirects` traces each candidate URL
   hop-by-hop with **no auto-follow** (`-u URL` or `-d domain`, read-only GET): every
   301/302/303/307/308 `Location` is resolved and recorded, chains stop at loops, `--max-hops`
@@ -192,14 +196,14 @@ python bh.py recon -d target.com
 | `secrets` | Fetch JS bundles (from `urls.json`, live HTML discovery, or archive fallback) → 26 secret patterns + internal endpoint extraction |
 | `jwt`     | Offline JWT audit (reads `secrets.json`, `--token`, `--file`; no requests): decode claims, `alg=none`/unsigned, weak HMAC secret crack, risky headers/claims, `jwt.json` + report |
 | `sourcemaps` | Source map exposure audit: `SourceMap`/`X-SourceMap` headers, `sourceMappingURL` directives, inline `data:` maps, guessed `<js>.map`; parses v3 maps + scans embedded `sourcesContent` for secrets |
-| `headers` | HTTP security header + cookie audit (read-only GET): CSP `unsafe-inline`/`unsafe-eval`/wildcard/report-only, HSTS, XFO/XCTO/Referrer-Policy/Permissions-Policy, server banner disclosure, cookie `Secure`/`HttpOnly`/`SameSite`/prefix flags (cookie values never stored) |
+| `headers` | HTTP security header + cookie + cache audit (read-only GET): CSP `unsafe-inline`/`unsafe-eval`/wildcard/report-only, HSTS, XFO/XCTO/Referrer-Policy/Permissions-Policy, server banner disclosure, cookie `Secure`/`HttpOnly`/`SameSite`/prefix flags (cookie values never stored), cache-policy analysis (`cache-auth-shared`, `cache-hit-sensitive`, `cache-no-store-missing`, `cache-shared-private`) |
 | `redirects` | Redirect chain audit (hop-by-hop, no auto-follow, never follows off-scope hosts) + open-redirect query-parameter probes (`--no-probe` to skip): downgrade, non-HTTP `Location`, loop, long/truncated chain, meta-refresh, external JS redirect, open param |
 | `exposure` | Sensitive public file & surface audit (content-validated vs soft-404): `.env` (critical when secret keys present), `.git`/`.svn`, `package.json`/`composer.json`, `phpinfo()`, Spring Actuator (`/actuator/env` high), `server-status`, Prometheus `/metrics`, Go pprof, backup `.sql`/`.zip`/`.bak` |
 | `wellknown` | Well-known & config file audit: robots.txt sensitive `Disallow` paths, sitemap http/off-host `<loc>`, security.txt expiry/contact, change-password endpoint, `assetlinks.json`/AASA app-link statements, `manifest.json`, host-meta |
 | `dns`     | DNS record audit over DoH (no raw-DNS dependency): apex A/AAAA/NS/MX/TXT/CNAME/SOA/CAA/DS + `_dmarc`/`_mta-sts`/`_smtp._tls` policy TXTs + common DKIM selectors + wildcard probe → SPF/DMARC/DKIM/CAA/MTA-STS/TLS-RPT findings, dangling NS/MX targets, single-NS; transport failures never fabricate "record missing" |
 | `oidc`    | OIDC discovery audit: `/.well-known/openid-configuration` on origin/path-segment issuer candidates → endpoint inventory + issuer match, plain-http endpoints, missing PKCE, implicit/hybrid grants, open dynamic registration + JWKS hygiene (empty/symmetric/alg=none/weak RSA/no kid/unreachable) |
 | `dirs`    | Directory brute force with soft-404 detection, WAF/challenge filtering, redirect reporting, adaptive retry, `--delay` throttling and `--preset` wordlists (`backup,config,cms,api,dev`) + `--ext` presets (`backup,web,src`) |
-| `fuzz`    | Parameter fuzzer: raw XSS reflection, SQL error strings, open redirect, path traversal + `Host` / `X-Forwarded-Host` injection probes; opt-in `--post-json` / `--post-form` body fuzzing |
+| `fuzz`    | Parameter fuzzer: raw XSS reflection, SQL error strings, open redirect, path traversal + `Host` / `X-Forwarded-Host` injection probes + CRLF/header-injection and IDOR-mutation probes (`--no-crlf`/`--no-idor`) + `OPTIONS`/`TRACE` method probes (`--no-methods`); opt-in `--post-json` / `--post-form` body fuzzing |
 | `cors`    | CORS check: arbitrary-origin reflection, `null` origin, wildcard, credentialed preflight |
 | `takeover`| Subdomain takeover: DoH CNAME chain + provider fingerprint + dangling-DNS detection |
 | `graphql` | GraphQL endpoint discovery + `{__typename}` confirm + IDE/suggestions/batch/GET probes + introspection + safe root-query probes (no mutations) |
@@ -252,6 +256,9 @@ python bh.py fuzz -d target.com --max-urls 20 --max-params 10
 
 # 8b. Fuzz a single URL
 python bh.py fuzz -u "https://target.com/search?q=1&redirect=/home"
+
+# 8c. Skip the newer probe groups (CRLF / IDOR mutation / OPTIONS+TRACE)
+python bh.py fuzz -d target.com --no-crlf --no-idor --no-methods
 
 # 9. CORS check on an API endpoint
 python bh.py cors -u https://target.com/api/profile
@@ -714,6 +721,19 @@ cookie attributes. It never sends POST/DELETE or any state-changing request.
   enforce every CSP header, `unsafe-inline`/`unsafe-eval` are only flagged when **every**
   policy allows them; a nonce, hash or `'strict-dynamic'` neutralizes `'unsafe-inline'` for
   that policy. `frame-ancestors` with a restrictive value suppresses the XFO finding.
+- **Cache analysis** — `Cache-Control` directives, `Age`, `X-Cache`, `CF-Cache-Status` and
+  `Vary` are parsed into a `cache` block on every record (`directives`, `age`, `hit`,
+  `sensitive_path`, `cookies_set`). A URL path is sensitive when it contains `/account`,
+  `/profile`, `/dashboard`, `/checkout`, `/cart`, `/order`, `/admin`, `/settings`, `/billing`,
+  `/invoice`, `/wallet`, `/session`, `/api/`, `/me` or `/user`. Findings (all evidence-gated —
+  a normal response stays silent):
+  - `cache-auth-shared` (**high**) — sensitive path served from a shared cache (`Age > 0` or
+    a `HIT` in `X-Cache`/`CF-Cache-Status`/`X-Cache-Hits`) **and** the response sets cookies;
+  - `cache-hit-sensitive` (**medium**) — same cache hit on a sensitive path without cookies;
+  - `cache-no-store-missing` (**low**) — `Set-Cookie` on a sensitive path with a cacheable
+    status and no `no-store`/`private` directive;
+  - `cache-shared-private` (**medium**) — `cache-control: public` together with `Set-Cookie`
+    on a non-sensitive path.
 - **Cookie analysis** — parsed into attributes only: `name`, `secure`, `httponly`,
   `samesite`, `path`, `domain`, `max_age`, `expires`, `session`, `sensitive`, `prefix`.
   **The cookie value is discarded at parse time** and never written to JSON, report, NDJSON
@@ -745,8 +765,9 @@ cookie attributes. It never sends POST/DELETE or any state-changing request.
     or with `Path` other than `/`; `__Secure-` cookie without `Secure`.
 - **Output** — `headers.json` holds one record per audited URL: `url`, `final_url`, `status`,
   `scheme`, `headers` (bounded subset of stored response headers: CSP, CSP-Report-Only, HSTS,
-  XFO, XCTO, Referrer-Policy, Permissions-Policy, COOP/COEP/CORP), `missing`, `csp`, `hsts`,
-  `info_headers`, `cookies`, `findings_truncated`, `findings`. Re-runs into the same `-o` merge
+  XFO, XCTO, Referrer-Policy, Permissions-Policy, COOP/COEP/CORP, cache-control, age, x-cache,
+  cf-cache-status, vary), `missing`, `csp`, `hsts`, `info_headers`, `cookies`, `cache`,
+  `findings_truncated`, `findings`. Re-runs into the same `-o` merge
   by URL; records for URLs that were re-probed and no longer return a response are dropped.
   `report.md` gets an HTTP Header & Cookie Audit section (per-URL table, findings table,
   cookie attribute table without values) plus summary rows; NDJSON emits `event:
@@ -1302,7 +1323,7 @@ box at the end of every command.
 
 ```
   ────────────────────────────────────────────────────────────────
-  ◆ bh.py v1.16  · Bug Hunter Lite  · zero-dep recon
+  ◆ bh.py v1.17  · Bug Hunter Lite  · zero-dep recon
   ────────────────────────────────────────────────────────────────
 
   ╭────────────────────────────────────────────────────────────────╮
@@ -1340,7 +1361,7 @@ bh_out/<domain>/
 ├── urls.json      # all URLs (archive + live) + param/file/keyword triage + js_files
 ├── secrets.json   # secret hits per JS file
 ├── dirs.json      # directory brute results (status, size, redirect target)
-├── fuzz.json      # param-fuzz findings + host-header probes
+├── fuzz.json      # param-fuzz findings + host-header probes + CRLF/IDOR/method probes
 ├── cors.json      # per-URL CORS probes and findings
 ├── takeover.json  # per-host CNAME chain, provider, verdict, evidence
 ├── graphql.json   # per-endpoint GraphQL probe results + findings
@@ -1369,7 +1390,7 @@ to `-o DIR` (default `<source>/export/`).
 
 `report.md` contains: summary table, live hosts table, missing security headers, resolving-
 but-dead hosts, parameterized URLs, sensitive files, JS secrets/endpoints, directory brute
-results (with redirect targets), parameter fuzzing, host-header injection, CORS
+results (with redirect targets), parameter fuzzing, host-header/CRLF/IDOR/method probes, CORS
 misconfiguration, takeover candidates, GraphQL endpoints/findings, OpenAPI/Swagger specs
 (sensitive operations + declared auth), offline JWT analysis (token metadata, claims keys,
 findings), source map exposure (map table, findings, sample source paths), HTTP header & cookie
@@ -1430,6 +1451,18 @@ candidates.
   and looks for `root:x:0:0:`.
 - Host header probes: sends `Host: bh<hex>.example.com` and the same via `X-Forwarded-Host`
   without following redirects; reports reflection in `Location` or body.
+- CRLF/header-injection probe (`--no-crlf` to skip): sends `x%0d%0aX-Bh-Crlf: <hex>` per
+  param; a decoded split that lands in a response header shows up as its own parsed header
+  and becomes a high `crlf-injection`.
+- IDOR mutation probe (`--no-idor` to skip): for ID-like param names (`id`, `uid`, `order_id`,
+  `account`…, never `page`/`limit`/`sort`/`lang`) with numeric, 32-hex or UUID values, the
+  value is mutated (n→n+1 / random same-shape) and a 200 whose body changes — without an
+  error-page marker — becomes a medium `idor-suspect` (heuristic: confirm ownership with a
+  second authorized account).
+- HTTP method probes (`--no-methods` to skip): `OPTIONS` `Allow`/`Public` is parsed and
+  advertised state-changing verbs (`PUT`, `DELETE`, `PATCH`, `PROPFIND`…) become a low
+  `method-unsafe-allowed`; a `TRACE` request carrying `X-Bh-Trace: <hex>` that echoes the
+  header back is a medium `trace-xst` (cross-site tracing).
 - Requests are capped by `--max-urls` (default 10) and `--max-params` (default 8) and honor
   `--delay`.
 
@@ -1512,7 +1545,10 @@ parse time — the value is never kept. Findings: `header-csp-unsafe-inline` (me
 `header-hsts-short`, `header-xfo-missing`, `header-xcto-missing`,
 `cookie-samesite-missing`, `cookie-prefix-misconfig` (low), plus info-level report-only CSP,
 HSTS subdomain, Referrer-Policy, Permissions-Policy, SameSite=None and server-disclosure
-findings.
+findings. Cache policy is analyzed from `Cache-Control`/`Age`/`X-Cache`/`CF-Cache-Status`:
+`cache-auth-shared` (high, shared-cache hit + `Set-Cookie` on a sensitive path),
+`cache-hit-sensitive` (medium), `cache-no-store-missing` (low) and `cache-shared-private`
+(public + cookies) — all evidence-gated so ordinary responses stay silent.
 
 **Redirects** (`redirects`) — requests candidates without redirect-following and walks each
 chain hop-by-hop: only `301/302/303/307/308` with a `Location` header continue, targets are
@@ -1596,7 +1632,7 @@ dirs. No extra requests beyond the selected modules' normal behavior.
 
 **Export** (`export`) — collects the same normalized findings as `diff`/`history` from a local
 run directory (no network requests), deduplicates by key, clamps severities, sorts by severity
-and assigns `F-NNN` IDs. Each item gets a verification hint matched from its type (124 specific
+and assigns `F-NNN` IDs. Each item gets a verification hint matched from its type (132 specific
 patterns plus a generic fallback) and a fixed 5-step checklist. The HTML report is generated
 from escaped strings with inline CSS/JS only; the PDF is assembled directly (PDF 1.4 objects,
 Helvetica/Bold/Courier base-14 fonts, simple word wrapping using the standard AFM widths, xref
@@ -1732,7 +1768,7 @@ table and trailer); CSV cells are passed through formula-injection neutralizatio
 - [x] Sensitive file exposure + well-known/config file audit (`exposure`, `wellknown`) + `dirs --preset` — v1.14
 - [x] DNS record audit over DoH + OIDC discovery audit (`dns`, `oidc`) — v1.15
 - [x] Triage queue (`triage`) + `--scope`/`--exclude` + `--rps`/`--max-requests` rate caps — v1.16
-- [ ] Cache audit + HTTP methods probe (`OPTIONS`/`TRACE`) + IDOR checks + CRLF probe in `fuzz` — v1.17
+- [x] Cache audit + HTTP methods probe (`OPTIONS`/`TRACE`) + IDOR checks + CRLF probe in `fuzz` — v1.17
 - [ ] SARIF export + watch webhook + nuclei/httpx ingest + Python 3.13/3.14 CI + `--retries` — v1.18
 
 ## Legal
