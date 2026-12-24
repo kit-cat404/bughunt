@@ -15,9 +15,9 @@ passive subdomain enum → DNS resolve → live probe → tech fingerprint
       → redirect chain audit (hop-by-hop) + open-redirect param probes
       → sensitive file exposure audit (.env/.git/backups/actuator, content-validated)
       → well-known & config file audit (robots/sitemap/security.txt/app-link manifests)
-      → report → diff vs baseline → multi-run history → scheduled watch
-      → export (HTML/PDF report, checklist.md, findings.csv)
-      → triage queue (P1/P2/P3 prioritized work list)
+      → report → diff vs baseline → multi-run history → scheduled watch (+ webhook alerts)
+      → export (HTML/PDF/SARIF report, checklist.md, findings.csv)
+      → nuclei/httpx ingest → triage queue (P1/P2/P3 prioritized work list)
 ```
 
 ## Why another recon tool?
@@ -148,12 +148,22 @@ What it does differently:
 - **Continuous monitoring** — `bh.py watch -d target.com --root ./bh_runs` runs pipeline cycles
   into timestamped run dirs, diffs each cycle against the accumulated state, writes the history
   report automatically, and `--fail-on-new` exits 2 on new medium/high/critical findings. The
-  baseline-seeding cycle never fails. A scheduled GitHub Actions workflow is included.
+  baseline-seeding cycle never fails. A scheduled GitHub Actions workflow is included. With
+  `--webhook URL`, any cycle with new findings also POSTs a compact JSON alert (Discord webhook
+  URLs automatically get Discord's `content` format) — the alert bypasses the scope gate and
+  request budget, and custom target headers are never sent to the webhook host.
 - **Self-contained export** — `bh.py export --dir ./bh_out/target.com` turns any run directory
   into a print-ready `report.html` (inline CSS/JS: severity cards, search, interactive finding
   checklist, print styles), a native dependency-free `report.pdf`, `checklist.md`,
-  formula-safe `findings.csv` and `export.json`. Every finding gets an ID (`F-001`…), a manual
-  verification hint, and a 5-step checklist. No new requests to the target.
+  formula-safe `findings.csv`, SARIF 2.1.0 `report.sarif` and `export.json`. Every finding gets
+  an ID (`F-001`…), a manual verification hint, and a 5-step checklist. No new requests to the
+  target.
+- **nuclei/httpx ingest** — `bh.py ingest --dir ./bh_out/target.com --nuclei hits.jsonl
+  --httpx pro.json` imports external scanner output (offline): nuclei/httpx JSON(ND) lines are
+  parsed into the run dir's `nuclei.json`/`httpx.json`, merged by key with any existing rows,
+  and `report.md` is regenerated with `## Imported Nuclei Findings` / `## Imported httpx Probes`
+  sections — imported hits then flow into `diff`, `history`, `watch`, `export` and `triage`
+  like native findings.
 - **Triage queue** — `bh.py triage --dir ./bh_out/target.com` turns any run into a prioritized
   P1/P2/P3 work queue (fully offline): deterministic score = severity weight (crit 100 / high 80 /
   med 50 / low 20 / info 5) + exploitability boost (env/.git/takeover +20, secrets/JWT +15,
@@ -164,7 +174,8 @@ What it does differently:
   line, `#` comments), `--exclude REGEX`, `--rps N` global pacing and `--max-requests N` request
   budget on every command. OSINT sources and DoH bypass the scope gate (they never talk to the
   target) but still count against the budget; HTTP 429/503 responses honor `Retry-After`
-  (capped at 60s).
+  (capped at 60s), and `--retries N` retries transient transport failures (reset, timeout,
+  refused, DNS) per request with capped exponential backoff.
 - **Cumulative report** — run `recon`, then `urls`, then `dirs` into the same output dir and
   every section lands in one `report.md`.
 - **Readable terminal UI** — colored header, boxed section banners, TTY-only progress bar and
@@ -211,8 +222,9 @@ python bh.py recon -d target.com
 | `params`  | Hidden query-parameter discovery: baseline ×2 vs random-param controls, builtin/`-w` names, raw-XSS follow-up, `--probe` full probes on accepted params |
 | `diff`    | Retest mode: compare two output dirs, list new/resolved findings, write `diff.md` + `diff.json`; `--fail-on-new` exits 2 |
 | `history` | Multi-run timeline from run dirs (`--runs` or `--root`): new/resolved per run, open findings with first-seen/age, `history.md` + `history.json` |
-| `watch`   | Monitor cycles into `ROOT/run-<timestamp>`: full/selected modules per cycle, diff vs accumulated state, auto history, `--fail-on-new` exits 2 |
-| `export`  | Export a run dir to self-contained `report.html`, native `report.pdf`, `checklist.md`, formula-safe `findings.csv`, `export.json` (filters, hints, finding IDs) |
+| `watch`   | Monitor cycles into `ROOT/run-<timestamp>`: full/selected modules per cycle, diff vs accumulated state, auto history, `--fail-on-new` exits 2, `--webhook URL` posts a JSON/Discord alert when a cycle has new findings |
+| `export`  | Export a run dir to self-contained `report.html`, native `report.pdf`, `checklist.md`, formula-safe `findings.csv`, SARIF 2.1.0 `report.sarif`, `export.json` (filters, hints, finding IDs) |
+| `ingest`  | Import `nuclei -json`/`-jsonl` and `httpx -json` output into a run dir (offline): parse → merge by key → `nuclei.json`/`httpx.json` + regenerated `report.md`, so imported hits land in `diff`/`history`/`watch`/`export`/`triage` |
 | `triage`  | Offline P1/P2/P3 prioritized work queue from a previous run: severity + exploitability scoring, `triage.json` (`T-NNN` ids) + `triage.md` checkbox sections; `--min-severity`, `--only`, `--top` |
 | `config`  | Show resolved config/profile (secrets redacted), print path, or write an example `--init` |
 | `all`     | `recon` + `urls` + `secrets` + offline `jwt` in one pass; add `--active` to chain `takeover` + `cors` + `fuzz` + `graphql` + `api` + `sourcemaps` + `headers` + `redirects` + `exposure` + `wellknown` + `dns` + `oidc` |
@@ -375,18 +387,26 @@ python bh.py watch -d target.com --root ./bh_runs --modules takeover,cors,fuzz,g
 python bh.py watch -d target.com --root ./bh_runs --iterations 6 --interval 3600
 python bh.py watch -u https://target.com/api/me --root ./bh_runs --modules params,fuzz,cors,graphql,api,exposure,wellknown,dns,oidc
 python bh.py watch -d target.com --root ./bh_runs --fail-on-new   # exit 2 on new med/high
+python bh.py watch -d target.com --root ./bh_runs --webhook https://discord.com/api/webhooks/123/abc
 
-# 13g. Export a run dir to HTML/PDF/checklist/CSV
+# 13g. Export a run dir to HTML/PDF/checklist/CSV/SARIF
 python bh.py export --dir ./bh_out/target.com
 python bh.py export -d target.com --min-severity medium --format html,pdf
+python bh.py export --dir ./bh_out/target.com --format sarif          # SARIF 2.1.0 for code scanning
 python bh.py export --dir ./bh_runs/run-20261220-060000 --only fuzz,cors,graphql,api --title "Retest report"
 python bh.py export --dir ./bh_out/target.com --format csv --json --quiet | jq -c 'select(.event=="export_summary")'
+
+# 13h. Import nuclei/httpx output into a run dir (offline)
+python bh.py ingest --dir ./bh_out/target.com --nuclei hits.jsonl
+python bh.py ingest -d target.com --nuclei hits.json --httpx pro.json
+python bh.py ingest --dir ./bh_out/target.com --nuclei hits.jsonl --json --quiet | jq -c 'select(.event=="ingest_summary")'
 
 # 14. Through Burp / mitmproxy
 python bh.py recon -d target.com --proxy http://127.0.0.1:8080
 
 # 15. Tuning
 python bh.py recon -d target.com --threads 40 --timeout 8
+python bh.py recon -d target.com --retries 2     # retry transport failures (reset/timeout/DNS) twice
 
 # 16. Color control
 python bh.py recon -d target.com --color always   # force ANSI even when piped
@@ -1125,6 +1145,12 @@ python bh.py watch -u https://target.com/api/me --root ./bh_runs --modules param
 
 # CI / cron: exit 2 when a new medium/high/critical finding appears
 python bh.py watch -d target.com --root ./bh_runs --fail-on-new --color never
+
+# alert on new findings: generic JSON webhook (Slack/Teams-compatible endpoints, ntfy, …)
+python bh.py watch -d target.com --root ./bh_runs --webhook https://hooks.example/notify
+
+# Discord webhook gets Discord's content format automatically
+python bh.py watch -d target.com --root ./bh_runs --webhook https://discord.com/api/webhooks/123/abc
 ```
 
 `watch` is the automation layer on top of `diff` + `history`:
@@ -1156,6 +1182,13 @@ python bh.py watch -d target.com --root ./bh_runs --fail-on-new --color never
   never fails on its first run.
 - **Regression stop** — with `--fail-on-new`, the loop stops at the first cycle that finds new
   medium/high/critical findings and exits **2** (CI-friendly). Info/low additions don't fail.
+- **Webhook alerts** — `--webhook URL` POSTs a JSON payload on every cycle **with new findings**
+  (`new`, `new_high_medium`, `resolved`, `open`, run dir, plus up to 25 findings capped at 300
+  chars each). Discord webhook URLs (detected by host/path) are rewritten to Discord's
+  `{"content": ...}` format with up to 10 findings. The POST deliberately bypasses `--scope`
+  and the `--max-requests` budget (alerts must survive budget exhaustion), sends only
+  `Content-Type`/`User-Agent` — never your custom target headers — and failures are logged
+  without ever raising.
 - **History** — after the loop, `ROOT/history/history.md` + `history.json` are written from all run
   dirs (`--no-history` skips this). The `history` command can read the same root later.
 - **NDJSON** — `--json` streams module findings, per-cycle `diff` events, `watch_cycle`, and the
@@ -1224,8 +1257,13 @@ python bh.py export --dir ./bh_out/target.com --format csv --json --quiet | jq -
     injection.
   - `export.json` — always written: generated timestamp, tool version, target, source dir,
     summary (by severity/module, checklist item count), checklist labels and full finding items.
-- **Formats** — `--format html,pdf,md,csv` (default all four); `export.json` is always emitted.
-  Unknown format names are ignored with a warning.
+  - `report.sarif` — SARIF 2.1.0 log (when `sarif` is selected): one rule per finding type
+    (short/full description = module/severity + the verification hint), one result per finding
+    with level mapping (critical/high → `error`, medium → `warning`, low/info → `note`),
+    `partialFingerprints.bhFindingId` for stable dedup across runs, URL locations and severity/
+    module/type properties — importable in GitHub code scanning, GitLab, VS Code SARIF viewers.
+- **Formats** — `--format html,pdf,md,csv,sarif` (default `html,pdf,md,csv`); `export.json` is
+  always emitted. Unknown format names are ignored with a warning.
 - **NDJSON** — `--json` emits one `export_finding` per item plus one `export_summary` on stdout
   (logs on stderr). `--quiet`, `--color`, `--config`/`--profile` behave like other commands.
 - **No new target requests** — export only reads local run JSON files.
@@ -1292,6 +1330,10 @@ Global flags available on every command:
   governor (default `0` = unlimited).
 - **`--max-requests N`** — total request budget for the run; once spent, further target requests
   are skipped (logged once). Useful for staying inside a program's rate-limit rules.
+- **`--retries N`** — extra attempts for transient **transport** failures only (connection
+  reset, timeout, refused, DNS error) per request; default `0` (no retries). Backoff between
+  attempts is `min(0.5 × 2^attempt, 4.0)` seconds. HTTP-level responses are never retried
+  here — 429/503 are handled by the Retry-After rule below.
 - **Retry-After** — HTTP 429/503 responses automatically honor the `Retry-After` header
   (delta-seconds or HTTP-date), capped at 60 seconds, in both `http()` and the header-audit
   request path.
@@ -1323,7 +1365,7 @@ box at the end of every command.
 
 ```
   ────────────────────────────────────────────────────────────────
-  ◆ bh.py v1.17  · Bug Hunter Lite  · zero-dep recon
+  ◆ bh.py v1.18  · Bug Hunter Lite  · zero-dep recon
   ────────────────────────────────────────────────────────────────
 
   ╭────────────────────────────────────────────────────────────────╮
@@ -1376,6 +1418,8 @@ bh_out/<domain>/
 ├── wellknown.json # per-origin well-known/config file inventory + analysis findings
 ├── dns.json       # DNS record audit over DoH: records, policy TXTs, dangling NS/MX, findings
 ├── oidc.json      # OIDC discovery candidates: endpoints, features, JWKS summary, findings
+├── nuclei.json    # imported nuclei hits: template id, severity, matched URL, findings (written by `ingest`)
+├── httpx.json     # imported httpx probe rows: tech/headers/status + findings (written by `ingest`)
 ├── triage.json    # triage queue: T-NNN ids, priority/score, summary (written by `triage`)
 ├── triage.md      # triage queue as P1/P2/P3 markdown checkboxes (written by `triage`)
 └── report.md      # cumulative report
@@ -1385,8 +1429,10 @@ bh_out/<domain>/
 `history` writes `history.md` and `history.json` to `-o DIR` (default `bh_out/history/`).
 `watch` writes each cycle to `ROOT/run-<timestamp>/` and the trend report to
 `ROOT/history/history.md` + `history.json`.
-`export` writes `report.html`, `report.pdf`, `checklist.md`, `findings.csv` and `export.json`
-to `-o DIR` (default `<source>/export/`).
+`export` writes `report.html`, `report.pdf`, `checklist.md`, `findings.csv`, `export.json`
+and (with `--format sarif`) `report.sarif` to `-o DIR` (default `<source>/export/`).
+`ingest` merges nuclei/httpx files into `nuclei.json`/`httpx.json` in the run dir and
+regenerates `report.md`.
 
 `report.md` contains: summary table, live hosts table, missing security headers, resolving-
 but-dead hosts, parameterized URLs, sensitive files, JS secrets/endpoints, directory brute
@@ -1399,7 +1445,9 @@ audit (per-URL table, findings, cookie attributes without values), redirect chai
 (per-origin hits with severity/evidence), well-known files & configuration (inventory +
 analysis findings), DNS record audit (records, policy checks, dangling targets), OIDC
 discovery audit (candidates, endpoints, JWKS hygiene), hidden parameter
-discovery (accepted params + follow-up findings), and a next-steps checklist.
+discovery (accepted params + follow-up findings), imported nuclei/httpx sections
+(`## Imported Nuclei Findings` with template/severity/URL and `## Imported httpx Probes`
+with tech/status rows), and a next-steps checklist.
 
 ## How detection works
 
@@ -1632,11 +1680,24 @@ dirs. No extra requests beyond the selected modules' normal behavior.
 
 **Export** (`export`) — collects the same normalized findings as `diff`/`history` from a local
 run directory (no network requests), deduplicates by key, clamps severities, sorts by severity
-and assigns `F-NNN` IDs. Each item gets a verification hint matched from its type (132 specific
+and assigns `F-NNN` IDs. Each item gets a verification hint matched from its type (134 specific
 patterns plus a generic fallback) and a fixed 5-step checklist. The HTML report is generated
 from escaped strings with inline CSS/JS only; the PDF is assembled directly (PDF 1.4 objects,
 Helvetica/Bold/Courier base-14 fonts, simple word wrapping using the standard AFM widths, xref
-table and trailer); CSV cells are passed through formula-injection neutralization.
+table and trailer); CSV cells are passed through formula-injection neutralization. With
+`--format sarif` a `report.sarif` (SARIF 2.1.0) is written instead: one rule per finding type
+carrying the hint as `fullDescription`, one result per finding with level mapping
+(critical/high → `error`, medium → `warning`, low/info → `note`), URL `locations`, and
+`partialFingerprints.bhFindingId` so re-uploads dedup in GitHub code scanning.
+
+**Ingest** (`ingest`) — imports external scanner output into a run dir, fully offline. nuclei
+`-json`/`-jsonl` lines are parsed into rows with `findings[]` (template id, severity, matched
+at URL, matcher name) and httpx `-json` rows into tech/probe records; both merge **by key**
+into any existing `nuclei.json`/`httpx.json` (re-importing the same file is idempotent), then
+`report.md` is regenerated with summary rows plus `## Imported Nuclei Findings` /
+`## Imported httpx Probes` sections. Because the files live in the run dir, imported hits are
+picked up by `diff`/`history`/`watch`, get `F-NNN` IDs and hints (`nuclei-*`/`httpx-*` types)
+in `export`, and score in `triage` like any native finding.
 
 ## Notes and limits
 
@@ -1769,7 +1830,7 @@ table and trailer); CSV cells are passed through formula-injection neutralizatio
 - [x] DNS record audit over DoH + OIDC discovery audit (`dns`, `oidc`) — v1.15
 - [x] Triage queue (`triage`) + `--scope`/`--exclude` + `--rps`/`--max-requests` rate caps — v1.16
 - [x] Cache audit + HTTP methods probe (`OPTIONS`/`TRACE`) + IDOR checks + CRLF probe in `fuzz` — v1.17
-- [ ] SARIF export + watch webhook + nuclei/httpx ingest + Python 3.13/3.14 CI + `--retries` — v1.18
+- [x] SARIF export + watch webhook + nuclei/httpx ingest + Python 3.13/3.14 CI + `--retries` — v1.18
 
 ## Legal
 

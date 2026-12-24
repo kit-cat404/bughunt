@@ -29,7 +29,8 @@ Modules:
   triage   : offline P1/P2/P3 prioritized finding queue from a previous run (triage.json + triage.md)
   history  : multi-run trend/timeline of new/resolved findings + open findings first-seen
   watch    : monitor cycles into a run root, diff each cycle vs previous state, auto history
-  export   : export findings to self-contained HTML, native PDF, checklist.md and CSV
+  export   : export findings to self-contained HTML, native PDF, checklist.md, CSV and SARIF 2.1.0
+  ingest   : import nuclei/httpx JSON(ND) output into a run dir (offline normalize -> nuclei.json/httpx.json)
   diff     : retest mode — compare two output dirs, highlight new & resolved findings
   config   : show / init config file (defaults + profiles), secrets redacted
   all      : recon + urls + secrets in one shot -> report.md
@@ -39,6 +40,7 @@ Global controls (most commands):
   --exclude REGEX     skip target URLs matching REGEX (full-URL match)
   --rps N             max requests per second, global across threads
   --max-requests N    total request budget; further requests are skipped
+  --retries N         retry transport failures (reset/timeout/DNS) per request (default 0)
   (HTTP 429/503 responses honor the Retry-After header, capped at 60s)
 
 Usage:
@@ -67,7 +69,10 @@ Usage:
   python bh.py history  --root ./bh_runs
   python bh.py watch    -d example.com --root ./bh_runs --fail-on-new
   python bh.py export   --dir ./bh_out/example.com
+  python bh.py export   --dir ./bh_out/example.com --format html,sarif
+  python bh.py ingest   --dir ./bh_out/example.com --nuclei hits.jsonl --httpx hosts.json
   python bh.py triage   --dir ./bh_out/example.com --min-severity medium
+  python bh.py watch    -d example.com --root ./bh_runs --webhook https://hooks.example/notify
   python bh.py config   --init
   python bh.py takeover -d example.com --profile bugcrowd
   python bh.py all      -d example.com --json --quiet | jq
@@ -98,7 +103,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 
-VERSION = "1.17"
+VERSION = "1.18"
 MAXBODY = 3 * 1024 * 1024
 
 # Runtime output mode (set from CLI before any command runs).
@@ -183,6 +188,22 @@ class _RateGovernor(object):
 
 
 _rate = _RateGovernor()
+
+# Global transport-retry count (CLI-only --retries, configured in main()).
+RETRY_CFG = {"retries": 0}
+
+
+def retries_configured():
+    """Extra transport-failure attempts allowed by the global --retries flag."""
+    try:
+        return max(0, int(RETRY_CFG.get("retries") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _retry_backoff(attempt):
+    """Seconds to sleep before retry #attempt+1 (0.5s, 1s, 2s, ... capped at 4s)."""
+    return min(0.5 * (2 ** attempt), 4.0)
 
 
 def parse_header_arg(raw):
@@ -405,13 +426,36 @@ def http(url, method="GET", timeout=15, headers=None, data=None, maxbody=MAXBODY
     passive=True marks OSINT/DoH requests: they bypass the --scope/--exclude gate
     (they talk to third-party providers, never the target). All requests count
     against --rps spacing and the --max-requests budget.
+
+    With --retries N, transport failures (connection reset, timeout, refused/DNS
+    errors) are retried up to N extra times with capped exponential backoff.
+    Scope-blocked and budget-exhausted requests are never retried, and HTTP
+    responses (any status, incl. 429/503 which already honor Retry-After) are
+    final.
     """
+    attempts = 1 + retries_configured()
+    last_body = ""
+    for attempt in range(attempts):
+        st, hdrs, body, retryable = _http_attempt(
+            url, method=method, timeout=timeout, headers=headers, data=data,
+            maxbody=maxbody, follow_redirects=follow_redirects, passive=passive)
+        if st > 0 or not retryable:
+            return st, hdrs, body
+        last_body = body
+        if attempt < attempts - 1:
+            time.sleep(_retry_backoff(attempt))
+    return 0, {}, last_body
+
+
+def _http_attempt(url, method="GET", timeout=15, headers=None, data=None,
+                  maxbody=MAXBODY, follow_redirects=True, passive=False):
+    """One request attempt -> (status, headers_dict, body_text, retryable)."""
     slot = _rate.wait()
     if slot != "ok":
-        return 0, {}, "bh: request budget exhausted (--max-requests)"
+        return 0, {}, "bh: request budget exhausted (--max-requests)", False
     if URL_FILTER["enabled"] and not passive and not url_allowed(url):
         _log_scope_block()
-        return 0, {}, "bh: blocked by --scope/--exclude"
+        return 0, {}, "bh: blocked by --scope/--exclude", False
     opener = OPENER if follow_redirects else OPENER_NOREDIRECT
     req = urllib.request.Request(url, method=method, data=data)
     custom = _headers_apply(url)
@@ -431,7 +475,7 @@ def http(url, method="GET", timeout=15, headers=None, data=None, maxbody=MAXBODY
             raw = r.read(maxbody)
             hdrs = {k.lower(): v for k, v in r.headers.items()}
             _honor_retry_after(r.status, hdrs)
-            return r.status, hdrs, decode(raw)
+            return r.status, hdrs, decode(raw), False
     except urllib.error.HTTPError as e:
         try:
             raw = e.read(maxbody)
@@ -439,9 +483,9 @@ def http(url, method="GET", timeout=15, headers=None, data=None, maxbody=MAXBODY
             raw = b""
         hdrs = {k.lower(): v for k, v in (e.headers.items() if e.headers else [])}
         _honor_retry_after(e.code, hdrs)
-        return e.code, hdrs, decode(raw)
+        return e.code, hdrs, decode(raw), False
     except Exception as e:
-        return 0, {}, "%s: %s" % (type(e).__name__, e)
+        return 0, {}, "%s: %s" % (type(e).__name__, e), True
 
 
 def decode(raw):
@@ -1596,6 +1640,16 @@ def load_previous(outdir):
             d["oidc"] = json.load(f)
     except Exception:
         pass
+    try:
+        with open(os.path.join(outdir, "nuclei.json"), encoding="utf-8") as f:
+            d["nuclei"] = json.load(f)
+    except Exception:
+        pass
+    try:
+        with open(os.path.join(outdir, "httpx.json"), encoding="utf-8") as f:
+            d["httpx"] = json.load(f)
+    except Exception:
+        pass
     return d
 
 
@@ -1656,6 +1710,10 @@ def write_report(outdir, domain, data):
                                           if isinstance(r, dict)))
     a("| OIDC docs found | %d |" % len([r for r in (data.get("oidc") or [])
                                         if isinstance(r, dict) and r.get("found")]))
+    a("| Imported Nuclei findings | %d |" % sum(len(r.get("findings") or []) for r in (data.get("nuclei") or [])
+                                               if isinstance(r, dict)))
+    a("| Imported httpx probes | %d |" % len([r for r in (data.get("httpx") or [])
+                                             if isinstance(r, dict)]))
     a("")
 
     if live:
@@ -2164,6 +2222,58 @@ def write_report(outdir, domain, data):
                 a("| %s | %s | `%s` | %s |" % (
                     f.get("severity", "-"), f.get("type", "-"),
                     str(iu).replace("|", "\\|").replace("`", "'"),
+                    (f.get("evidence") or "-").replace("|", "\\|")[:160]))
+            a("")
+
+    nucl_rows = [r for r in (data.get("nuclei") or []) if isinstance(r, dict)]
+    nucl_findings = [(r.get("host") or r.get("url") or "?", f) for r in nucl_rows
+                     for f in (r.get("findings") or []) if isinstance(f, dict)]
+    if nucl_rows:
+        a("## Imported Nuclei Findings")
+        a("")
+        a("| Template | Name | Severity | URL | Matcher |")
+        a("|---|---|---|---|---|")
+        for r in nucl_rows:
+            a("| `%s` | %s | %s | %s | %s |" % (
+                str(r.get("template_id") or "-").replace("|", "\\|").replace("`", "'"),
+                str(r.get("name") or "-").replace("|", "\\|")[:80],
+                str(r.get("severity") or "-"),
+                str(r.get("url") or "-").replace("|", "\\|"),
+                str(r.get("matcher") or "-").replace("|", "\\|")[:60]))
+        a("")
+        if nucl_findings:
+            a("| Severity | Type | URL | Evidence |")
+            a("|---|---|---|---|")
+            for src, f in nucl_findings:
+                a("| %s | %s | %s | %s |" % (
+                    f.get("severity", "-"), f.get("type", "-"),
+                    str(f.get("url") or src).replace("|", "\\|"),
+                    (f.get("evidence") or "-").replace("|", "\\|")[:160]))
+            a("")
+
+    hx_rows = [r for r in (data.get("httpx") or []) if isinstance(r, dict)]
+    hx_findings = [(r.get("url") or "?", f) for r in hx_rows
+                   for f in (r.get("findings") or []) if isinstance(f, dict)]
+    if hx_rows:
+        a("## Imported httpx Probes")
+        a("")
+        a("| URL | Status | Title | Tech | Server |")
+        a("|---|---|---|---|---|")
+        for r in hx_rows:
+            a("| %s | %s | %s | %s | %s |" % (
+                str(r.get("url") or "-").replace("|", "\\|"),
+                r.get("status", "-"),
+                str(r.get("title") or "-").replace("|", "\\|")[:60],
+                str(", ".join(r.get("tech") or []) or "-").replace("|", "\\|")[:80],
+                str(r.get("server") or "-").replace("|", "\\|")[:60]))
+        a("")
+        if hx_findings:
+            a("| Severity | Type | URL | Evidence |")
+            a("|---|---|---|---|")
+            for src, f in hx_findings:
+                a("| %s | %s | %s | %s |" % (
+                    f.get("severity", "-"), f.get("type", "-"),
+                    str(f.get("url") or src).replace("|", "\\|"),
                     (f.get("evidence") or "-").replace("|", "\\|")[:160]))
             a("")
 
@@ -5133,14 +5243,30 @@ def _headers_get(url, timeout=12, maxbody=32 * 1024):
     (http() keeps only the last duplicate). Never raises for HTTP errors.
 
     Shares the global request governor (budget/rps) and the --scope/--exclude gate,
-    and honors Retry-After on 429/503 — same rules as http().
+    honors Retry-After on 429/503, and retries transport failures up to --retries N
+    times — same rules as http().
     """
+    attempts = 1 + retries_configured()
+    last = (0, {}, [], url, "")
+    for attempt in range(attempts):
+        st, hdrs, set_cookies, final_url, body, retryable = _headers_get_attempt(
+            url, timeout=timeout, maxbody=maxbody)
+        if st > 0 or not retryable:
+            return st, hdrs, set_cookies, final_url, body
+        last = (0, {}, [], final_url, body)
+        if attempt < attempts - 1:
+            time.sleep(_retry_backoff(attempt))
+    return last
+
+
+def _headers_get_attempt(url, timeout=12, maxbody=32 * 1024):
+    """One GET attempt -> (status, hdrs, set_cookies, final_url, body, retryable)."""
     slot = _rate.wait()
     if slot != "ok":
-        return 0, {}, [], url, "bh: request budget exhausted (--max-requests)"
+        return 0, {}, [], url, "bh: request budget exhausted (--max-requests)", False
     if URL_FILTER["enabled"] and not url_allowed(url):
         _log_scope_block()
-        return 0, {}, [], url, "bh: blocked by --scope/--exclude"
+        return 0, {}, [], url, "bh: blocked by --scope/--exclude", False
     req = urllib.request.Request(url, method="GET")
     custom = _headers_apply(url)
     ua = CUSTOM_UA if (custom and CUSTOM_UA) else random.choice(UA_POOL)
@@ -5167,7 +5293,7 @@ def _headers_get(url, timeout=12, maxbody=32 * 1024):
         hdr_obj = e.headers
         final_url = getattr(e, "url", None) or url
     except Exception:
-        return 0, {}, [], url, ""
+        return 0, {}, [], url, "", True
     hdrs, set_cookies = {}, []
     for k, v in (hdr_obj.items() if hdr_obj else []):
         lk = str(k).lower()
@@ -5179,7 +5305,7 @@ def _headers_get(url, timeout=12, maxbody=32 * 1024):
         else:
             hdrs[lk] = v
     _honor_retry_after(status, hdrs)
-    return status, hdrs, set_cookies, final_url, decode(raw)
+    return status, hdrs, set_cookies, final_url, decode(raw), False
 
 
 def _headers_cache_analysis(url, hdrs, status, set_cookies):
@@ -8950,6 +9076,40 @@ def collect_outdir_findings(outdir):
                             "oidc", f["type"], f.get("severity", "info"),
                             iu, f.get("evidence", ""),
                             key_extra=f.get("ref") or ""))
+
+    # nuclei: imported scanner hits (offline ingest, see cmd_ingest)
+    p = os.path.join(outdir, "nuclei.json")
+    if os.path.exists(p):
+        obj = _read_json_file(p)
+        present.add("nuclei")
+        if isinstance(obj, list):
+            for row in obj:
+                if not isinstance(row, dict):
+                    continue
+                u = row.get("url") or ""
+                for f in (row.get("findings") or []):
+                    if isinstance(f, dict) and f.get("type"):
+                        records.append(_norm_record(
+                            "nuclei", f["type"], f.get("severity", "info"),
+                            f.get("url") or u, f.get("evidence", ""),
+                            key_extra=f.get("ref") or ""))
+
+    # httpx: imported probe results (offline ingest, see cmd_ingest)
+    p = os.path.join(outdir, "httpx.json")
+    if os.path.exists(p):
+        obj = _read_json_file(p)
+        present.add("httpx")
+        if isinstance(obj, list):
+            for row in obj:
+                if not isinstance(row, dict):
+                    continue
+                u = row.get("url") or ""
+                for f in (row.get("findings") or []):
+                    if isinstance(f, dict) and f.get("type"):
+                        records.append(_norm_record(
+                            "httpx", f["type"], f.get("severity", "info"),
+                            f.get("url") or u, f.get("evidence", ""),
+                            key_extra=f.get("ref") or ""))
     return records, present
 
 
@@ -9117,7 +9277,7 @@ RUN_MODULE_FILES = ("hosts.json", "secrets.json", "dirs.json", "fuzz.json",
                     "cors.json", "takeover.json", "graphql.json", "api.json",
                     "jwt.json", "sourcemaps.json", "headers.json", "redirects.json",
                     "params.json", "exposure.json", "wellknown.json", "dns.json",
-                    "oidc.json")
+                    "oidc.json", "nuclei.json", "httpx.json")
 
 
 def _natural_key(name):
@@ -9491,6 +9651,82 @@ def _watch_cycle_args(args, cycle_dir):
     return ns
 
 
+def _is_discord_webhook(url):
+    """True when the webhook URL is a Discord webhook (payload shape differs)."""
+    return "discord.com/api/webhooks" in str(url or "").lower()
+
+
+def _watch_webhook_payload(data, discord=False):
+    """Build the webhook JSON body from a watch-cycle summary dict (pure)."""
+    payload = {
+        "tool": str(data.get("tool") or "bh.py"),
+        "version": str(data.get("version") or VERSION),
+        "event": str(data.get("event") or "watch"),
+        "target": str(data.get("target") or "-"),
+        "cycle": data.get("cycle"),
+        "run": str(data.get("run") or "-"),
+        "generated": str(data.get("generated") or ""),
+        "new": int(data.get("new") or 0),
+        "new_high_medium": int(data.get("new_high_medium") or 0),
+        "resolved": int(data.get("resolved") or 0),
+        "open": int(data.get("open") or 0),
+        "findings": [],
+    }
+    for f in (data.get("findings") or [])[:25]:
+        if not isinstance(f, dict):
+            continue
+        payload["findings"].append({
+            "type": str(f.get("type") or "-"),
+            "severity": str(f.get("severity") or "info"),
+            "url": str(f.get("url") or "")[:300],
+            "param": f.get("param"),
+            "module": str(f.get("module") or ""),
+            "evidence": str(f.get("evidence") or "")[:300],
+        })
+    if discord:
+        lines = ["**bh.py watch** — %s (cycle %s)" % (payload["target"], payload["cycle"]),
+                 "new: %d (med/high %d) | resolved: %d | open: %d" % (
+                     payload["new"], payload["new_high_medium"],
+                     payload["resolved"], payload["open"])]
+        for f in payload["findings"][:10]:
+            lines.append("- [%s] %s — %s" % (f["severity"], f["type"], f["url"]))
+        payload = {"content": "\n".join(lines)[:2000]}
+    return payload
+
+
+def _webhook_post(url, payload, timeout=10):
+    """POST JSON to a webhook. Deliberately bypasses the scope gate, request
+    budget, and custom target headers so auth headers never leak to the
+    webhook host and alerts survive budget exhaustion. Returns HTTP status."""
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=body, method="POST")
+    req.add_header("Content-Type", "application/json")
+    req.add_header("User-Agent", "bh.py/%s" % VERSION)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return getattr(r, "status", None) or r.getcode()
+    except urllib.error.HTTPError as e:
+        return e.code
+
+
+def _watch_notify(webhook_url, data):
+    """Best-effort watch alert: never raises, never gated by scope/budget."""
+    if not webhook_url:
+        return False
+    try:
+        discord = _is_discord_webhook(webhook_url)
+        payload = _watch_webhook_payload(data, discord=discord)
+        status = int(_webhook_post(webhook_url, payload) or 0)
+        if 200 <= status < 300:
+            log("  [*] webhook notified (%s, cycle %s)"
+                % ("discord" if discord else "generic", data.get("cycle")))
+            return True
+        log("  [!] webhook returned HTTP %s" % status)
+    except Exception as e:
+        log("  [!] webhook failed: %s" % e)
+    return False
+
+
 def cmd_watch(args):
     url = getattr(args, "url", None)
     domain = norm_host(args.domain) if getattr(args, "domain", None) else None
@@ -9513,10 +9749,12 @@ def cmd_watch(args):
     if seed_dir and not os.path.isdir(seed_dir):
         log("  [!] seed dir not found: %s" % seed_dir)
     fail_on_new = bool(getattr(args, "fail_on_new", False))
+    webhook = getattr(args, "webhook", None)
 
     banner("WATCH: %s" % (url if url_mode else domain))
-    log("  [*] root: %s | modules: %s | iterations: %s | interval: %.1fs"
-        % (root, ",".join(mods), "infinite" if iterations == 0 else iterations, interval))
+    log("  [*] root: %s | modules: %s | iterations: %s | interval: %.1fs%s"
+        % (root, ",".join(mods), "infinite" if iterations == 0 else iterations, interval,
+           (" | webhook: yes" if webhook else "")))
 
     cmds = {"recon": cmd_recon, "urls": cmd_urls, "secrets": cmd_secrets, "jwt": cmd_jwt,
             "takeover": cmd_takeover, "cors": cmd_cors, "fuzz": cmd_fuzz,
@@ -9609,6 +9847,17 @@ def cmd_watch(args):
         log("  [*] cycle %d %s: new=%d (med/high %d) resolved=%d unchanged=%d open=%d"
             % (cyc, cycle_name, delta["new"], delta["new_high_medium"],
                delta["resolved"], delta["unchanged"], open_n))
+        if webhook and not baseline_seed and delta["new"] > 0:
+            _watch_notify(webhook, {
+                "tool": "bh.py", "version": VERSION, "event": "watch",
+                "target": url if url_mode else domain, "cycle": cyc,
+                "run": cycle_name,
+                "generated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "new": delta["new"], "new_high_medium": delta["new_high_medium"],
+                "resolved": delta["resolved"], "open": open_n,
+                "findings": [{k: r.get(k) for k in DIFF_FIELD_KEYS}
+                             for r in dd["new_findings"][:25]],
+            })
         total_new += delta["new"]
         total_nhm += delta["new_high_medium"]
         total_resolved += delta["resolved"]
@@ -10071,6 +10320,16 @@ FINDING_HINTS = (
      "OPTIONS advertises state-changing methods. Verify whether they actually work "
      "unauthenticated with a harmless read-only test (e.g. PUT that changes nothing "
      "destructive) before raising severity; advertised-only is low."),
+    (r"^nuclei-.*$",
+     "Imported from nuclei output. Reproduce the hit with the original template "
+     "(nuclei -t <template> -u <url>) against the in-scope target, confirm the matcher "
+     "is a true positive (not a generic banner/false positive), then triage severity "
+     "with the rest of the run before reporting."),
+    (r"^httpx-legacy-tech$",
+     "httpx fingerprinted a legacy/EOL technology version (e.g. PHP 5, Apache 2.2, "
+     "IIS 6/7, Tomcat 6/7). Confirm the banner is accurate (not a default/misleading "
+     "Server header), check the vendor's support status for that exact version, and "
+     "recommend an upgrade; severity stays low until a known exploitable CVE applies."),
 )
 
 EXPORT_FALLBACK_HINT = ("Reproduce manually (Burp Repeater/curl), capture request + response, "
@@ -10386,6 +10645,86 @@ def write_export_json(outdir, target, source_dir, items, summary, generated, tit
     })
 
 
+# ---- SARIF 2.1.0 export (GitHub code scanning / SARIF viewers)
+
+# SARIF result levels: critical/high break the build, medium/low warn, info notes.
+SARIF_LEVEL = {"critical": "error", "high": "error",
+               "medium": "warning", "low": "warning", "info": "note"}
+
+
+def write_export_sarif(outdir, target, items, summary, generated, title=None):
+    """Write report.sarif (SARIF 2.1.0) for the filtered export items."""
+    rules, rule_list = {}, []
+    results = []
+    for it in items:
+        ftype = str(it.get("type") or "unknown")
+        sev = str(it.get("severity") or "info")
+        level = SARIF_LEVEL.get(sev, "note")
+        if ftype not in rules:
+            rules[ftype] = len(rule_list)
+            rule_list.append({
+                "id": ftype,
+                "name": ftype,
+                "shortDescription": {"text": "%s (%s/%s)" % (
+                    ftype, it.get("module") or "-", sev)},
+                "fullDescription": {"text": str(
+                    it.get("hint") or EXPORT_FALLBACK_HINT)},
+                "defaultConfiguration": {"level": level},
+                "properties": {"severity": sev, "module": str(it.get("module") or "")},
+            })
+        url = str(it.get("url") or "").strip()
+        message = str(it.get("evidence") or ftype)
+        if it.get("param"):
+            message = "param %s: %s" % (it.get("param"), message)
+        result = {
+            "ruleId": ftype,
+            "ruleIndex": rules[ftype],
+            "level": level,
+            "message": {"text": message[:1500]},
+            "partialFingerprints": {"bhFindingId": str(it.get("id") or "")},
+            "properties": {
+                "id": str(it.get("id") or ""),
+                "severity": sev,
+                "module": str(it.get("module") or ""),
+                "type": ftype,
+                "param": it.get("param"),
+                "location": it.get("location"),
+            },
+        }
+        if url:
+            result["locations"] = [{
+                "physicalLocation": {"artifact": {"uri": url[:2048]}},
+            }]
+        results.append(result)
+    doc = {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {"driver": {
+                "name": "bh.py",
+                "version": VERSION,
+                "informationUri": "https://github.com/kit-cat404/bughunt",
+                "rules": rule_list,
+            }},
+            "automationDetails": {"id": "bh.py/%s" % target},
+            "results": results,
+            "properties": {
+                "target": target,
+                "title": title or ("Bug Hunter Report — %s" % target),
+                "generated": generated,
+                "source": "bh.py export --format sarif",
+                "summary": {"total": summary.get("total", len(results)),
+                            "by_severity": summary.get("by_severity", {})},
+            },
+        }],
+    }
+    path = os.path.join(outdir, "report.sarif")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(doc, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    return path
+
+
 # ---- minimal dependency-free PDF writer (PDF 1.4, base-14 fonts, wrapped text)
 
 PDF_PAGE_W = 595.0
@@ -10647,10 +10986,11 @@ def cmd_export(args):
     items, summary = data["items"], data["summary"]
     raw_formats = str(getattr(args, "format", None) or "html,pdf,md,csv")
     req = [f.strip().lower() for f in raw_formats.split(",") if f.strip()]
-    bad = [f for f in req if f not in ("html", "pdf", "md", "csv")]
+    bad = [f for f in req if f not in ("html", "pdf", "md", "csv", "sarif")]
     if bad:
-        log("  [!] unknown format(s) ignored: %s (allowed: html,pdf,md,csv)" % ", ".join(bad))
-    formats = [f for f in ("html", "pdf", "md", "csv") if f in req] or ["html"]
+        log("  [!] unknown format(s) ignored: %s (allowed: html,pdf,md,csv,sarif)"
+            % ", ".join(bad))
+    formats = [f for f in ("html", "pdf", "md", "csv", "sarif") if f in req] or ["html"]
     os.makedirs(outdir, exist_ok=True)
     generated = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     files = {}
@@ -10664,6 +11004,9 @@ def cmd_export(args):
                                              generated, title=title)
     if "csv" in formats:
         files["csv"] = write_export_csv(outdir, items)
+    if "sarif" in formats:
+        files["sarif"] = write_export_sarif(outdir, target, items, summary,
+                                            generated, title=title)
     files["json"] = write_export_json(outdir, target, source, items, summary,
                                       generated, title=title)
 
@@ -10693,6 +11036,293 @@ def cmd_export(args):
     ])
     return {"items": items, "summary": summary, "files": files, "outdir": outdir,
             "target": target, "formats": formats}
+
+
+# -------------------------------------------------------------------- ingest
+
+def _read_jsonl_or_json(path):
+    """Read a file holding a JSON array, a single JSON object, or JSONL."""
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        text = f.read().strip()
+    if not text:
+        return []
+    if text[0] in "[{":
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, list):
+                return [r for r in obj if isinstance(r, dict)]
+            if isinstance(obj, dict):
+                return [obj]
+        except Exception:
+            pass  # pretty-printed/fragmented: fall through to line parsing
+    rows = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line[0] not in "{[":
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(obj, dict):
+            rows.append(obj)
+    return rows
+
+
+def _clamp_sev(value):
+    """Normalize a severity string into the known set (unknown -> info)."""
+    sev = str(value or "info").lower().strip()
+    return sev if sev in SEV_ORDER else "info"
+
+
+def _nuclei_slug(text):
+    return re.sub(r"[^a-z0-9]+", "-", str(text or "").lower()).strip("-") or "hit"
+
+
+# Conservative EOL/legacy version fingerprints in httpx tech/server strings.
+HTTPX_LEGACY_TECH_RE = re.compile(
+    r"PHP[ /]?5(?:\.[0-9]+)+|"
+    r"Apache[ /]2\.2(?:\.[0-9]+)*|"
+    r"(?:Microsoft-)?IIS[ /](?:6|7)(?:\.[0-9]+)*|"
+    r"Tomcat[ /](?:6|7)(?:\.[0-9]+)*|"
+    r"OpenSSL[ /]1\.0\.2[a-z]?|"
+    r"(?:WordPress|WP)[ /]4(?:\.[0-9]+)*|"
+    r"Drupal[ /]7(?:\.[0-9]+)*",
+    re.I)
+
+
+def parse_nuclei_file(path):
+    """Parse nuclei -json/-jsonl output -> normalized run rows.
+
+    Each row: template_id, name, severity, url, host, matcher, curl, timestamp,
+    findings[] (type nuclei-<slug>, evidence-gated, dedupe on template+url+matcher).
+    """
+    rows, seen = [], set()
+    for hit in _read_jsonl_or_json(path):
+        info = hit.get("info") if isinstance(hit.get("info"), dict) else {}
+        tid = str(hit.get("template-id") or hit.get("template_id") or "").strip()
+        name = str(info.get("name") or hit.get("template_name") or tid or "nuclei hit")
+        url = str(hit.get("matched-at") or hit.get("matched_at") or hit.get("url")
+                  or hit.get("host") or "").strip()
+        matcher = str(hit.get("matcher-name") or hit.get("matcher_name")
+                      or hit.get("matcher") or "").strip()
+        severity = _clamp_sev(info.get("severity") or hit.get("severity"))
+        curl = str(hit.get("curl-command") or hit.get("curl") or "")
+        ts = str(hit.get("timestamp") or "")
+        try:
+            host = urllib.parse.urlparse(url).hostname or ""
+        except Exception:
+            host = ""
+        key = "|".join([tid, url, matcher])
+        if key in seen:
+            continue
+        seen.add(key)
+        extracted = hit.get("extracted-results") or hit.get("extracted_results") or []
+        if isinstance(extracted, str):
+            extracted = [extracted]
+        ev_bits = []
+        if matcher:
+            ev_bits.append("matcher: %s" % matcher)
+        if extracted:
+            ev_bits.append("extracted: %s" % "; ".join(
+                str(x)[:120] for x in extracted[:3]))
+        if not ev_bits:
+            ev_bits.append("matched: %s" % (url or "unknown"))
+        ftype = "nuclei-%s" % _nuclei_slug(tid or name)
+        rows.append({
+            "template_id": tid or "-",
+            "name": name,
+            "severity": severity,
+            "url": url,
+            "host": host,
+            "matcher": matcher,
+            "curl": curl[:500],
+            "timestamp": ts,
+            "findings": [{
+                "type": ftype,
+                "severity": severity,
+                "url": url,
+                "evidence": (name + " | " + " | ".join(ev_bits))[:300],
+                "location": "response",
+                "ref": matcher or tid,
+            }],
+        })
+    return rows
+
+
+def parse_httpx_file(path):
+    """Parse httpx -json output -> normalized probe rows.
+
+    Flags only conservative legacy/EOL tech versions (httpx-legacy-tech, low).
+    """
+    rows, seen = [], set()
+    for hit in _read_jsonl_or_json(path):
+        if not isinstance(hit, dict):
+            continue
+        url = str(hit.get("url") or "").strip()
+        if not url:
+            h = str(hit.get("host") or "").strip()
+            if h:
+                scheme = str(hit.get("scheme") or "https").strip() or "https"
+                port = hit.get("port")
+                port_s = str(port) if port else ""
+                if port_s and not ((scheme == "https" and port_s == "443")
+                                   or (scheme == "http" and port_s == "80")):
+                    url = "%s://%s:%s/" % (scheme, h, port_s)
+                else:
+                    url = "%s://%s/" % (scheme, h)
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        status = hit.get("status_code", hit.get("status", hit.get("http_code")))
+        try:
+            status = int(status)
+        except (TypeError, ValueError):
+            status = None
+        tech = hit.get("tech") or hit.get("technologies") or []
+        if isinstance(tech, str):
+            tech = [tech]
+        tech = [str(t) for t in tech][:20]
+        server = str(hit.get("server") or hit.get("webserver") or "")
+        title = str(hit.get("title") or "")
+        m = HTTPX_LEGACY_TECH_RE.search(" ".join(tech) + " " + server)
+        findings = []
+        if m:
+            findings.append({
+                "type": "httpx-legacy-tech",
+                "severity": "low",
+                "url": url,
+                "evidence": "legacy/EOL technology: %s" % m.group(0),
+                "location": "response",
+                "ref": m.group(0),
+            })
+        rows.append({
+            "url": url,
+            "status": status,
+            "title": title[:200],
+            "tech": tech,
+            "server": server[:200],
+            "host": str(hit.get("host") or ""),
+            "port": hit.get("port"),
+            "scheme": str(hit.get("scheme") or ""),
+            "content_length": hit.get("content_length"),
+            "findings": findings,
+        })
+    return rows
+
+
+def _ingest_row_key(mod, row):
+    """Stable merge key so re-ingesting the same hit updates instead of duplicating."""
+    if mod == "nuclei":
+        return "|".join([str(row.get("template_id") or ""), str(row.get("url") or ""),
+                         str(row.get("matcher") or "")])
+    return str(row.get("url") or "")
+
+
+def cmd_ingest(args):
+    """Import nuclei/httpx JSON(ND) output into a run dir (fully offline)."""
+    url = getattr(args, "url", None)
+    domain = norm_host(args.domain) if getattr(args, "domain", None) else None
+    source = getattr(args, "dir", None)
+    target = None
+    if not source:
+        if url:
+            target = urllib.parse.urlparse(url).hostname or "target"
+            source = os.path.join("bh_out", target)
+        elif domain:
+            target = domain
+            source = os.path.join("bh_out", domain)
+    if not source:
+        log("  [!] ingest requires --dir DIR (or -d/-u to resolve bh_out/<host>)")
+        return {}
+    if not target:
+        target = domain or os.path.basename(os.path.normpath(source)) or "target"
+    nuclei_path = getattr(args, "nuclei", None)
+    httpx_path = getattr(args, "httpx", None)
+    banner("INGEST: %s" % source)
+
+    parsed_nuclei, parsed_httpx = [], []
+    if nuclei_path:
+        if not os.path.isfile(nuclei_path):
+            log("  [!] nuclei file not found: %s" % nuclei_path)
+        else:
+            parsed_nuclei = parse_nuclei_file(nuclei_path)
+            log("  [*] nuclei: %d hit(s) parsed from %s" % (len(parsed_nuclei),
+                                                            nuclei_path))
+    if httpx_path:
+        if not os.path.isfile(httpx_path):
+            log("  [!] httpx file not found: %s" % httpx_path)
+        else:
+            parsed_httpx = parse_httpx_file(httpx_path)
+            log("  [*] httpx: %d row(s) parsed from %s" % (len(parsed_httpx),
+                                                           httpx_path))
+    if not parsed_nuclei and not parsed_httpx:
+        log("  [!] nothing imported (pass --nuclei FILE and/or --httpx FILE)")
+        return {}
+
+    outdir = getattr(args, "out", None) or source
+    os.makedirs(outdir, exist_ok=True)
+    data = load_previous(outdir)
+    data.setdefault("domain", target)
+
+    if parsed_nuclei:
+        merged = {}
+        for row in (data.get("nuclei") or []):
+            if isinstance(row, dict):
+                merged[_ingest_row_key("nuclei", row)] = row
+        for row in parsed_nuclei:
+            merged[_ingest_row_key("nuclei", row)] = row
+        data["nuclei"] = sorted(merged.values(), key=lambda r: str(r.get("url") or ""))
+        save_json(outdir, "nuclei.json", data["nuclei"])
+    if parsed_httpx:
+        merged = {}
+        for row in (data.get("httpx") or []):
+            if isinstance(row, dict):
+                merged[_ingest_row_key("httpx", row)] = row
+        for row in parsed_httpx:
+            merged[_ingest_row_key("httpx", row)] = row
+        data["httpx"] = sorted(merged.values(), key=lambda r: str(r.get("url") or ""))
+        save_json(outdir, "httpx.json", data["httpx"])
+    rp = write_report(outdir, target, data)
+
+    fresh = [("nuclei", r) for r in parsed_nuclei] + [("httpx", r) for r in parsed_httpx]
+    for mod, row in fresh:
+        for f in (row.get("findings") or []):
+            if not isinstance(f, dict):
+                continue
+            sev = str(f.get("severity") or "info")
+            log("  [%s] %-8s %-28s %s | %s" % (
+                "!" if sev in ("critical", "high", "medium", "low") else "+",
+                sev.upper(), str(f.get("type") or "-"),
+                str(f.get("url") or row.get("url") or "-"),
+                str(f.get("evidence") or "")[:120]))
+            emit({"event": "finding", "module": mod,
+                  "url": f.get("url") or row.get("url"),
+                  "type": f.get("type"), "severity": sev,
+                  "ref": f.get("ref"), "evidence": f.get("evidence")})
+
+    total_f = medhigh = 0
+    for mod in ("nuclei", "httpx"):
+        for row in (data.get(mod) or []):
+            if not isinstance(row, dict):
+                continue
+            for f in (row.get("findings") or []):
+                if isinstance(f, dict):
+                    total_f += 1
+                    if str(f.get("severity") or "") in ("critical", "high", "medium"):
+                        medhigh += 1
+    emit({"event": "ingest_summary", "module": "ingest", "target": target,
+          "nuclei_rows": len(data.get("nuclei") or []),
+          "httpx_rows": len(data.get("httpx") or []),
+          "findings": total_f, "outdir": outdir})
+    summary_box("INGEST COMPLETE", [
+        ("nuclei rows", len(data.get("nuclei") or [])),
+        ("httpx rows", len(data.get("httpx") or [])),
+        ("findings", "%d (%d med/high)" % (total_f, medhigh),
+         BRED if medhigh else (YELLOW if total_f else GREEN)),
+        ("report", rp),
+    ])
+    return data
 
 
 # ------------------------------------------------------------------- triage
@@ -10930,9 +11560,11 @@ examples:
   python bh.py watch    -d example.com --root ./bh_runs --fail-on-new
   python bh.py watch    -u https://example.com/api/me --root ./bh_runs --modules params,fuzz,cors,graphql
   python bh.py export   --dir ./bh_out/example.com
-  python bh.py export   -d example.com --min-severity medium --format html,pdf
+  python bh.py export   -d example.com --min-severity medium --format html,pdf,sarif
+  python bh.py ingest   -d example.com --nuclei hits.jsonl --httpx hosts.json
   python bh.py triage   --dir ./bh_out/example.com --min-severity medium
   python bh.py triage   -d example.com --top 25 --json --quiet
+  python bh.py watch    -d example.com --root ./bh_runs --webhook https://hooks.example/notify
   python bh.py headers  -d example.com --scope scope.txt --rps 5 --max-requests 200
   python bh.py all      -d example.com -o ./out_example
   python bh.py all      -d example.com --active
@@ -10983,6 +11615,9 @@ examples:
         sp.add_argument("--max-requests", type=int, default=None,
                         help="total request budget for the run; further requests are skipped "
                              "(default 0 = unlimited)")
+        sp.add_argument("--retries", type=int, default=0,
+                        help="extra attempts for transport failures (reset/timeout/DNS) per "
+                             "request (default 0; HTTP responses are always final)")
 
     sp = sub.add_parser("recon", help="subdomain enum + live probe + tech")
     common(sp)
@@ -11217,15 +11852,20 @@ examples:
                          "(the baseline-seeding cycle is not counted)")
     sp.add_argument("--no-history", action="store_true",
                     help="skip writing ROOT/history/history.md + history.json at the end")
+    sp.add_argument("--webhook", metavar="URL",
+                    help="POST a JSON alert to this URL on cycles with new findings "
+                         "(Discord webhook URLs get Discord's content format; "
+                         "never gated by --scope/--budget)")
 
-    sp = sub.add_parser("export", help="export findings to self-contained HTML, native PDF, checklist.md and CSV")
+    sp = sub.add_parser("export",
+                        help="export findings to self-contained HTML, native PDF, checklist.md, CSV and SARIF 2.1.0")
     sp.add_argument("--dir", metavar="SOURCE",
                     help="output dir from a previous run (or use -d/-u to resolve bh_out/<host>)")
     sp.add_argument("-d", "--domain", help="target domain (resolves source bh_out/<domain>)")
     sp.add_argument("-u", "--url", help="target URL (resolves source bh_out/<host>)")
     sp.add_argument("-o", "--out", help="export output dir (default: <source>/export)")
     sp.add_argument("--format", default="html,pdf,md,csv",
-                    help="comma list of formats: html,pdf,md,csv (default: html,pdf,md,csv)")
+                    help="comma list of formats: html,pdf,md,csv,sarif (default: html,pdf,md,csv)")
     sp.add_argument("--title", help="custom report title")
     sp.add_argument("--min-severity", choices=["info", "low", "medium", "high", "critical"],
                     default="info", help="minimum severity to include (default: info)")
@@ -11234,6 +11874,26 @@ examples:
                     help="ANSI color mode (default: auto, off when piped)")
     sp.add_argument("--json", action="store_true", default=None,
                     help="emit NDJSON export_finding/export_summary records on stdout (logs to stderr)")
+    sp.add_argument("--quiet", action="store_true", default=None,
+                    help="suppress banners/summary/info lines, keep finding lines")
+    sp.add_argument("--config", help="config JSON path (default ~/.bh/config.json or $BH_CONFIG)")
+    sp.add_argument("--profile", help="config profile name to apply")
+
+    sp = sub.add_parser("ingest",
+                        help="import nuclei/httpx JSON(ND) output into a run dir (offline)")
+    sp.add_argument("--dir", metavar="SOURCE",
+                    help="run dir to merge into (or use -d/-u to resolve bh_out/<host>)")
+    sp.add_argument("-d", "--domain", help="target domain (resolves run dir bh_out/<domain>)")
+    sp.add_argument("-u", "--url", help="target URL (resolves run dir bh_out/<host>)")
+    sp.add_argument("-o", "--out", help="output dir for nuclei.json/httpx.json (default: source dir)")
+    sp.add_argument("--nuclei", metavar="FILE",
+                    help="nuclei -json / -jsonl output to import")
+    sp.add_argument("--httpx", metavar="FILE",
+                    help="httpx -json output to import")
+    sp.add_argument("--color", choices=["auto", "always", "never"], default=None,
+                    help="ANSI color mode (default: auto, off when piped)")
+    sp.add_argument("--json", action="store_true", default=None,
+                    help="emit NDJSON finding/ingest_summary records on stdout (logs to stderr)")
     sp.add_argument("--quiet", action="store_true", default=None,
                     help="suppress banners/summary/info lines, keep finding lines")
     sp.add_argument("--config", help="config JSON path (default ~/.bh/config.json or $BH_CONFIG)")
@@ -11343,6 +12003,7 @@ def main():
     except re.error as e:
         p.error("--exclude invalid regex: %s" % e)
     _rate.configure(getattr(args, "rps", 0.0), getattr(args, "max_requests", 0))
+    RETRY_CFG["retries"] = max(0, int(getattr(args, "retries", 0) or 0))
     invalid_headers = set_custom_headers(getattr(args, "header", None),
                                          getattr(args, "cookie", None),
                                          getattr(args, "user_agent", None))
@@ -11358,6 +12019,11 @@ def main():
         p.error("export requires --dir DIR (or -d/-u to resolve bh_out/<host>)")
     if args.cmd == "triage" and not (getattr(args, "dir", None) or args.domain or args.url):
         p.error("triage requires --dir DIR (or -d/-u to resolve bh_out/<host>)")
+    if args.cmd == "ingest":
+        if not (getattr(args, "dir", None) or args.domain or args.url):
+            p.error("ingest requires --dir DIR (or -d/-u to resolve bh_out/<host>)")
+        if not (getattr(args, "nuclei", None) or getattr(args, "httpx", None)):
+            p.error("ingest requires --nuclei FILE and/or --httpx FILE")
     if args.cmd == "jwt" and not (getattr(args, "dir", None) or getattr(args, "token", None)
                                   or getattr(args, "file", None)
                                   or getattr(args, "domain", None) or getattr(args, "url", None)):
@@ -11394,6 +12060,9 @@ def main():
         log("  [*] rate limit: %s req/s global" % args.rps)
     if getattr(args, "max_requests", 0):
         log("  [*] request budget: %d total" % args.max_requests)
+    if retries_configured():
+        log("  [*] transport retries: %d extra attempt(s) per request "
+            "(backoff 0.5s..4s; HTTP responses are final)" % retries_configured())
     if invalid_headers:
         log("  [!] %d invalid -H argument(s) ignored (expected 'Name: value')" % invalid_headers)
     hdr_args = getattr(args, "header", None) or []
@@ -11415,6 +12084,7 @@ def main():
                   "wellknown": cmd_wellknown, "dns": cmd_dns, "oidc": cmd_oidc,
                   "params": cmd_params, "diff": cmd_diff,
                   "history": cmd_history, "watch": cmd_watch, "export": cmd_export,
+                  "ingest": cmd_ingest,
                   "triage": cmd_triage, "all": cmd_all}[args.cmd](args)
     except KeyboardInterrupt:
         log("\n[!] interrupted")

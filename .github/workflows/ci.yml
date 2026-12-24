@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.9", "3.10", "3.11", "3.12"]
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v7
 
@@ -640,7 +640,7 @@ jobs:
                   "openapi-sensitive-endpoint", "openapi-sensitive-unauth-endpoint"]
               h9 = bh.compute_history([new9, old9])
               assert h9["timeline"][1]["new_high_medium"] == 1 and "api" in h9["timeline"][0]["modules"]
-              assert bh.RUN_MODULE_FILES[-10] == "api.json" and bh.RUN_MODULE_FILES[-9] == "jwt.json"
+              assert bh.RUN_MODULE_FILES[7] == "api.json" and bh.RUN_MODULE_FILES[8] == "jwt.json"
 
           wm9, werr9 = bh.normalize_watch_modules(None, False, False)
           assert "api" in wm9 and wm9[-7:] == ["sourcemaps", "headers", "redirects", "exposure", "wellknown", "dns", "oidc"], wm9
@@ -749,7 +749,7 @@ jobs:
               with open(_wlp, "w", encoding="utf-8") as f:
                   f.write("# c" + chr(10) + " alpha " + chr(10) + chr(10) + "beta" + chr(10))
               assert bh.load_jwt_wordlist(_wlp) == ["alpha", "beta"]
-          assert len(bh.FINDING_HINTS) == 132
+          assert len(bh.FINDING_HINTS) == 134
           for _t in ("jwt-alg-none", "jwt-unsigned", "jwt-weak-secret", "jwt-missing-exp",
                      "jwt-expired", "jwt-long-lived", "jwt-not-yet-valid", "jwt-kid-header",
                      "jwt-remote-key-header", "jwt-privileged-claims", "jwt-pii-claims",
@@ -862,7 +862,7 @@ jobs:
                                               "--no-crack", "--max-tokens", "5", "--json"])
           assert _jp.cmd == "jwt" and _jp.token == ["a.b.c", "d.e.f"] and _jp.no_crack is True
           assert _jp.max_tokens == 5 and _jp.json is True and _jp.out is None
-          assert bh.RUN_MODULE_FILES[-8:] == ("sourcemaps.json", "headers.json", "redirects.json", "params.json", "exposure.json", "wellknown.json", "dns.json", "oidc.json")
+          assert bh.RUN_MODULE_FILES[-10:] == ("sourcemaps.json", "headers.json", "redirects.json", "params.json", "exposure.json", "wellknown.json", "dns.json", "oidc.json", "nuclei.json", "httpx.json")
           _src_all = __import__("inspect").getsource(bh.cmd_all)
           assert "cmd_jwt(" in _src_all and "jwt findings" in _src_all
 
@@ -1221,7 +1221,7 @@ jobs:
           _rk12 = [bh.HEADERS_SEV_ORDER[f["severity"]] for f in _rec12["findings"]]
           assert _rk12 == sorted(_rk12)
           assert "v0" not in _json.dumps(_rec12) and "v59" not in _json.dumps(_rec12)
-          assert len(bh.FINDING_HINTS) == 132
+          assert len(bh.FINDING_HINTS) == 134
           for _hint_t12 in ("header-csp-missing", "header-csp-report-only", "header-csp-unsafe-inline",
                             "header-csp-unsafe-eval", "header-csp-wildcard", "header-hsts-missing",
                             "header-hsts-short", "header-hsts-no-subdomains", "header-xcto-missing",
@@ -2015,8 +2015,8 @@ jobs:
           assert _wm13 is None and "require --domain" in _we13, _we13
           _wm13, _we13 = bh.normalize_watch_modules("redirects,headers", False, False)
           assert _wm13 == ["headers", "redirects"] and _we13 is None, _wm13
-          assert bh.RUN_MODULE_FILES[-8:] == ("sourcemaps.json", "headers.json", "redirects.json", "params.json", "exposure.json", "wellknown.json", "dns.json", "oidc.json")
-          assert len(bh.FINDING_HINTS) == 132
+          assert bh.RUN_MODULE_FILES[-10:] == ("sourcemaps.json", "headers.json", "redirects.json", "params.json", "exposure.json", "wellknown.json", "dns.json", "oidc.json", "nuclei.json", "httpx.json")
+          assert len(bh.FINDING_HINTS) == 134
           for _ht13 in ("redirect-open-param", "redirect-downgrade", "redirect-external", "redirect-loop", "redirect-chain-long",
                         "redirect-chain-truncated", "redirect-to-non-http", "redirect-meta-refresh", "redirect-js-redirect", "redirect-future"):
               assert bh.finding_hint(_ht13) != bh.EXPORT_FALLBACK_HINT, _ht13
@@ -2042,9 +2042,9 @@ jobs:
           import threading as _th14, urllib.parse as _up14, contextlib as _ctx14, io as _io14, shutil as _sh14
           from http.server import BaseHTTPRequestHandler as _H14B, ThreadingHTTPServer as _S14S
 
-          assert bh.VERSION == "1.17"
+          assert bh.VERSION == "1.18"
           assert "exposure.json" in bh.RUN_MODULE_FILES and "wellknown.json" in bh.RUN_MODULE_FILES
-          assert len(bh.RUN_MODULE_FILES) == 17
+          assert len(bh.RUN_MODULE_FILES) == 19
           assert len(bh.WATCH_MODULES) == 17
           assert "exposure" in bh.WATCH_URL_MODULES and "wellknown" in bh.WATCH_URL_MODULES
           assert len(bh.EXPOSURE_PATHS) >= 20 and len(bh.WELLKNOWN_TARGETS) >= 8
@@ -2258,11 +2258,11 @@ jobs:
           import base64 as _b64_15, threading as _th15
           from http.server import BaseHTTPRequestHandler as _H15, ThreadingHTTPServer as _S15
 
-          assert bh.VERSION == "1.17"
+          assert bh.VERSION == "1.18"
           assert "dns.json" in bh.RUN_MODULE_FILES and "oidc.json" in bh.RUN_MODULE_FILES
-          assert len(bh.RUN_MODULE_FILES) == 17 and len(bh.WATCH_MODULES) == 17
+          assert len(bh.RUN_MODULE_FILES) == 19 and len(bh.WATCH_MODULES) == 17
           assert "dns" in bh.WATCH_URL_MODULES and "oidc" in bh.WATCH_URL_MODULES
-          assert len(bh.FINDING_HINTS) == 132
+          assert len(bh.FINDING_HINTS) == 134
 
           # watch normalization
           _wm15, _we15 = bh.normalize_watch_modules(None, False, False)
@@ -2578,10 +2578,10 @@ jobs:
           import time as _time16
           from email.utils import formatdate as _fd16
 
-          assert bh.VERSION == "1.17"
+          assert bh.VERSION == "1.18"
           assert "triage.json" not in bh.RUN_MODULE_FILES
-          assert len(bh.RUN_MODULE_FILES) == 17 and len(bh.WATCH_MODULES) == 17
-          assert len(bh.FINDING_HINTS) == 132
+          assert len(bh.RUN_MODULE_FILES) == 19 and len(bh.WATCH_MODULES) == 17
+          assert len(bh.FINDING_HINTS) == 134
 
           # scope file parsing + gating
           with _tempfile.TemporaryDirectory() as td:
@@ -2689,8 +2689,8 @@ jobs:
           assert 'args.cmd == "triage"' in _srcm16
           assert '("rps", 0.0), ("max_requests", 0)' in _srcm16
           assert "passive=True" in __import__("inspect").getsource(bh.doh_json)
-          assert "_honor_retry_after" in __import__("inspect").getsource(bh._headers_get)
-          assert 'URL_FILTER["enabled"]' in __import__("inspect").getsource(bh._headers_get)
+          assert "_honor_retry_after" in __import__("inspect").getsource(bh._headers_get_attempt)
+          assert 'URL_FILTER["enabled"]' in __import__("inspect").getsource(bh._headers_get_attempt)
 
           # local HTTP E2E: scope gate, passive bypass, budget, Retry-After, triage CLI
           _hits16 = []
@@ -2789,7 +2789,7 @@ jobs:
                   assert _ptr16.returncode == 0, _ptr16.stdout + _ptr16.stderr
                   _tj16 = _json.load(open(_os.path.join(_rd16, "triage.json"),
                                           encoding="utf-8"))
-                  assert _tj16["version"] == "1.17", _tj16["version"]
+                  assert _tj16["version"] == "1.18", _tj16["version"]
                   assert _tj16["summary"]["total"] == 4, _tj16["summary"]
                   _bp16 = _tj16["summary"]["by_priority"]
                   assert (_bp16["P1"], _bp16["P2"], _bp16["P3"]) == (2, 1, 1), _bp16
@@ -2926,9 +2926,9 @@ jobs:
           import threading as _th17, urllib.parse as _up17
           from http.server import BaseHTTPRequestHandler as _H17, ThreadingHTTPServer as _S17
 
-          assert bh.VERSION == "1.17"
-          assert len(bh.RUN_MODULE_FILES) == 17 and len(bh.WATCH_MODULES) == 17
-          assert len(bh.FINDING_HINTS) == 132
+          assert bh.VERSION == "1.18"
+          assert len(bh.RUN_MODULE_FILES) == 19 and len(bh.WATCH_MODULES) == 17
+          assert len(bh.FINDING_HINTS) == 134
           assert "cache-control" in bh.HEADERS_STORED and "age" in bh.HEADERS_STORED
 
           # cache analysis units
@@ -3190,6 +3190,177 @@ jobs:
           finally:
               _srv17.shutdown()
               _srv17.server_close()
+
+          # ------------------------------------------------------ v1.18.0
+          assert bh.VERSION == "1.18"
+          assert len(bh.FINDING_HINTS) == 134
+          assert len(bh.RUN_MODULE_FILES) == 19
+          assert len(bh.WATCH_MODULES) == 17
+          assert bh.RUN_MODULE_FILES[-2:] == ("nuclei.json", "httpx.json")
+          assert bh.finding_hint("nuclei-cves-2021-cve-2021-44228") != bh.EXPORT_FALLBACK_HINT
+          assert bh.finding_hint("httpx-legacy-tech") != bh.EXPORT_FALLBACK_HINT
+          assert bh.SARIF_LEVEL["critical"] == "error" and bh.SARIF_LEVEL["high"] == "error"
+          assert bh.SARIF_LEVEL["medium"] == "warning" and bh.SARIF_LEVEL["low"] == "warning"
+          assert bh.SARIF_LEVEL["info"] == "note"
+          assert bh._retry_backoff(0) == 0.5 and bh._retry_backoff(1) == 1.0
+          assert bh._retry_backoff(10) == 4.0
+          _orig18 = (dict(bh.RETRY_CFG), bh._http_attempt, bh._headers_get_attempt)
+          _calls18 = {"n": 0}
+          def _fake18(*a, **kw):
+              _calls18["n"] += 1
+              return 0, {}, "boom", True
+          bh._http_attempt = _fake18
+          try:
+              bh.RETRY_CFG["retries"] = 2
+              _calls18["n"] = 0
+              _st18, _hd18, _b18 = bh.http("http://x.test/")
+              assert _calls18["n"] == 3 and _st18 == 0 and _b18 == "boom"
+              _calls18["n"] = 0
+              bh.RETRY_CFG["retries"] = 0
+              _st18, _hd18, _b18 = bh.http("http://x.test/")
+              assert _calls18["n"] == 1 and _st18 == 0
+          finally:
+              bh.RETRY_CFG.update(_orig18[0])
+              bh._http_attempt = _orig18[1]
+              bh._headers_get_attempt = _orig18[2]
+          with _tempfile.TemporaryDirectory() as _td18:
+              _sum18 = {"total": 3, "by_severity": {"critical": 1, "medium": 1, "info": 1}}
+              _items18 = [
+                  {"id": "BH-0001", "severity": "critical", "module": "fuzz", "type": "sqli",
+                   "url": "http://x.test/?a=1", "param": "a", "location": "query",
+                   "evidence": "err", "hint": "h1"},
+                  {"id": "BH-0002", "severity": "medium", "module": "cors", "type": "sqli",
+                   "url": "http://x.test/", "param": None, "location": None,
+                   "evidence": "dup", "hint": "h1"},
+                  {"id": "BH-0003", "severity": "info", "module": "recon", "type": "live-host",
+                   "url": "", "param": None, "location": None, "evidence": "ok", "hint": "h3"},
+              ]
+              _sp18 = bh.write_export_sarif(_td18, "x.test", _items18, _sum18, "2026-12-24 00:00:00")
+              assert _os.path.isfile(_sp18)
+              _doc18 = _json.load(open(_sp18, encoding="utf-8"))
+              assert _doc18["version"] == "2.1.0" and "sarif-2.1.0" in _doc18["$schema"]
+              _run18 = _doc18["runs"][0]
+              _rules18 = _run18["tool"]["driver"]["rules"]
+              assert _run18["tool"]["driver"]["name"] == "bh.py"
+              assert _run18["tool"]["driver"]["version"] == bh.VERSION
+              assert [r["id"] for r in _rules18] == ["sqli", "live-host"]
+              assert _rules18[0]["fullDescription"]["text"] == "h1"
+              _res18 = _run18["results"]
+              assert len(_res18) == 3
+              assert _res18[0]["level"] == "error" and _res18[1]["level"] == "warning"
+              assert _res18[2]["level"] == "note"
+              assert _res18[1]["ruleIndex"] == _res18[0]["ruleIndex"] == 0
+              assert _res18[0]["partialFingerprints"]["bhFindingId"] == "BH-0001"
+              assert _res18[0]["locations"][0]["physicalLocation"]["artifact"]["uri"] == "http://x.test/?a=1"
+              assert "locations" not in _res18[2]
+              _nfile18 = _os.path.join(_td18, "hits.jsonl")
+              with open(_nfile18, "w", encoding="utf-8") as _f18:
+                  _f18.write(_json.dumps({
+                      "template-id": "cves/2021/CVE-2021-44228",
+                      "info": {"name": "Log4j RCE", "severity": "critical"},
+                      "matched-at": "https://app.example.com/login",
+                      "matcher-name": "token", "extracted-results": ["x"]}) + chr(10))
+                  _f18.write(_json.dumps({
+                      "template-id": "cves/2021/CVE-2021-44228",
+                      "info": {"name": "Log4j RCE", "severity": "critical"},
+                      "matched-at": "https://app.example.com/login",
+                      "matcher-name": "token"}) + chr(10))
+                  _f18.write(_json.dumps({
+                      "template-id": "misconfig/phpinfo",
+                      "info": {"name": "phpinfo", "severity": "ultra"},
+                      "matched-at": "https://app.example.com/info.php"}) + chr(10))
+              _nrows18 = bh.parse_nuclei_file(_nfile18)
+              assert len(_nrows18) == 2
+              assert _nrows18[0]["host"] == "app.example.com"
+              assert _nrows18[1]["severity"] == "info"
+              assert _nrows18[0]["findings"][0]["type"] == "nuclei-cves-2021-cve-2021-44228"
+              assert _nrows18[0]["findings"][0]["location"] == "response"
+              assert bh._clamp_sev("HIGH") == "high" and bh._clamp_sev("bogus") == "info"
+              _hfile18 = _os.path.join(_td18, "httpx.json")
+              with open(_hfile18, "w", encoding="utf-8") as _f18:
+                  _f18.write(_json.dumps({"url": "http://legacy.test/", "status_code": 200,
+                                          "tech": ["PHP"], "server": "PHP/5.6.40",
+                                          "host": "legacy.test", "port": 80,
+                                          "scheme": "http"}) + chr(10))
+                  _f18.write(_json.dumps({"status_code": 200, "host": "clean.test",
+                                          "port": 443, "scheme": "https",
+                                          "server": "nginx/1.24"}) + chr(10))
+                  _f18.write(_json.dumps({"url": "http://legacy.test/"}) + chr(10))
+              _hrows18 = bh.parse_httpx_file(_hfile18)
+              assert len(_hrows18) == 2
+              assert _hrows18[1]["url"] == "https://clean.test/"
+              assert _hrows18[0]["findings"][0]["type"] == "httpx-legacy-tech"
+              assert _hrows18[1]["findings"] == []
+              assert bh.HTTPX_LEGACY_TECH_RE.search("Apache/2.2.15") is not None
+              assert bh.HTTPX_LEGACY_TECH_RE.search("Apache/2.4.58") is None
+              assert bh._is_discord_webhook("https://discord.com/api/webhooks/1/a")
+              assert not bh._is_discord_webhook("https://hooks.example.com/x")
+              _gp18 = bh._watch_webhook_payload({"target": "x.test", "cycle": 3, "new": 1,
+                                                 "findings": [{"type": "t", "severity": "high",
+                                                               "url": "u"}]})
+              assert _gp18["new"] == 1 and _gp18["event"] == "watch" and "findings" in _gp18
+              _dp18 = bh._watch_webhook_payload({"target": "x.test", "cycle": 3, "new": 1,
+                                                 "findings": [{"type": "t", "url": "u"}]},
+                                                discord=True)
+              assert set(_dp18) == {"content"} and len(_dp18["content"]) <= 2000
+              _pf18 = bh.build_parser().parse_args(["fuzz", "-u", "http://x/", "--retries", "3"])
+              assert _pf18.retries == 3
+              _pe18 = bh.build_parser().parse_args(["export", "--dir", "d", "--format", "sarif"])
+              assert _pe18.format == "sarif"
+              _pi18 = bh.build_parser().parse_args(["ingest", "--dir", "d", "--nuclei", "a.jsonl"])
+              assert _pi18.nuclei == "a.jsonl"
+              _pw18 = bh.build_parser().parse_args(["watch", "-d", "x.com", "--root", "r",
+                                                    "--webhook", "https://h/x"])
+              assert _pw18.webhook == "https://h/x"
+              _run18d = _os.path.join(_td18, "example.com")
+              _os.makedirs(_run18d)
+              _mod18 = _os.path.join(_td18, "mod.jsonl")
+              with open(_mod18, "w", encoding="utf-8") as _f18:
+                  _f18.write(_json.dumps({"template-id": "misconfig/phpinfo",
+                                          "info": {"name": "phpinfo", "severity": "low"},
+                                          "matched-at": "https://app.example.com/info.php"}) + chr(10))
+              import argparse as _ap18
+              _ns18 = _ap18.Namespace(domain=None, url=None, dir=_run18d, out=None,
+                                      nuclei=_mod18, httpx=None)
+              _data18 = bh.cmd_ingest(_ns18)
+              assert _os.path.isfile(_os.path.join(_run18d, "nuclei.json"))
+              _rmd18 = open(_os.path.join(_run18d, "report.md"), encoding="utf-8").read()
+              assert "## Imported Nuclei Findings" in _rmd18
+              assert "| Imported Nuclei findings |" in _rmd18
+              _recs18, _pres18 = bh.collect_outdir_findings(_run18d)
+              assert "nuclei" in _pres18
+              _mods18 = set(r["module"] for r in _recs18)
+              assert "nuclei" in _mods18
+              _prev18 = bh.load_previous(_run18d)
+              assert isinstance(_prev18.get("nuclei"), list)
+              _sp18e = _sp.run([sys.executable, "bh.py", "ingest", "--dir", _run18d,
+                                "--nuclei", _mod18, "--httpx", _hfile18, "--quiet"],
+                               cwd=".", capture_output=True, text=True, timeout=180,
+                               env=dict(_os.environ, NO_COLOR="1", PYTHONIOENCODING="utf-8"))
+              assert _sp18e.returncode == 0, _sp18e.stderr[-1200:]
+              assert _os.path.isfile(_os.path.join(_run18d, "httpx.json"))
+              _h18 = _json.load(open(_os.path.join(_run18d, "httpx.json"), encoding="utf-8"))
+              assert len(_h18) == 2
+              _sp18f = _sp.run([sys.executable, "bh.py", "ingest", "--dir", _run18d,
+                                "--nuclei", _mod18, "--httpx", _hfile18, "--quiet"],
+                               cwd=".", capture_output=True, text=True, timeout=180,
+                               env=dict(_os.environ, NO_COLOR="1", PYTHONIOENCODING="utf-8"))
+              assert _sp18f.returncode == 0, _sp18f.stderr[-1200:]
+              _n18 = _json.load(open(_os.path.join(_run18d, "nuclei.json"), encoding="utf-8"))
+              _h18b = _json.load(open(_os.path.join(_run18d, "httpx.json"), encoding="utf-8"))
+              assert len(_n18) == 1 and len(_h18b) == 2
+              _sp18g = _sp.run([sys.executable, "bh.py", "export", "--dir", _run18d,
+                                "--format", "sarif", "--quiet"],
+                               cwd=".", capture_output=True, text=True, timeout=300,
+                               env=dict(_os.environ, NO_COLOR="1", PYTHONIOENCODING="utf-8"))
+              assert _sp18g.returncode == 0, _sp18g.stderr[-1200:]
+              _sar18 = _os.path.join(_run18d, "export", "report.sarif")
+              assert _os.path.isfile(_sar18)
+              _sdoc18 = _json.load(open(_sar18, encoding="utf-8"))
+              _sres18 = _sdoc18["runs"][0]["results"]
+              assert any(r["ruleId"] == "httpx-legacy-tech" for r in _sres18)
+              assert any(r["ruleId"].startswith("nuclei-") for r in _sres18)
+              assert all(r["level"] in ("error", "warning", "note") for r in _sres18)
 
           print("offline logic tests passed")
           PY
