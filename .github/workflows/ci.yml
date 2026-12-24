@@ -49,6 +49,7 @@ jobs:
           python bh.py history -h
           python bh.py watch -h
           python bh.py export -h
+          python bh.py triage -h
           python bh.py config -h
 
       - name: Offline logic test
@@ -2041,7 +2042,7 @@ jobs:
           import threading as _th14, urllib.parse as _up14, contextlib as _ctx14, io as _io14, shutil as _sh14
           from http.server import BaseHTTPRequestHandler as _H14B, ThreadingHTTPServer as _S14S
 
-          assert bh.VERSION == "1.15"
+          assert bh.VERSION == "1.16"
           assert "exposure.json" in bh.RUN_MODULE_FILES and "wellknown.json" in bh.RUN_MODULE_FILES
           assert len(bh.RUN_MODULE_FILES) == 17
           assert len(bh.WATCH_MODULES) == 17
@@ -2257,7 +2258,7 @@ jobs:
           import base64 as _b64_15, threading as _th15
           from http.server import BaseHTTPRequestHandler as _H15, ThreadingHTTPServer as _S15
 
-          assert bh.VERSION == "1.15"
+          assert bh.VERSION == "1.16"
           assert "dns.json" in bh.RUN_MODULE_FILES and "oidc.json" in bh.RUN_MODULE_FILES
           assert len(bh.RUN_MODULE_FILES) == 17 and len(bh.WATCH_MODULES) == 17
           assert "dns" in bh.WATCH_URL_MODULES and "oidc" in bh.WATCH_URL_MODULES
@@ -2572,6 +2573,354 @@ jobs:
           finally:
               _srv15.shutdown()
               _srv15.server_close()
+
+          # v1.16: triage queue + scope/exclude + rps/max-requests/Retry-After (unit + local HTTP E2E)
+          import time as _time16
+          from email.utils import formatdate as _fd16
+
+          assert bh.VERSION == "1.16"
+          assert "triage.json" not in bh.RUN_MODULE_FILES
+          assert len(bh.RUN_MODULE_FILES) == 17 and len(bh.WATCH_MODULES) == 17
+          assert len(bh.FINDING_HINTS) == 124
+
+          # scope file parsing + gating
+          with _tempfile.TemporaryDirectory() as td:
+              _sf16 = _os.path.join(td, "scope.txt")
+              with open(_sf16, "w", encoding="utf-8") as f:
+                  f.write("# c" + chr(10) + chr(10) + "example.com" + chr(10)
+                          + "*.sub.example.com" + chr(10)
+                          + "https://api.example.com/v1" + chr(10))
+              assert bh.parse_scope_file(_sf16) == [
+                  "example.com", "*.sub.example.com", "https://api.example.com/v1"]
+              bh.set_url_filter(_sf16, None)
+              assert bh.url_allowed("https://example.com/a")
+              assert bh.url_allowed("https://www.example.com/")
+              assert bh.url_allowed("https://sub.example.com/")
+              assert bh.url_allowed("https://api.example.com/v1/x")
+              assert not bh.url_allowed("https://other.com/")
+              assert not bh.url_allowed("https://127.0.0.1/")
+              # prefix-only scope: host patterns absent -> only the prefix matches
+              _pf16 = _os.path.join(td, "scope_prefix.txt")
+              with open(_pf16, "w", encoding="utf-8") as f:
+                  f.write("https://api.example.com/v1" + chr(10))
+              bh.set_url_filter(_pf16, None)
+              assert bh.url_allowed("https://api.example.com/v1/x")
+              assert not bh.url_allowed("https://api.example.com/v2/x")
+              assert not bh.url_allowed("https://example.com/")
+              # missing scope file / bad exclude regex raise
+              try:
+                  bh.set_url_filter(_os.path.join(td, "nope.txt"), None)
+                  raise AssertionError("missing scope file must raise")
+              except FileNotFoundError:
+                  pass
+              try:
+                  bh.set_url_filter(None, "[")
+                  raise AssertionError("bad exclude regex must raise")
+              except bh.re.error:
+                  pass
+              bh.set_url_filter(None, "logout|admin")
+              assert bh.url_allowed("https://any/login")
+              assert not bh.url_allowed("https://any/logout")
+              assert not bh.url_allowed("https://any/admin/x")
+              bh.set_url_filter(None, None)
+              assert not bh.URL_FILTER["enabled"]
+              assert bh.url_allowed("https://anything")
+
+          # rate governor: budget + rps spacing
+          _g16 = bh._RateGovernor()
+          _g16.configure(rps=0, max_requests=3)
+          assert [_g16.wait() for _ in range(3)] == ["ok", "ok", "ok"]
+          assert _g16.wait() == "exhausted"
+          assert _g16.wait() == "skip"
+          _g16.configure(rps=40, max_requests=0)
+          _t16g = _time16.monotonic()
+          for _ in range(4):
+              _g16.wait()
+          assert _time16.monotonic() - _t16g >= 0.06
+          _g16.configure(rps=0, max_requests=0)
+          assert _g16.wait() == "ok"
+
+          # Retry-After parsing
+          assert bh._retry_after_seconds("2") == 2
+          assert bh._retry_after_seconds("0") == 0
+          assert bh._retry_after_seconds("garbage") == 0
+          assert bh._retry_after_seconds("") == 0
+          assert bh._retry_after_seconds(None) == 0
+          _fut16 = _fd16(_time16.time() + 30, usegmt=True)
+          assert bh._retry_after_seconds(_fut16) >= 20
+          _past16 = _fd16(_time16.time() - 300, usegmt=True)
+          assert bh._retry_after_seconds(_past16) == 0
+          assert bh._honor_retry_after(200, {"retry-after": "5"}) == 0
+          assert bh._honor_retry_after(429, {}) == 0
+
+          # triage scoring / priority
+          assert bh.triage_score("critical", "x") == 100
+          assert bh.triage_score("high", "x") == 80
+          assert bh.triage_score("medium", "x") == 50
+          assert bh.triage_score("low", "x") == 20
+          assert bh.triage_score("info", "x") == 5
+          assert bh.triage_score("weird", "x") == 5
+          assert bh.triage_bonus("exposure-env-file") == 20
+          assert bh.triage_bonus("takeover-confirmed") == 20
+          assert bh.triage_bonus("secret") == 15
+          assert bh.triage_bonus("sql-error") == 12
+          assert bh.triage_bonus("xss-reflected-raw") == 8
+          assert bh.triage_bonus("dns-caa-missing") == 0
+          assert bh.triage_score("critical", "exposure-env-file") == 100
+          assert bh.triage_score("high", "xss-reflected-raw") == 88
+          assert bh.triage_score("info", "exposure-env-file") == 25
+          assert bh.triage_priority(75) == "P1"
+          assert bh.triage_priority(45) == "P2"
+          assert bh.triage_priority(44) == "P3"
+
+          # parser wiring
+          _pg16 = bh.build_parser().parse_args(
+              ["headers", "-u", "https://x/", "--scope", "s.txt", "--exclude", "logout",
+               "--rps", "2.5", "--max-requests", "100"])
+          assert _pg16.scope == "s.txt" and _pg16.exclude == "logout"
+          assert _pg16.rps == 2.5 and _pg16.max_requests == 100, vars(_pg16)
+          _pt16 = bh.build_parser().parse_args(
+              ["triage", "--dir", "some", "--top", "5", "--min-severity", "medium",
+               "--only", "fuzz,dns"])
+          assert _pt16.cmd == "triage" and _pt16.top == 5
+          assert _pt16.min_severity == "medium" and _pt16.only == "fuzz,dns"
+          _srcm16 = __import__("inspect").getsource(bh.main)
+          assert '"triage": cmd_triage' in _srcm16
+          assert 'args.cmd == "triage"' in _srcm16
+          assert '("rps", 0.0), ("max_requests", 0)' in _srcm16
+          assert "passive=True" in __import__("inspect").getsource(bh.doh_json)
+          assert "_honor_retry_after" in __import__("inspect").getsource(bh._headers_get)
+          assert 'URL_FILTER["enabled"]' in __import__("inspect").getsource(bh._headers_get)
+
+          # local HTTP E2E: scope gate, passive bypass, budget, Retry-After, triage CLI
+          _hits16 = []
+
+          class _H16(_H15):
+              mode16 = "ok"
+
+              def log_message(self, *a):
+                  pass
+
+              def _send16(self, code, body, extra=None):
+                  self.send_response(code)
+                  for _k, _v in (extra or {}).items():
+                      self.send_header(_k, _v)
+                  self.send_header("Content-Length", str(len(body)))
+                  self.end_headers()
+                  self.wfile.write(body)
+
+              def do_GET(self):
+                  _hits16.append(self.path)
+                  if _H16.mode16 == "flaky" and len(_hits16) == 1:
+                      self._send16(429, b"slow down",
+                                   {"Retry-After": "1", "Content-Type": "text/plain"})
+                      return
+                  self._send16(200,
+                               b"<html><head><title>t</title></head><body>hi</body></html>",
+                               {"Content-Type": "text/html"})
+
+          _srv16 = _S15(("127.0.0.1", 0), _H16)
+          _base16 = "http://127.0.0.1:%d/" % _srv16.server_address[1]
+          _th15.Thread(target=_srv16.serve_forever, daemon=True).start()
+          _e16 = dict(_os.environ, PYTHONIOENCODING="utf-8", NO_COLOR="1")
+          try:
+              # scope gate blocks target requests, passive bypasses
+              _hits16[:] = []
+              bh.set_url_filter(None, r"127\.0\.0\.1")
+              _st16, _hd16, _bd16 = bh.http(_base16 + "ping")
+              assert _st16 == 0 and "blocked" in _bd16, (_st16, _bd16)
+              assert _hits16 == [], _hits16
+              _st16, _hd16, _bd16 = bh.http(_base16 + "ping", passive=True)
+              assert _st16 == 200, (_st16, _bd16)
+              assert len(_hits16) == 1, _hits16
+              # _headers_get shares the same gate (v1.16 fix: no direct-OPENER bypass)
+              _st16g, _hd16g, _sc16, _fu16, _bd16g = bh._headers_get(_base16 + "hdr")
+              assert _st16g == 0 and "blocked" in _bd16g, (_st16g, _bd16g)
+              assert len(_hits16) == 1, _hits16
+              bh.set_url_filter(None, None)
+
+              # request budget
+              _hits16[:] = []
+              bh._rate.configure(rps=0, max_requests=1)
+              _st16, _hd16, _bd16 = bh.http(_base16 + "a")
+              assert _st16 == 200, (_st16, _bd16)
+              _st16, _hd16, _bd16 = bh.http(_base16 + "b")
+              assert _st16 == 0 and "budget" in _bd16, (_st16, _bd16)
+              assert len(_hits16) == 1, _hits16
+              bh._rate.configure(rps=0, max_requests=0)
+
+              # Retry-After honored on 429
+              _hits16[:] = []
+              _H16.mode16 = "flaky"
+              _t16r = _time16.monotonic()
+              _st16, _hd16, _bd16 = bh.http(_base16 + "limited")
+              _el16 = _time16.monotonic() - _t16r
+              _H16.mode16 = "ok"
+              assert _st16 == 429, _st16
+              assert _el16 >= 0.9, _el16
+              assert _hd16.get("retry-after") == "1", _hd16
+
+              # triage CLI end-to-end
+              with _tempfile.TemporaryDirectory() as td:
+                  _rd16 = _os.path.join(td, "run1")
+                  _os.makedirs(_rd16)
+
+                  def _w16(name, obj):
+                      with open(_os.path.join(_rd16, name), "w", encoding="utf-8") as f:
+                          _json.dump(obj, f)
+
+                  _w16("fuzz.json", {"findings": [
+                      {"type": "xss-reflected-raw", "severity": "high",
+                       "url": "https://x.test/search?q=1", "param": "q",
+                       "evidence": "raw <bhxss1> reflected"},
+                      {"type": "sql-error", "severity": "medium",
+                       "url": "https://x.test/item?id=1", "param": "id",
+                       "evidence": "SQL syntax near 'id'"}]})
+                  _w16("secrets.json", [{"url": "https://x.test/app.js",
+                                         "secrets": [["AWS_KEY", "AKIAEXAMPLE1234567"]]}])
+                  _w16("dns.json", [{"domain": "x.test",
+                                     "findings": [{"type": "dns-dmarc-missing",
+                                                   "severity": "low", "ref": "",
+                                                   "evidence": "no _dmarc TXT"}]}])
+                  _ptr16 = _sp.run([sys.executable, "bh.py", "triage", "--dir", _rd16,
+                                    "--json", "--quiet"],
+                                   capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", env=_e16, timeout=120)
+                  assert _ptr16.returncode == 0, _ptr16.stdout + _ptr16.stderr
+                  _tj16 = _json.load(open(_os.path.join(_rd16, "triage.json"),
+                                          encoding="utf-8"))
+                  assert _tj16["version"] == "1.16", _tj16["version"]
+                  assert _tj16["summary"]["total"] == 4, _tj16["summary"]
+                  _bp16 = _tj16["summary"]["by_priority"]
+                  assert (_bp16["P1"], _bp16["P2"], _bp16["P3"]) == (2, 1, 1), _bp16
+                  assert [i["id"] for i in _tj16["items"]] == [
+                      "T-001", "T-002", "T-003", "T-004"], _tj16["items"]
+                  _sc16b = [i["score"] for i in _tj16["items"]]
+                  assert _sc16b == sorted(_sc16b, reverse=True), _sc16b
+                  assert _tj16["items"][0]["module"] == "secrets", _tj16["items"][0]
+                  assert _tj16["items"][0]["priority"] == "P1"
+                  assert _tj16["items"][0]["score"] == 95, _tj16["items"][0]
+                  assert _tj16["items"][0]["hint"], _tj16["items"][0]
+                  _md16 = open(_os.path.join(_rd16, "triage.md"),
+                               encoding="utf-8").read()
+                  assert "## P1 — Fix now" in _md16
+                  assert "## P2 — Schedule" in _md16
+                  assert "## P3 — Backlog" in _md16
+                  assert "- [ ] `T-001`" in _md16, _md16[:400]
+                  assert "- verify:" in _md16
+                  _ev16 = [_json.loads(x) for x in _ptr16.stdout.splitlines() if x.strip()]
+                  assert sum(1 for e in _ev16
+                             if e.get("event") == "triage_item") == 4, _ev16
+                  _sm16 = [e for e in _ev16 if e.get("event") == "triage_summary"]
+                  assert _sm16 and _sm16[0]["by_priority"]["P1"] == 2, _sm16
+
+                  # --top cap
+                  _ptop16 = _sp.run([sys.executable, "bh.py", "triage", "--dir", _rd16,
+                                     "-o", _os.path.join(td, "t2"), "--top", "1",
+                                     "--quiet"],
+                                    capture_output=True, text=True, encoding="utf-8",
+                                    errors="replace", env=_e16, timeout=120)
+                  assert _ptop16.returncode == 0, _ptop16.stdout + _ptop16.stderr
+                  _tj16b = _json.load(open(_os.path.join(td, "t2", "triage.json"),
+                                           encoding="utf-8"))
+                  assert _tj16b["summary"]["total"] == 1, _tj16b["summary"]
+
+                  # min-severity filter
+                  _pms16 = _sp.run([sys.executable, "bh.py", "triage", "--dir", _rd16,
+                                    "-o", _os.path.join(td, "t3"), "--min-severity",
+                                    "high", "--quiet"],
+                                   capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", env=_e16, timeout=120)
+                  _tj16c = _json.load(open(_os.path.join(td, "t3", "triage.json"),
+                                           encoding="utf-8"))
+                  assert _tj16c["summary"]["total"] == 2, _tj16c["summary"]
+
+                  # no args -> exit 2 with guidance
+                  _pe16 = _sp.run([sys.executable, "bh.py", "triage"],
+                                  capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", env=_e16, timeout=60)
+                  assert _pe16.returncode == 2, _pe16.returncode
+                  assert "triage requires" in _pe16.stderr, _pe16.stderr[-300:]
+
+                  # missing scope file -> argparse error
+                  _ps16 = _sp.run([sys.executable, "bh.py", "headers", "-u", "https://x/",
+                                   "--scope", _os.path.join(td, "nope.txt")],
+                                  capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", env=_e16, timeout=60)
+                  assert _ps16.returncode == 2, _ps16.returncode
+                  assert "scope file not found" in _ps16.stderr, _ps16.stderr[-300:]
+
+                  # bad exclude regex -> argparse error
+                  _px16 = _sp.run([sys.executable, "bh.py", "headers", "-u", "https://x/",
+                                   "--exclude", "["],
+                                  capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", env=_e16, timeout=60)
+                  assert _px16.returncode == 2, _px16.returncode
+                  assert "invalid regex" in _px16.stderr, _px16.stderr[-300:]
+
+                  # scope-block CLI: headers never touches the local server
+                  _sfo16 = _os.path.join(td, "scope_other.txt")
+                  with open(_sfo16, "w", encoding="utf-8") as f:
+                      f.write("example.com" + chr(10))
+                  _hits16[:] = []
+                  _pb16 = _sp.run([sys.executable, "bh.py", "headers", "-u", _base16,
+                                   "--scope", _sfo16, "-o", _os.path.join(td, "o1"),
+                                   "--quiet", "--timeout", "5"],
+                                  capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", env=_e16, timeout=120)
+                  assert _pb16.returncode == 0, _pb16.stdout + _pb16.stderr
+                  assert _hits16 == [], _hits16
+
+                  # scope-allow CLI: local host in scope -> request happens
+                  _sfl16 = _os.path.join(td, "scope_local.txt")
+                  with open(_sfl16, "w", encoding="utf-8") as f:
+                      f.write("127.0.0.1" + chr(10))
+                  _hits16[:] = []
+                  _pa16 = _sp.run([sys.executable, "bh.py", "headers", "-u", _base16,
+                                   "--scope", _sfl16, "-o", _os.path.join(td, "o2"),
+                                   "--quiet", "--timeout", "5"],
+                                  capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", env=_e16, timeout=120)
+                  assert _pa16.returncode == 0, _pa16.stdout + _pa16.stderr
+                  assert len(_hits16) >= 1, _hits16
+
+                  # exclude regex CLI
+                  _hits16[:] = []
+                  _pxr16 = _sp.run([sys.executable, "bh.py", "headers", "-u", _base16,
+                                    "--exclude", r"127\.0\.0\.1",
+                                    "-o", _os.path.join(td, "o3"), "--quiet",
+                                    "--timeout", "5"],
+                                   capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", env=_e16, timeout=120)
+                  assert _pxr16.returncode == 0, _pxr16.stdout + _pxr16.stderr
+                  assert _hits16 == [], _hits16
+
+                  # max-requests budget CLI
+                  _hits16[:] = []
+                  _pbd16 = _sp.run([sys.executable, "bh.py", "headers", "-u", _base16,
+                                    "--max-requests", "2", "-o", _os.path.join(td, "o4"),
+                                    "--quiet", "--timeout", "5"],
+                                   capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", env=_e16, timeout=120)
+                  assert _pbd16.returncode == 0, _pbd16.stdout + _pbd16.stderr
+                  assert 1 <= len(_hits16) <= 2, _hits16
+
+                  # Retry-After end-to-end via CLI (first hit flaky)
+                  _hits16[:] = []
+                  _H16.mode16 = "flaky"
+                  _t16c = _time16.monotonic()
+                  _prt16 = _sp.run([sys.executable, "bh.py", "headers", "-u", _base16,
+                                    "-o", _os.path.join(td, "o5"), "--quiet",
+                                    "--timeout", "5"],
+                                   capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", env=_e16, timeout=120)
+                  _el16c = _time16.monotonic() - _t16c
+                  _H16.mode16 = "ok"
+                  assert _prt16.returncode == 0, _prt16.stdout + _prt16.stderr
+                  assert _el16c >= 0.9, _el16c
+          finally:
+              _srv16.shutdown()
+              _srv16.server_close()
 
           print("offline logic tests passed")
           PY

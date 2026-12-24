@@ -17,6 +17,7 @@ passive subdomain enum → DNS resolve → live probe → tech fingerprint
       → well-known & config file audit (robots/sitemap/security.txt/app-link manifests)
       → report → diff vs baseline → multi-run history → scheduled watch
       → export (HTML/PDF report, checklist.md, findings.csv)
+      → triage queue (P1/P2/P3 prioritized work list)
 ```
 
 ## Why another recon tool?
@@ -149,6 +150,17 @@ What it does differently:
   checklist, print styles), a native dependency-free `report.pdf`, `checklist.md`,
   formula-safe `findings.csv` and `export.json`. Every finding gets an ID (`F-001`…), a manual
   verification hint, and a 5-step checklist. No new requests to the target.
+- **Triage queue** — `bh.py triage --dir ./bh_out/target.com` turns any run into a prioritized
+  P1/P2/P3 work queue (fully offline): deterministic score = severity weight (crit 100 / high 80 /
+  med 50 / low 20 / info 5) + exploitability boost (env/.git/takeover +20, secrets/JWT +15,
+  SQLi/RCE/SSTI/traversal/IDOR/auth-bypass +12, XSS/open-redirect/host-header/CORS +8), clamped
+  0–100. Writes `triage.json` (stable `T-NNN` ids) + `triage.md` checkbox sections grouped by
+  priority.
+- **Scope & rate controls** — `--scope FILE` (host/domain/`*.domain`/URL-prefix allowlist, one per
+  line, `#` comments), `--exclude REGEX`, `--rps N` global pacing and `--max-requests N` request
+  budget on every command. OSINT sources and DoH bypass the scope gate (they never talk to the
+  target) but still count against the budget; HTTP 429/503 responses honor `Retry-After`
+  (capped at 60s).
 - **Cumulative report** — run `recon`, then `urls`, then `dirs` into the same output dir and
   every section lands in one `report.md`.
 - **Readable terminal UI** — colored header, boxed section banners, TTY-only progress bar and
@@ -197,6 +209,7 @@ python bh.py recon -d target.com
 | `history` | Multi-run timeline from run dirs (`--runs` or `--root`): new/resolved per run, open findings with first-seen/age, `history.md` + `history.json` |
 | `watch`   | Monitor cycles into `ROOT/run-<timestamp>`: full/selected modules per cycle, diff vs accumulated state, auto history, `--fail-on-new` exits 2 |
 | `export`  | Export a run dir to self-contained `report.html`, native `report.pdf`, `checklist.md`, formula-safe `findings.csv`, `export.json` (filters, hints, finding IDs) |
+| `triage`  | Offline P1/P2/P3 prioritized work queue from a previous run: severity + exploitability scoring, `triage.json` (`T-NNN` ids) + `triage.md` checkbox sections; `--min-severity`, `--only`, `--top` |
 | `config`  | Show resolved config/profile (secrets redacted), print path, or write an example `--init` |
 | `all`     | `recon` + `urls` + `secrets` + offline `jwt` in one pass; add `--active` to chain `takeover` + `cors` + `fuzz` + `graphql` + `api` + `sourcemaps` + `headers` + `redirects` + `exposure` + `wellknown` + `dns` + `oidc` |
 
@@ -307,6 +320,11 @@ python bh.py oidc -u https://target.com
 python bh.py oidc -d target.com --max-candidates 6
 python bh.py oidc -u https://target.com --json --quiet | jq -c 'select(.event=="finding")'
 
+# 10m. Triage queue (offline P1/P2/P3 work list from a previous run)
+python bh.py triage --dir ./bh_out/target.com
+python bh.py triage -d target.com --min-severity medium --only fuzz,cors,graphql
+python bh.py triage -d target.com --top 25 --json --quiet | jq -c 'select(.event=="triage_item")'
+
 # 11. NDJSON for jq / CI (logs stay on stderr)
 python bh.py fuzz -d target.com --json --quiet | jq -c 'select(.severity=="high")'
 
@@ -366,6 +384,11 @@ python bh.py recon -d target.com --threads 40 --timeout 8
 # 16. Color control
 python bh.py recon -d target.com --color always   # force ANSI even when piped
 python bh.py recon -d target.com --color never    # plain text, no escapes
+
+# 17. Scope & rate limiting (global flags, every command)
+python bh.py headers -d target.com --scope scope.txt
+python bh.py fuzz -d target.com --exclude 'logout|wp-admin' --rps 5
+python bh.py dirs -u https://target.com --max-requests 500 --rps 10
 ```
 
 ## Authenticated testing
@@ -1186,6 +1209,77 @@ python bh.py export --dir ./bh_out/target.com --format csv --json --quiet | jq -
   (logs on stderr). `--quiet`, `--color`, `--config`/`--profile` behave like other commands.
 - **No new target requests** — export only reads local run JSON files.
 
+## Triage queue (`triage`)
+
+```bash
+# build the queue from a previous run (offline, no requests)
+python bh.py triage --dir ./bh_out/target.com
+
+# -d / -u resolve the source dir to bh_out/<host>; -o moves the outputs elsewhere
+python bh.py triage -d target.com
+python bh.py triage -u https://target.com/api/me -o ./queue
+
+# narrow + cap
+python bh.py triage --dir ./bh_out/target.com --min-severity medium --only fuzz,cors,graphql
+python bh.py triage -d target.com --top 25
+
+# machine-readable stream
+python bh.py triage --dir ./bh_out/target.com --json --quiet | jq -c 'select(.event=="triage_item")'
+```
+
+`triage` reads the same module JSON files as `export`/`diff`/`history` and turns them into a
+prioritized work queue — what to fix or report first, without re-probing anything:
+
+- **Scoring** — each finding gets a deterministic 0–100 score: severity weight
+  (critical 100, high 80, medium 50, low 20, info 5) plus an exploitability boost matched
+  against the finding type (best rule wins): confirmed `.env`/`.git` exposure or confirmed
+  takeover **+20**, secrets / weak JWT / `alg=none` **+15**, SQL error / RCE / SSTI / traversal /
+  IDOR / auth-bypass **+12**, reflected XSS / open redirect / host-header injection / CORS
+  misconfig **+8**. The total is clamped to 100.
+- **Priority** — score ≥ 75 → **P1** (fix now), ≥ 45 → **P2** (schedule), else **P3** (backlog).
+- **Ordering** — items are sorted by score descending, then module/type/URL/param, and numbered
+  `T-001`, `T-002`, … (stable within one queue).
+- **Filters** — `--min-severity info|low|medium|high|critical` (default `info`) and
+  `--only fuzz,cors,...` run before scoring; `--top N` caps the queue after scoring.
+- **Outputs** (`-o DIR`, default = the source dir):
+  - `triage.json` — generated timestamp, tool version, target, source dir, summary
+    (`by_priority`, `by_severity`, `by_module`, filters) and the projected items
+    (`id`, `priority`, `score`, `module`, `type`, `severity`, `url`, `param`, `location`,
+    `evidence`, `hint`).
+  - `triage.md` — checkbox queue grouped in `## P1 — Fix now`, `## P2 — Schedule`,
+    `## P3 — Backlog` sections; each item lists severity, module/type, score, URL, param,
+    evidence and the verification hint.
+- **NDJSON** — `--json` emits one `triage_item` per item plus one `triage_summary` on stdout
+  (logs on stderr). `--quiet` keeps `[+]`/`[!]` lines.
+- **No new target requests** — `triage` is pure post-processing of local files.
+
+## Scope filtering & rate limiting
+
+Global flags available on every command:
+
+- **`--scope FILE`** — allowlist, one entry per line (`#` comments, blanks skipped):
+  - `example.com` or `*.example.com` — the host itself and all subdomains;
+  - `https://api.example.com/v1` — URL prefix (`url.startswith`).
+  Target requests to anything else are skipped before they leave the machine (one info line is
+  logged). OSINT sources (crt.sh, Wayback, CommonCrawl, OTX, urlscan, certspotter, rapiddns) and
+  DoH never match the gate — they talk to third-party providers, not the target — but they still
+  count against the request budget. A missing file or an invalid `--exclude` pattern exits with
+  an argparse error before any request is sent.
+- **`--exclude REGEX`** — skip target URLs matching this regex (matched against the full URL).
+  Combined with `--scope`, the exclude wins first.
+- **`--rps N`** — global requests-per-second cap, enforced across all threads via a shared
+  governor (default `0` = unlimited).
+- **`--max-requests N`** — total request budget for the run; once spent, further target requests
+  are skipped (logged once). Useful for staying inside a program's rate-limit rules.
+- **Retry-After** — HTTP 429/503 responses automatically honor the `Retry-After` header
+  (delta-seconds or HTTP-date), capped at 60 seconds, in both `http()` and the header-audit
+  request path.
+
+```bash
+# only probe what's listed, at 5 req/s, hard-capped at 200 requests
+python bh.py all -d target.com --scope scope.txt --rps 5 --max-requests 200
+```
+
 ## Terminal output
 
 `bh.py` renders a colored header, boxed section banners, a live progress bar and a summary
@@ -1208,7 +1302,7 @@ box at the end of every command.
 
 ```
   ────────────────────────────────────────────────────────────────
-  ◆ bh.py v1.15  · Bug Hunter Lite  · zero-dep recon
+  ◆ bh.py v1.16  · Bug Hunter Lite  · zero-dep recon
   ────────────────────────────────────────────────────────────────
 
   ╭────────────────────────────────────────────────────────────────╮
@@ -1261,6 +1355,8 @@ bh_out/<domain>/
 ├── wellknown.json # per-origin well-known/config file inventory + analysis findings
 ├── dns.json       # DNS record audit over DoH: records, policy TXTs, dangling NS/MX, findings
 ├── oidc.json      # OIDC discovery candidates: endpoints, features, JWKS summary, findings
+├── triage.json    # triage queue: T-NNN ids, priority/score, summary (written by `triage`)
+├── triage.md      # triage queue as P1/P2/P3 markdown checkboxes (written by `triage`)
 └── report.md      # cumulative report
 ```
 
@@ -1462,6 +1558,14 @@ unauthenticated dynamic registration) and the JWKS (empty, symmetric `oct` keys,
 RSA modulus < 2048, missing `kid`, unreachable `jwks_uri`). Discovery responses are public by
 design — the findings are configuration weaknesses, not "the doc is exposed".
 
+**Triage** (`triage`) — pure offline post-processing: collects findings with the same
+normalizer as `export`, then scores each one = severity weight + exploitability boost
+(substring rules on the finding type: confirmed `.env`/`.git`/takeover +20, secrets/JWT +15,
+SQLi/RCE/SSTI/traversal/IDOR/auth-bypass +12, XSS/redirect/host-header/CORS +8, clamped to 100)
+and buckets it into P1/P2/P3. The score is deterministic — the same run directory always
+produces the same queue — so re-runs are comparable and the markdown checkboxes double as a
+manual verification workflow.
+
 **Diff** (`diff`) — loads module files from the baseline and current directories, normalizes
 each finding to a stable key (module, type, URL, param, location, plus status/digest where it
 matters: dirs status, secret value hash, host name), and compares. Modules absent from the new
@@ -1627,7 +1731,7 @@ table and trailer); CSV cells are passed through formula-injection neutralizatio
 - [x] Redirect chain audit + open-redirect param probes (`redirects`) — v1.13
 - [x] Sensitive file exposure + well-known/config file audit (`exposure`, `wellknown`) + `dirs --preset` — v1.14
 - [x] DNS record audit over DoH + OIDC discovery audit (`dns`, `oidc`) — v1.15
-- [ ] Triage queue (`triage`) + `--scope`/`--exclude` + `--rps`/`--max-requests` rate caps — v1.16
+- [x] Triage queue (`triage`) + `--scope`/`--exclude` + `--rps`/`--max-requests` rate caps — v1.16
 - [ ] Cache audit + HTTP methods probe (`OPTIONS`/`TRACE`) + IDOR checks + CRLF probe in `fuzz` — v1.17
 - [ ] SARIF export + watch webhook + nuclei/httpx ingest + Python 3.13/3.14 CI + `--retries` — v1.18
 

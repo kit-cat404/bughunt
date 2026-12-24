@@ -24,12 +24,20 @@ Modules:
   params   : hidden query-parameter discovery (baseline vs random control, optional probes)
   dns      : DNS record audit over DoH (SPF/DMARC/DKIM/CAA/MTA-STS/TLS-RPT, dangling NS/MX, wildcard)
   oidc     : OIDC discovery audit (openid-configuration inventory, issuer match, JWKS hygiene)
+  triage   : offline P1/P2/P3 prioritized finding queue from a previous run (triage.json + triage.md)
   history  : multi-run trend/timeline of new/resolved findings + open findings first-seen
   watch    : monitor cycles into a run root, diff each cycle vs previous state, auto history
   export   : export findings to self-contained HTML, native PDF, checklist.md and CSV
   diff     : retest mode — compare two output dirs, highlight new & resolved findings
   config   : show / init config file (defaults + profiles), secrets redacted
   all      : recon + urls + secrets in one shot -> report.md
+
+Global controls (most commands):
+  --scope FILE        only probe hosts/URL-prefixes listed in FILE (one per line, # comments)
+  --exclude REGEX     skip target URLs matching REGEX (full-URL match)
+  --rps N             max requests per second, global across threads
+  --max-requests N    total request budget; further requests are skipped
+  (HTTP 429/503 responses honor the Retry-After header, capped at 60s)
 
 Usage:
   python bh.py recon    -d example.com
@@ -57,6 +65,7 @@ Usage:
   python bh.py history  --root ./bh_runs
   python bh.py watch    -d example.com --root ./bh_runs --fail-on-new
   python bh.py export   --dir ./bh_out/example.com
+  python bh.py triage   --dir ./bh_out/example.com --min-severity medium
   python bh.py config   --init
   python bh.py takeover -d example.com --profile bugcrowd
   python bh.py all      -d example.com --json --quiet | jq
@@ -85,8 +94,9 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
+from email.utils import parsedate_to_datetime
 
-VERSION = "1.15"
+VERSION = "1.16"
 MAXBODY = 3 * 1024 * 1024
 
 # Runtime output mode (set from CLI before any command runs).
@@ -114,6 +124,63 @@ PROXY = None
 DEFAULT_HEADERS = {}
 CUSTOM_UA = None
 SCOPE = {"domain": "", "host": ""}
+
+# URL targeting filter (--scope FILE / --exclude REGEX). Set once per run in main().
+# Only non-"passive" requests are gated; OSINT sources and DoH bypass it.
+URL_FILTER = {"enabled": False, "hosts": [], "prefixes": [], "exclude": None}
+
+
+class _RateGovernor(object):
+    """Global request governor: --rps spacing + --max-requests budget (thread-safe).
+
+    wait() reserves the next request slot and returns:
+      "ok"        - proceed with the request (after optional rps spacing sleep)
+      "exhausted" - budget spent; caller should log this ONCE
+      "skip"      - budget spent; silent (subsequent calls)
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.interval = 0.0
+        self.next_at = 0.0
+        self.budget = 0
+        self.used = 0
+        self._exhausted = False
+
+    def configure(self, rps=0.0, max_requests=0):
+        with self._lock:
+            try:
+                rps = float(rps or 0)
+            except (TypeError, ValueError):
+                rps = 0.0
+            try:
+                max_requests = int(max_requests or 0)
+            except (TypeError, ValueError):
+                max_requests = 0
+            self.interval = (1.0 / rps) if rps > 0 else 0.0
+            self.budget = max_requests if max_requests > 0 else 0
+            self.used = 0
+            self.next_at = 0.0
+            self._exhausted = False
+
+    def wait(self):
+        with self._lock:
+            if self.budget and self.used >= self.budget:
+                first = not self._exhausted
+                self._exhausted = True
+                return "exhausted" if first else "skip"
+            delay = 0.0
+            if self.interval > 0.0:
+                now = time.monotonic()
+                delay = max(0.0, self.next_at - now)
+                self.next_at = max(now, self.next_at) + self.interval
+            self.used += 1
+        if delay > 0.0:
+            time.sleep(delay)
+        return "ok"
+
+
+_rate = _RateGovernor()
 
 
 def parse_header_arg(raw):
@@ -196,6 +263,111 @@ def _headers_apply(url):
     return False
 
 
+def parse_scope_file(path):
+    """Read a scope file: one host/domain/URL-prefix per line, '#' comments, blanks skipped.
+
+    Entry forms:
+      example.com            host or any subdomain (also *.example.com)
+      https://api.example.com/v1   URL prefix (url.startswith)
+    """
+    entries = []
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            entries.append(line)
+    return entries
+
+
+def set_url_filter(scope_path=None, exclude_regex=None):
+    """Configure --scope/--exclude global URL gate.
+
+    Raises FileNotFoundError when the scope file is missing and re.error for a
+    bad --exclude pattern (main() turns both into argparse errors).
+    """
+    global URL_FILTER
+    hosts, prefixes = [], []
+    if scope_path:
+        for entry in parse_scope_file(scope_path):
+            if "://" in entry:
+                prefixes.append(entry)
+            else:
+                h = entry.lower().strip()
+                if h.startswith("*."):
+                    h = h[2:]
+                h = h.strip("/")
+                if h:
+                    hosts.append(h)
+    exclude = re.compile(exclude_regex) if exclude_regex else None
+    URL_FILTER = {"enabled": bool(hosts or prefixes or exclude),
+                  "hosts": hosts, "prefixes": prefixes, "exclude": exclude}
+    return URL_FILTER
+
+
+def url_allowed(url):
+    """True when url passes the --exclude regex and --scope host/prefix patterns."""
+    flt = URL_FILTER
+    if flt["exclude"] is not None and flt["exclude"].search(url):
+        return False
+    if not flt["hosts"] and not flt["prefixes"]:
+        return True
+    for pfx in flt["prefixes"]:
+        if url.startswith(pfx):
+            return True
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+    except Exception:
+        return False
+    if not host:
+        return False
+    for h in flt["hosts"]:
+        if host == h or host.endswith("." + h):
+            return True
+    return False
+
+
+_SCOPE_BLOCK_LOGGED = {"done": False}
+
+
+def _log_scope_block():
+    if not _SCOPE_BLOCK_LOGGED["done"]:
+        _SCOPE_BLOCK_LOGGED["done"] = True
+        log("  [*] --scope/--exclude: out-of-scope target request(s) skipped")
+
+
+def _retry_after_seconds(value):
+    """Parse a Retry-After header value (delta-seconds or HTTP-date) -> seconds (0 = none)."""
+    value = (value or "").strip()
+    if not value:
+        return 0
+    try:
+        return max(0, int(value))
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(value)
+        if dt is None:
+            return 0
+        return max(0, int(dt.timestamp() - time.time()))
+    except Exception:
+        return 0
+
+
+def _honor_retry_after(status, hdrs):
+    """Sleep for a 429/503 Retry-After (capped at 60s) so polite runs back off."""
+    if status not in (429, 503):
+        return 0
+    secs = _retry_after_seconds(hdrs.get("retry-after") if hdrs else None)
+    if secs <= 0:
+        return 0
+    capped = min(secs, 60)
+    log("  [!] HTTP %d rate limited: honoring Retry-After %ds%s"
+        % (status, secs, " (capped 60s)" if capped != secs else ""))
+    time.sleep(capped)
+    return capped
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -222,12 +394,22 @@ set_proxy(None)
 
 
 def http(url, method="GET", timeout=15, headers=None, data=None, maxbody=MAXBODY,
-         follow_redirects=True):
+         follow_redirects=True, passive=False):
     """Return (status, headers_dict, body_text). Never raises for HTTP errors.
 
     With follow_redirects=False a 3xx is returned as-is (Location in headers),
     which lets callers report redirect targets instead of silently following them.
+
+    passive=True marks OSINT/DoH requests: they bypass the --scope/--exclude gate
+    (they talk to third-party providers, never the target). All requests count
+    against --rps spacing and the --max-requests budget.
     """
+    slot = _rate.wait()
+    if slot != "ok":
+        return 0, {}, "bh: request budget exhausted (--max-requests)"
+    if URL_FILTER["enabled"] and not passive and not url_allowed(url):
+        _log_scope_block()
+        return 0, {}, "bh: blocked by --scope/--exclude"
     opener = OPENER if follow_redirects else OPENER_NOREDIRECT
     req = urllib.request.Request(url, method=method, data=data)
     custom = _headers_apply(url)
@@ -245,13 +427,16 @@ def http(url, method="GET", timeout=15, headers=None, data=None, maxbody=MAXBODY
     try:
         with opener.open(req, timeout=timeout) as r:
             raw = r.read(maxbody)
-            return r.status, {k.lower(): v for k, v in r.headers.items()}, decode(raw)
+            hdrs = {k.lower(): v for k, v in r.headers.items()}
+            _honor_retry_after(r.status, hdrs)
+            return r.status, hdrs, decode(raw)
     except urllib.error.HTTPError as e:
         try:
             raw = e.read(maxbody)
         except Exception:
             raw = b""
         hdrs = {k.lower(): v for k, v in (e.headers.items() if e.headers else [])}
+        _honor_retry_after(e.code, hdrs)
         return e.code, hdrs, decode(raw)
     except Exception as e:
         return 0, {}, "%s: %s" % (type(e).__name__, e)
@@ -266,8 +451,8 @@ def decode(raw):
         return raw.decode("latin-1", "replace")
 
 
-def get_json(url, timeout=25):
-    st, _, body = http(url, timeout=timeout)
+def get_json(url, timeout=25, passive=False):
+    st, _, body = http(url, timeout=timeout, passive=passive)
     if st != 200 or not body:
         return None
     try:
@@ -700,7 +885,7 @@ class Progress:
 
 def src_crtsh(domain):
     out = set()
-    data = get_json("https://crt.sh/?q=%%25.%s&output=json" % domain, timeout=40)
+    data = get_json("https://crt.sh/?q=%%25.%s&output=json" % domain, timeout=40, passive=True)
     if isinstance(data, list):
         for row in data:
             for name in str(row.get("name_value", "")).split("\n"):
@@ -710,7 +895,7 @@ def src_crtsh(domain):
 
 def src_hackertarget(domain):
     out = set()
-    st, _, body = http("https://api.hackertarget.com/hostsearch/?q=%s" % domain, timeout=30)
+    st, _, body = http("https://api.hackertarget.com/hostsearch/?q=%s" % domain, timeout=30, passive=True)
     if st == 200 and "," in body:
         for line in body.splitlines():
             if "," in line:
@@ -720,7 +905,7 @@ def src_hackertarget(domain):
 
 def src_otx(domain):
     out = set()
-    data = get_json("https://otx.alienvault.com/api/v1/indicators/domain/%s/passive_dns" % domain, timeout=30)
+    data = get_json("https://otx.alienvault.com/api/v1/indicators/domain/%s/passive_dns" % domain, timeout=30, passive=True)
     if isinstance(data, dict):
         for rec in data.get("passive_dns", []) or []:
             out.add(norm_host(rec.get("hostname", "")))
@@ -731,7 +916,7 @@ def src_certspotter(domain):
     out = set()
     data = get_json(
         "https://api.certspotter.com/v1/issuances?domain=%s&include_subdomains=true&expand=dns_names" % domain,
-        timeout=30,
+        timeout=30, passive=True,
     )
     if isinstance(data, list):
         for row in data:
@@ -742,7 +927,7 @@ def src_certspotter(domain):
 
 def src_urlscan(domain):
     out = set()
-    data = get_json("https://urlscan.io/api/v1/search/?q=domain:%s&size=1000" % domain, timeout=30)
+    data = get_json("https://urlscan.io/api/v1/search/?q=domain:%s&size=1000" % domain, timeout=30, passive=True)
     if isinstance(data, dict):
         for row in data.get("results", []) or []:
             dom = (row.get("page") or {}).get("domain")
@@ -753,7 +938,7 @@ def src_urlscan(domain):
 
 def src_rapiddns(domain):
     out = set()
-    st, _, body = http("https://rapiddns.io/subdomain/%s?full=1" % domain, timeout=30)
+    st, _, body = http("https://rapiddns.io/subdomain/%s?full=1" % domain, timeout=30, passive=True)
     if st == 200 and body:
         for m in re.finditer(r">([A-Za-z0-9_\-\.]+\.%s)<" % re.escape(domain), body):
             out.add(norm_host(m.group(1)))
@@ -847,7 +1032,7 @@ def urls_wayback(domain, limit=5000):
         "&collapse=urlkey&filter=statuscode:200&limit=%d" % (domain, limit)
     )
     for attempt in range(3):
-        st, _, body = http(q, timeout=60)
+        st, _, body = http(q, timeout=60, passive=True)
         if st == 200 and body.strip().startswith("["):
             try:
                 data = json.loads(body)
@@ -874,7 +1059,7 @@ def urls_otx(domain, limit=5000):
         data = get_json(
             "https://otx.alienvault.com/api/v1/indicators/domain/%s/url_list?limit=500&page=%d"
             % (domain, page),
-            timeout=30,
+            timeout=30, passive=True,
         )
         if not isinstance(data, dict):
             break
@@ -893,7 +1078,7 @@ def urls_otx(domain, limit=5000):
 
 def urls_urlscan(domain, limit=5000):
     out = set()
-    data = get_json("https://urlscan.io/api/v1/search/?q=domain:%s&size=1000" % domain, timeout=30)
+    data = get_json("https://urlscan.io/api/v1/search/?q=domain:%s&size=1000" % domain, timeout=30, passive=True)
     if isinstance(data, dict):
         for row in data.get("results", []) or []:
             u = (row.get("page") or {}).get("url")
@@ -906,7 +1091,7 @@ def urls_urlscan(domain, limit=5000):
 
 def urls_commoncrawl(domain, limit=5000):
     out = set()
-    idx = get_json("https://index.commoncrawl.org/collinfo.json", timeout=30)
+    idx = get_json("https://index.commoncrawl.org/collinfo.json", timeout=30, passive=True)
     if not isinstance(idx, list) or not idx:
         return out
     api = idx[0].get("cdx-api")
@@ -914,7 +1099,7 @@ def urls_commoncrawl(domain, limit=5000):
         return out
     st, _, body = http(
         "%s?url=*.%s&output=json&fl=url&collapse=urlkey&limit=%d" % (api, domain, limit),
-        timeout=60,
+        timeout=60, passive=True,
     )
     if st == 200 and body:
         for line in body.splitlines():
@@ -2839,7 +3024,7 @@ def doh_json(name, rtype="CNAME", timeout=10):
     for base in DOH_ENDPOINTS:
         url = "%s?name=%s&type=%s" % (base, urllib.parse.quote(name), rtype)
         st, _h, body = http(url, headers={"Accept": "application/dns-json"},
-                            timeout=timeout, maxbody=256 * 1024)
+                            timeout=timeout, maxbody=256 * 1024, passive=True)
         if st == 200 and body:
             try:
                 data = json.loads(body)
@@ -4774,7 +4959,16 @@ def _headers_get(url, timeout=12, maxbody=32 * 1024):
 
     Duplicate CSP headers are joined with ', '; Set-Cookie is collected per header line
     (http() keeps only the last duplicate). Never raises for HTTP errors.
+
+    Shares the global request governor (budget/rps) and the --scope/--exclude gate,
+    and honors Retry-After on 429/503 — same rules as http().
     """
+    slot = _rate.wait()
+    if slot != "ok":
+        return 0, {}, [], url, "bh: request budget exhausted (--max-requests)"
+    if URL_FILTER["enabled"] and not url_allowed(url):
+        _log_scope_block()
+        return 0, {}, [], url, "bh: blocked by --scope/--exclude"
     req = urllib.request.Request(url, method="GET")
     custom = _headers_apply(url)
     ua = CUSTOM_UA if (custom and CUSTOM_UA) else random.choice(UA_POOL)
@@ -4812,6 +5006,7 @@ def _headers_get(url, timeout=12, maxbody=32 * 1024):
             hdrs[lk] = hdrs[lk] + ", " + v
         else:
             hdrs[lk] = v
+    _honor_retry_after(status, hdrs)
     return status, hdrs, set_cookies, final_url, decode(raw)
 
 
@@ -10199,6 +10394,196 @@ def cmd_export(args):
             "target": target, "formats": formats}
 
 
+# ------------------------------------------------------------------- triage
+
+TRIAGE_SEV_WEIGHT = {"critical": 100, "high": 80, "medium": 50, "low": 20, "info": 5}
+
+# Exploitability boosts matched as substrings of the finding type (best match wins).
+TRIAGE_BONUS_RULES = [
+    (("exposure-env", "exposure-git", "takeover-confirmed"), 20),
+    (("secret", "jwt-weak", "jwt-alg-none"), 15),
+    (("sql", "rce", "ssti", "traversal", "idor", "auth-bypass"), 12),
+    (("xss", "redirect-open", "host-header", "cors-"), 8),
+]
+
+
+def triage_bonus(ftype):
+    """Exploitability boost (0-20) for a finding type, from the substring rule table."""
+    t = (ftype or "").lower()
+    best = 0
+    for keys, bonus in TRIAGE_BONUS_RULES:
+        if any(k in t for k in keys):
+            best = max(best, bonus)
+    return best
+
+
+def triage_score(severity, ftype):
+    """Deterministic 0-100 priority score = severity weight + exploitability boost."""
+    base = TRIAGE_SEV_WEIGHT.get((severity or "info").lower(), 5)
+    return max(0, min(100, base + triage_bonus(ftype)))
+
+
+def triage_priority(score):
+    """P1 (>=75) fix now, P2 (>=45) schedule, P3 (<45) backlog."""
+    if score >= 75:
+        return "P1"
+    if score >= 45:
+        return "P2"
+    return "P3"
+
+
+def _triage_md_text(value, width=300):
+    """Collapse whitespace so evidence never breaks the markdown line layout."""
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    return text[:width] + ("..." if len(text) > width else "")
+
+
+def write_triage_md(outdir, target, source, items, summary, generated):
+    bp = summary["by_priority"]
+    bs = summary["by_severity"]
+    L = []
+    a = L.append
+    a("# Triage Queue — %s" % _triage_md_text(target, 120))
+    a("")
+    a("- Generated: %s" % generated)
+    a("- Tool: bh.py v%s" % VERSION)
+    a("- Source: `%s`" % _triage_md_text(source, 300))
+    a("- Queue: %d item(s) — P1 %d · P2 %d · P3 %d" % (
+        summary["total"], bp["P1"], bp["P2"], bp["P3"]))
+    a("- Severity: critical %d · high %d · medium %d · low %d · info %d" % (
+        bs["critical"], bs["high"], bs["medium"], bs["low"], bs["info"]))
+    if summary.get("filtered", {}).get("only") or \
+            summary.get("filtered", {}).get("min_severity") != "info":
+        a("- Filters: min-severity=%s, only=%s" % (
+            summary.get("filtered", {}).get("min_severity"),
+            ",".join(summary.get("filtered", {}).get("only") or []) or "-"))
+    a("")
+    sections = [
+        ("P1", "Fix now", "Reproduce first — highest impact, easiest to demonstrate."),
+        ("P2", "Schedule", "Valid findings worth reporting; verify, then batch them."),
+        ("P3", "Backlog", "Low-signal items; triage when time allows."),
+    ]
+    for pri, title, blurb in sections:
+        group = [i for i in items if i["priority"] == pri]
+        a("## %s — %s (%d)" % (pri, title, len(group)))
+        a("")
+        a("%s" % blurb)
+        a("")
+        if not group:
+            a("_Nothing in this bucket._")
+            a("")
+            continue
+        for it in group:
+            a("- [ ] `%s` **%s** · %s/%s · score %d — %s" % (
+                it["id"], it["severity"], it["module"], it["type"], it["score"],
+                _triage_md_text(it.get("url") or "-", 200)))
+            if it.get("param"):
+                a("  - param: `%s`" % _triage_md_text(it["param"], 120))
+            if it.get("evidence"):
+                a("  - evidence: %s" % _triage_md_text(it["evidence"], 300))
+            a("  - verify: %s" % _triage_md_text(it.get("hint") or "-", 300))
+        a("")
+    path = os.path.join(outdir, "triage.md")
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(L) + "\n")
+    return path
+
+
+def cmd_triage(args):
+    """Build a prioritized P1/P2/P3 work queue from a previous run's findings (offline)."""
+    url = getattr(args, "url", None)
+    domain = norm_host(args.domain) if getattr(args, "domain", None) else None
+    source = getattr(args, "dir", None)
+    target = None
+    if not source:
+        if url:
+            target = urllib.parse.urlparse(url).hostname or "target"
+            source = os.path.join("bh_out", target)
+        elif domain:
+            target = domain
+            source = os.path.join("bh_out", domain)
+    if not source:
+        log("  [!] triage requires --dir DIR (or -d/-u to resolve bh_out/<host>)")
+        return {"items": [], "summary": {"total": 0}, "files": {}}
+    if not target:
+        target = domain or os.path.basename(os.path.normpath(source)) or "target"
+    outdir = getattr(args, "out", None) or source
+    top = int(getattr(args, "top", 0) or 0)
+    banner("TRIAGE: %s" % source)
+    if not os.path.isdir(source):
+        log("  [!] source dir not found: %s" % source)
+
+    data = build_export_items(source, only=getattr(args, "only", None),
+                              min_severity=getattr(args, "min_severity", "info") or "info")
+    items, exsum = data["items"], data["summary"]
+
+    for it in items:
+        it["score"] = triage_score(it["severity"], it["type"])
+        it["priority"] = triage_priority(it["score"])
+    items.sort(key=lambda r: (-r["score"], r["module"], r["type"], r["url"],
+                              str(r.get("param") or ""), r["key"]))
+    if top > 0 and len(items) > top:
+        log("  [*] capping queue at --top %d of %d item(s)" % (top, len(items)))
+        items = items[:top]
+    for i, it in enumerate(items, 1):
+        it["id"] = "T-%03d" % i
+
+    by_pri = {"P1": 0, "P2": 0, "P3": 0}
+    by_sev = {s: 0 for s in EXPORT_SEVERITIES}
+    by_mod = {}
+    for it in items:
+        by_pri[it["priority"]] += 1
+        by_sev[it["severity"]] = by_sev.get(it["severity"], 0) + 1
+        by_mod[it["module"]] = by_mod.get(it["module"], 0) + 1
+    summary = {
+        "total": len(items), "by_priority": by_pri, "by_severity": by_sev,
+        "by_module": dict(sorted(by_mod.items())), "source": source, "top": top,
+        "filtered": exsum.get("filtered") or {},
+        "modules_present": exsum.get("modules_present") or [],
+    }
+
+    os.makedirs(outdir, exist_ok=True)
+    generated = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    projected = []
+    for it in items:
+        projected.append({
+            "id": it["id"], "priority": it["priority"], "score": it["score"],
+            "module": it["module"], "type": it["type"], "severity": it["severity"],
+            "url": it.get("url") or "", "param": it.get("param"),
+            "location": it.get("location"), "evidence": it.get("evidence") or "",
+            "hint": it.get("hint") or "",
+        })
+    triage_obj = {"tool": "bh.py", "version": VERSION, "generated": generated,
+                  "target": target, "source": source, "summary": summary,
+                  "items": projected}
+    json_path = save_json(outdir, "triage.json", triage_obj)
+    md_path = write_triage_md(outdir, target, source, items, summary, generated)
+
+    for it in projected:
+        emit({"event": "triage_item", "id": it["id"], "priority": it["priority"],
+              "score": it["score"], "module": it["module"], "type": it["type"],
+              "severity": it["severity"], "url": it["url"], "param": it.get("param"),
+              "evidence": it["evidence"], "hint": it["hint"]})
+    emit({"event": "triage_summary", "module": "triage", "target": target,
+          "total": summary["total"], "by_priority": by_pri, "by_severity": by_sev,
+          "by_module": summary["by_module"], "outdir": outdir})
+
+    log("  [*] triage queue: %d item(s) -> %s" % (summary["total"], outdir))
+    summary_box("TRIAGE QUEUE", [
+        ("P1 fix now", by_pri["P1"], BRED if by_pri["P1"] else GREEN),
+        ("P2 schedule", by_pri["P2"], YELLOW if by_pri["P2"] else GREEN),
+        ("P3 backlog", by_pri["P3"]),
+        ("severity", "crit %d | high %d | med %d | low %d | info %d" % (
+            by_sev["critical"], by_sev["high"], by_sev["medium"], by_sev["low"],
+            by_sev["info"])),
+        ("triage.json", json_path),
+        ("triage.md", md_path),
+    ])
+    return {"items": items, "summary": summary,
+            "files": {"json": json_path, "md": md_path}, "outdir": outdir,
+            "target": target}
+
+
 # --------------------------------------------------------------------- cli
 
 def build_parser():
@@ -10245,6 +10630,9 @@ examples:
   python bh.py watch    -u https://example.com/api/me --root ./bh_runs --modules params,fuzz,cors,graphql
   python bh.py export   --dir ./bh_out/example.com
   python bh.py export   -d example.com --min-severity medium --format html,pdf
+  python bh.py triage   --dir ./bh_out/example.com --min-severity medium
+  python bh.py triage   -d example.com --top 25 --json --quiet
+  python bh.py headers  -d example.com --scope scope.txt --rps 5 --max-requests 200
   python bh.py all      -d example.com -o ./out_example
   python bh.py all      -d example.com --active
   python bh.py fuzz     -d example.com --json --quiet | jq -c .
@@ -10283,6 +10671,16 @@ examples:
         sp.add_argument("--user-agent", help="override User-Agent for target host only")
         sp.add_argument("--config", help="config JSON path (default ~/.bh/config.json or $BH_CONFIG)")
         sp.add_argument("--profile", help="config profile name to apply")
+        sp.add_argument("--scope", metavar="FILE",
+                        help="only probe hosts/URL-prefixes listed in FILE (one per line, # comments); "
+                             "OSINT/DoH requests are never gated")
+        sp.add_argument("--exclude", metavar="REGEX",
+                        help="skip target URLs matching this regex (matched against the full URL)")
+        sp.add_argument("--rps", type=float, default=None,
+                        help="max requests per second, global across threads (default 0 = unlimited)")
+        sp.add_argument("--max-requests", type=int, default=None,
+                        help="total request budget for the run; further requests are skipped "
+                             "(default 0 = unlimited)")
 
     sp = sub.add_parser("recon", help="subdomain enum + live probe + tech")
     common(sp)
@@ -10527,6 +10925,27 @@ examples:
     sp.add_argument("--config", help="config JSON path (default ~/.bh/config.json or $BH_CONFIG)")
     sp.add_argument("--profile", help="config profile name to apply")
 
+    sp = sub.add_parser("triage",
+                        help="prioritized P1/P2/P3 finding queue from a previous run (offline)")
+    sp.add_argument("--dir", metavar="SOURCE",
+                    help="output dir from a previous run (or use -d/-u to resolve bh_out/<host>)")
+    sp.add_argument("-d", "--domain", help="target domain (resolves source bh_out/<domain>)")
+    sp.add_argument("-u", "--url", help="target URL (resolves source bh_out/<host>)")
+    sp.add_argument("-o", "--out", help="output dir for triage.json/triage.md (default: source dir)")
+    sp.add_argument("--min-severity", choices=["info", "low", "medium", "high", "critical"],
+                    default="info", help="minimum severity to queue (default: info)")
+    sp.add_argument("--only", help="comma list of modules to include, e.g. fuzz,cors,graphql")
+    sp.add_argument("--top", type=int, default=0,
+                    help="cap the queue at N items after scoring (default 0 = all)")
+    sp.add_argument("--color", choices=["auto", "always", "never"], default=None,
+                    help="ANSI color mode (default: auto, off when piped)")
+    sp.add_argument("--json", action="store_true", default=None,
+                    help="emit NDJSON triage_item/triage_summary records on stdout (logs to stderr)")
+    sp.add_argument("--quiet", action="store_true", default=None,
+                    help="suppress banners/summary/info lines, keep finding lines")
+    sp.add_argument("--config", help="config JSON path (default ~/.bh/config.json or $BH_CONFIG)")
+    sp.add_argument("--profile", help="config profile name to apply")
+
     sp = sub.add_parser("all", help="recon + urls + secrets (+ active checks with --active)")
     common(sp)
     sp.add_argument("--limit", type=int, default=5000)
@@ -10591,7 +11010,8 @@ def main():
 
     for key, val in (("threads", 25), ("timeout", 12), ("delay", 0.0),
                      ("color", "auto"), ("json", False), ("quiet", False),
-                     ("max_urls", 10), ("max_params", 8)):
+                     ("max_urls", 10), ("max_params", 8),
+                     ("rps", 0.0), ("max_requests", 0)):
         if hasattr(args, key) and getattr(args, key) is None:
             if key == "max_urls" and args.cmd == "api":
                 setattr(args, key, 16)
@@ -10602,6 +11022,13 @@ def main():
     JSON_MODE = bool(getattr(args, "json", False))
     init_ui("never" if (QUIET or JSON_MODE) else getattr(args, "color", "auto"))
     set_scope(getattr(args, "domain", None), getattr(args, "url", None))
+    try:
+        set_url_filter(getattr(args, "scope", None), getattr(args, "exclude", None))
+    except FileNotFoundError:
+        p.error("--scope file not found: %s" % getattr(args, "scope", None))
+    except re.error as e:
+        p.error("--exclude invalid regex: %s" % e)
+    _rate.configure(getattr(args, "rps", 0.0), getattr(args, "max_requests", 0))
     invalid_headers = set_custom_headers(getattr(args, "header", None),
                                          getattr(args, "cookie", None),
                                          getattr(args, "user_agent", None))
@@ -10615,6 +11042,8 @@ def main():
         p.error("history requires --runs DIR [DIR...] or --root DIR")
     if args.cmd == "export" and not (getattr(args, "dir", None) or args.domain or args.url):
         p.error("export requires --dir DIR (or -d/-u to resolve bh_out/<host>)")
+    if args.cmd == "triage" and not (getattr(args, "dir", None) or args.domain or args.url):
+        p.error("triage requires --dir DIR (or -d/-u to resolve bh_out/<host>)")
     if args.cmd == "jwt" and not (getattr(args, "dir", None) or getattr(args, "token", None)
                                   or getattr(args, "file", None)
                                   or getattr(args, "domain", None) or getattr(args, "url", None)):
@@ -10640,6 +11069,17 @@ def main():
     if getattr(args, "proxy", None):
         set_proxy(args.proxy)
         log("  [*] proxy: %s" % args.proxy)
+    if URL_FILTER["enabled"]:
+        log("  [*] URL gate: %s%s%s" % (
+            ("%d host pattern(s), %d URL prefix(es) " % (
+                len(URL_FILTER["hosts"]), len(URL_FILTER["prefixes"]))
+             if (URL_FILTER["hosts"] or URL_FILTER["prefixes"]) else ""),
+            ("exclude /%s/ " % args.exclude) if getattr(args, "exclude", None) else "",
+            "(OSINT/DoH bypass)"))
+    if getattr(args, "rps", 0):
+        log("  [*] rate limit: %s req/s global" % args.rps)
+    if getattr(args, "max_requests", 0):
+        log("  [*] request budget: %d total" % args.max_requests)
     if invalid_headers:
         log("  [!] %d invalid -H argument(s) ignored (expected 'Name: value')" % invalid_headers)
     hdr_args = getattr(args, "header", None) or []
@@ -10661,7 +11101,7 @@ def main():
                   "wellknown": cmd_wellknown, "dns": cmd_dns, "oidc": cmd_oidc,
                   "params": cmd_params, "diff": cmd_diff,
                   "history": cmd_history, "watch": cmd_watch, "export": cmd_export,
-                  "all": cmd_all}[args.cmd](args)
+                  "triage": cmd_triage, "all": cmd_all}[args.cmd](args)
     except KeyboardInterrupt:
         log("\n[!] interrupted")
         sys.exit(130)
