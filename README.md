@@ -1,9 +1,64 @@
 # bh.py — Bug Hunter Lite Toolkit
 
-> Zero-dependency recon pipeline for bug bounty and authorized pentest work.
-> One file. Python 3.9+. No `pip install`, no config, no external wordlist required.
+[![CI](https://github.com/kit-cat404/bughunt/actions/workflows/ci.yml/badge.svg)](https://github.com/kit-cat404/bughunt/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/kit-cat404/bughunt?display_name=tag)](https://github.com/kit-cat404/bughunt/releases)
+[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/)
+[![Zero dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](#why-another-recon-tool)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-`bh.py` takes a domain from passive subdomain discovery to a structured Markdown report:
+**One Python file. 32 modules. From passive subdomain discovery to a SARIF report — no Docker, no Go binaries, no `pip install`.**
+
+`bh.py` is a zero-dependency recon toolkit for bug bounty programs and authorized
+pentests. Drop it on any box with Python 3.9+ and run the full pipeline, a single
+module, or a diff-aware monitor on a schedule.
+
+## Quick start
+
+```bash
+# one-shot pipeline: recon + urls + secrets + offline JWT audit
+curl -fsSLO https://raw.githubusercontent.com/kit-cat404/bughunt/main/bh.py
+python bh.py all -d example.com
+
+# full active pipeline (crawl, takeover, cors, fuzz, graphql, api, api-probe,
+# cache, backups, origin, sourcemaps, headers, redirects, exposure, wellknown, dns, oidc)
+python bh.py all -d example.com --active
+
+# prioritized P1/P2/P3 work list + self-contained HTML/PDF/SARIF report (offline, from a run dir)
+python bh.py triage -d example.com
+python bh.py export -d example.com --format html,pdf,md,sarif
+
+# diff-aware monitoring: first cycle = baseline, later cycles alert only on NEW findings
+python bh.py watch -d example.com --root ./bh_runs --iterations 0 --interval 3600 --fail-on-new
+```
+
+Or run it in GitHub Actions — no VPS, cached state between runs, SARIF in code scanning:
+
+```yaml
+- uses: kit-cat404/bughunt-action@v1
+  with:
+    domain: example.com
+    mode: watch          # or: scan
+    fail-on-new: true
+```
+
+**Modules at a glance**
+
+| Area | Modules |
+|---|---|
+| Recon & surface | `recon` · `urls` · `crawl` · `dirs` · `params` |
+| Secrets & JS | `secrets` · `jwt` · `sourcemaps` |
+| Active checks | `fuzz` · `cors` · `takeover` · `graphql` · `api` · `api-probe` · `cache` · `authz` · `origin` · `backups` |
+| Posture audits | `headers` · `redirects` · `exposure` · `wellknown` · `dns` · `oidc` |
+| Workflow | `all` · `diff` · `history` · `watch` · `export` · `ingest` · `triage` · `config` |
+
+**Companion tools:** [`bughunt-action`](https://github.com/kit-cat404/bughunt-action) (GitHub Action) ·
+[`keycheck`](https://github.com/kit-cat404/keycheck) (prove which leaked keys are actually live) ·
+[`scopekit`](https://github.com/kit-cat404/scopekit) (scope guard + change detector — exports straight to `bh.py --scope`)
+
+Jump to: [Commands](#commands) · [Usage](#usage) · [Scope & rate limiting](#scope-filtering--rate-limiting) · [Export](#export-export) · [Continuous monitoring](#continuous-monitoring-watch) · [How detection works](#how-detection-works) · [Notes and limits](#notes-and-limits) · [Legal](#legal)
+
+<details>
+<summary><b>Pipeline diagram</b> — what <code>all --active</code> chains together (click to expand)</summary>
 
 ```
 passive subdomain enum → DNS resolve → live probe → tech fingerprint
@@ -21,6 +76,8 @@ passive subdomain enum → DNS resolve → live probe → tech fingerprint
       → export (HTML/PDF/SARIF report, checklist.md, findings.csv)
       → nuclei/httpx ingest → triage queue (P1/P2/P3 prioritized work list)
 ```
+
+</details>
 
 ## Why another recon tool?
 
