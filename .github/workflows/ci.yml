@@ -2042,7 +2042,7 @@ jobs:
           import threading as _th14, urllib.parse as _up14, contextlib as _ctx14, io as _io14, shutil as _sh14
           from http.server import BaseHTTPRequestHandler as _H14B, ThreadingHTTPServer as _S14S
 
-          assert bh.VERSION == "1.18"
+          assert bh.VERSION == "1.18.1"
           assert "exposure.json" in bh.RUN_MODULE_FILES and "wellknown.json" in bh.RUN_MODULE_FILES
           assert len(bh.RUN_MODULE_FILES) == 19
           assert len(bh.WATCH_MODULES) == 17
@@ -2258,7 +2258,7 @@ jobs:
           import base64 as _b64_15, threading as _th15
           from http.server import BaseHTTPRequestHandler as _H15, ThreadingHTTPServer as _S15
 
-          assert bh.VERSION == "1.18"
+          assert bh.VERSION == "1.18.1"
           assert "dns.json" in bh.RUN_MODULE_FILES and "oidc.json" in bh.RUN_MODULE_FILES
           assert len(bh.RUN_MODULE_FILES) == 19 and len(bh.WATCH_MODULES) == 17
           assert "dns" in bh.WATCH_URL_MODULES and "oidc" in bh.WATCH_URL_MODULES
@@ -2578,7 +2578,7 @@ jobs:
           import time as _time16
           from email.utils import formatdate as _fd16
 
-          assert bh.VERSION == "1.18"
+          assert bh.VERSION == "1.18.1"
           assert "triage.json" not in bh.RUN_MODULE_FILES
           assert len(bh.RUN_MODULE_FILES) == 19 and len(bh.WATCH_MODULES) == 17
           assert len(bh.FINDING_HINTS) == 134
@@ -2789,7 +2789,7 @@ jobs:
                   assert _ptr16.returncode == 0, _ptr16.stdout + _ptr16.stderr
                   _tj16 = _json.load(open(_os.path.join(_rd16, "triage.json"),
                                           encoding="utf-8"))
-                  assert _tj16["version"] == "1.18", _tj16["version"]
+                  assert _tj16["version"] == "1.18.1", _tj16["version"]
                   assert _tj16["summary"]["total"] == 4, _tj16["summary"]
                   _bp16 = _tj16["summary"]["by_priority"]
                   assert (_bp16["P1"], _bp16["P2"], _bp16["P3"]) == (2, 1, 1), _bp16
@@ -2926,7 +2926,7 @@ jobs:
           import threading as _th17, urllib.parse as _up17
           from http.server import BaseHTTPRequestHandler as _H17, ThreadingHTTPServer as _S17
 
-          assert bh.VERSION == "1.18"
+          assert bh.VERSION == "1.18.1"
           assert len(bh.RUN_MODULE_FILES) == 19 and len(bh.WATCH_MODULES) == 17
           assert len(bh.FINDING_HINTS) == 134
           assert "cache-control" in bh.HEADERS_STORED and "age" in bh.HEADERS_STORED
@@ -3192,7 +3192,7 @@ jobs:
               _srv17.server_close()
 
           # ------------------------------------------------------ v1.18.0
-          assert bh.VERSION == "1.18"
+          assert bh.VERSION == "1.18.1"
           assert len(bh.FINDING_HINTS) == 134
           assert len(bh.RUN_MODULE_FILES) == 19
           assert len(bh.WATCH_MODULES) == 17
@@ -3361,6 +3361,32 @@ jobs:
               assert any(r["ruleId"] == "httpx-legacy-tech" for r in _sres18)
               assert any(r["ruleId"].startswith("nuclei-") for r in _sres18)
               assert all(r["level"] in ("error", "warning", "note") for r in _sres18)
+
+          # ------------------------------------------------------ v1.18.1
+          assert bh.VERSION == "1.18.1"
+          assert bh.parse_export_formats("checklist") == (["md"], [])
+          assert bh.parse_export_formats("html, CHECKLIST") == (["html", "md"], [])
+          assert bh.parse_export_formats("bogus,checklist") == (["md"], ["bogus"])
+          assert bh.parse_export_formats("") == (["html"], [])
+          assert bh.parse_export_formats("sarif,html,md") == (["html", "md", "sarif"], [])
+          import warnings as _warnings
+          with _warnings.catch_warnings(record=True) as _w18:
+              _warnings.simplefilter("always")
+              assert bh._jwt_ts(1700000000) == "2023-11-14T22:13:20Z"
+              assert bh._jwt_ts("bad") == "?"
+          assert not [x for x in _w18 if issubclass(x.category, DeprecationWarning)], _w18
+          with _tempfile.TemporaryDirectory() as _td181:
+              _exp181 = _sp.run([sys.executable, "bh.py", "export", "--dir", _td181,
+                                 "--format", "checklist", "--quiet"],
+                                cwd=".", capture_output=True, text=True, timeout=180,
+                                env=dict(_os.environ, NO_COLOR="1", PYTHONIOENCODING="utf-8"))
+              assert _exp181.returncode == 0, _exp181.stderr[-1200:]
+              assert _os.path.isfile(_os.path.join(_td181, "export", "checklist.md")), _exp181.stderr[-800:]
+              assert not _os.path.isfile(_os.path.join(_td181, "export", "report.html"))
+          _help181 = _sp.run([sys.executable, "bh.py", "export", "-h"], cwd=".",
+                             capture_output=True, text=True, timeout=60,
+                             env=dict(_os.environ, NO_COLOR="1", PYTHONIOENCODING="utf-8"))
+          assert _help181.returncode == 0 and "checklist=md" in _help181.stdout
 
           print("offline logic tests passed")
           PY

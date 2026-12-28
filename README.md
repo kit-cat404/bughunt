@@ -1263,7 +1263,8 @@ python bh.py export --dir ./bh_out/target.com --format csv --json --quiet | jq -
     `partialFingerprints.bhFindingId` for stable dedup across runs, URL locations and severity/
     module/type properties — importable in GitHub code scanning, GitLab, VS Code SARIF viewers.
 - **Formats** — `--format html,pdf,md,csv,sarif` (default `html,pdf,md,csv`); `export.json` is
-  always emitted. Unknown format names are ignored with a warning.
+  always emitted. `checklist` is accepted as an alias for `md` (produces `checklist.md`).
+  Unknown format names are ignored with a warning.
 - **NDJSON** — `--json` emits one `export_finding` per item plus one `export_summary` on stdout
   (logs on stderr). `--quiet`, `--color`, `--config`/`--profile` behave like other commands.
 - **No new target requests** — export only reads local run JSON files.
@@ -1365,7 +1366,7 @@ box at the end of every command.
 
 ```
   ────────────────────────────────────────────────────────────────
-  ◆ bh.py v1.18  · Bug Hunter Lite  · zero-dep recon
+  ◆ bh.py v1.18.1  · Bug Hunter Lite  · zero-dep recon
   ────────────────────────────────────────────────────────────────
 
   ╭────────────────────────────────────────────────────────────────╮
@@ -1831,6 +1832,7 @@ in `export`, and score in `triage` like any native finding.
 - [x] Triage queue (`triage`) + `--scope`/`--exclude` + `--rps`/`--max-requests` rate caps — v1.16
 - [x] Cache audit + HTTP methods probe (`OPTIONS`/`TRACE`) + IDOR checks + CRLF probe in `fuzz` — v1.17
 - [x] SARIF export + watch webhook + nuclei/httpx ingest + Python 3.13/3.14 CI + `--retries` — v1.18
+- [x] `export --format checklist` alias for `md` + timezone-aware JWT timestamp formatting (no Python 3.12 deprecation warning) — v1.18.1
 
 ## Legal
 

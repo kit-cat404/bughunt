@@ -100,10 +100,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
+from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
-VERSION = "1.18"
+VERSION = "1.18.1"
 MAXBODY = 3 * 1024 * 1024
 
 # Runtime output mode (set from CLI before any command runs).
@@ -4560,7 +4560,7 @@ def _jwt_claim_str(v, limit=40):
 def _jwt_ts(ts):
     """Epoch seconds -> UTC ISO-8601 string (best effort)."""
     try:
-        return datetime.utcfromtimestamp(float(ts)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return datetime.fromtimestamp(float(ts), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     except Exception:
         return "?"
 
@@ -10959,6 +10959,23 @@ def write_export_pdf(outdir, target, items, summary, generated, title=None):
     return path
 
 
+EXPORT_FORMATS = ("html", "pdf", "md", "csv", "sarif")
+EXPORT_FORMAT_ALIASES = {"checklist": "md"}
+
+
+def parse_export_formats(raw):
+    """Parse an export --format list -> (ordered known formats, unknown names).
+
+    'checklist' is accepted as an alias for 'md' (checklist.md). Unknown names
+    are returned separately so callers can warn; an empty result falls back to html.
+    """
+    req = [EXPORT_FORMAT_ALIASES.get(f.strip().lower(), f.strip().lower())
+           for f in str(raw or "").split(",") if f.strip()]
+    bad = [f for f in req if f not in EXPORT_FORMATS]
+    formats = [f for f in EXPORT_FORMATS if f in req] or ["html"]
+    return formats, bad
+
+
 def cmd_export(args):
     url = getattr(args, "url", None)
     domain = norm_host(args.domain) if getattr(args, "domain", None) else None
@@ -10985,12 +11002,10 @@ def cmd_export(args):
                               min_severity=getattr(args, "min_severity", "info") or "info")
     items, summary = data["items"], data["summary"]
     raw_formats = str(getattr(args, "format", None) or "html,pdf,md,csv")
-    req = [f.strip().lower() for f in raw_formats.split(",") if f.strip()]
-    bad = [f for f in req if f not in ("html", "pdf", "md", "csv", "sarif")]
+    formats, bad = parse_export_formats(raw_formats)
     if bad:
-        log("  [!] unknown format(s) ignored: %s (allowed: html,pdf,md,csv,sarif)"
-            % ", ".join(bad))
-    formats = [f for f in ("html", "pdf", "md", "csv", "sarif") if f in req] or ["html"]
+        log("  [!] unknown format(s) ignored: %s "
+            "(allowed: html,pdf,md,csv,sarif; alias: checklist=md)" % ", ".join(bad))
     os.makedirs(outdir, exist_ok=True)
     generated = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     files = {}
@@ -11865,7 +11880,8 @@ examples:
     sp.add_argument("-u", "--url", help="target URL (resolves source bh_out/<host>)")
     sp.add_argument("-o", "--out", help="export output dir (default: <source>/export)")
     sp.add_argument("--format", default="html,pdf,md,csv",
-                    help="comma list of formats: html,pdf,md,csv,sarif (default: html,pdf,md,csv)")
+                    help="comma list of formats: html,pdf,md,csv,sarif "
+                         "(default: html,pdf,md,csv; alias: checklist=md)")
     sp.add_argument("--title", help="custom report title")
     sp.add_argument("--min-severity", choices=["info", "low", "medium", "high", "critical"],
                     default="info", help="minimum severity to include (default: info)")
