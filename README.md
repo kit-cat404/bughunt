@@ -15,6 +15,8 @@ passive subdomain enum → DNS resolve → live probe → tech fingerprint
       → redirect chain audit (hop-by-hop) + open-redirect param probes
       → sensitive file exposure audit (.env/.git/backups/actuator, content-validated)
       → well-known & config file audit (robots/sitemap/security.txt/app-link manifests)
+      → same-origin crawl → API live probe → cache poison/deception → authz diff
+      → CDN origin discovery → backup mutation scan
       → report → diff vs baseline → multi-run history → scheduled watch (+ webhook alerts)
       → export (HTML/PDF/SARIF report, checklist.md, findings.csv)
       → nuclei/httpx ingest → triage queue (P1/P2/P3 prioritized work list)
@@ -134,6 +136,51 @@ What it does differently:
   plain-`http` endpoints, missing PKCE (S256), implicit/hybrid token response types,
   unauthenticated dynamic registration, empty/symmetric (`oct`)/`alg=none`/weak-RSA/
   kid-less JWKS and unreachable `jwks_uri`.
+- **Live OpenAPI endpoint probe** — `bh.py api-probe` reads sensitive endpoints from `api.json`
+  and probes them read-only: GET endpoints get an unauthenticated request (`no_custom` — your
+  `-H`/`-b` headers are deliberately ignored) and, when custom headers are configured, an
+  authorized comparison request. Write methods (POST/PUT/PATCH/DELETE) are never called — only
+  `OPTIONS` (`write-skipped`). A 2xx non-HTML/JSON response without credentials becomes
+  `api-unauth-accessible` (high when the spec declares auth or the path/operation looks
+  high-risk, else medium). Results merge into `api_probe.json`.
+- **Cache poisoning & deception probes** — `bh.py cache` uses cache-buster URLs to test six
+  unkeyed headers (`X-Forwarded-Host`, `X-Forwarded-Scheme`, `X-Forwarded-Proto`, `X-Host`,
+  `X-Original-URL`, `X-Rewrite-URL`): a unique token reflected on the poisoned request and
+  still present on a follow-up request for the same cache-buster is `cache-poisoning` (high if
+  it lands in `Location`/CSP/HSTS, else medium); reflection only on the direct response is
+  low `cache-unkeyed-reflection`. Path-confusion variants (`/path/<tok>.css`, `/path;<tok>.js`)
+  that serve the same body as a sensitive, non-`no-store` page become `cache-deception`
+  (medium); `--no-deception` skips those.
+- **Two-session authorization differential** — `bh.py authz -u URL --auth-a ... --auth-b ...`
+  (or `--urls-file`, cached `urls.json`) replays candidate URLs once with session A and once
+  with session B (`no_custom`, no redirects) and compares status/hash/length/body similarity.
+  Object-ID URLs readable by both sessions are `authz-bola-candidate` candidates (medium when
+  the bodies match, low otherwise); non-ID responses that differ by session are informational
+  `authz-session-differential`; one session denied while the other succeeds is
+  `authz-access-asymmetry` (low). Bodies and header values (cookies/tokens) are never stored.
+- **CDN / origin discovery** — `bh.py origin -d domain` collects IP candidates over DoH
+  (apex A/AAAA, CNAME, MX hosts, SPF ip4/ip6/include hosts) plus cached `hosts.json` IPs,
+  detects the CDN from headers and CNAME suffixes, then probes primary public IPs with
+  `Host: domain` over HTTP and HTTPS and compares each answer with the CDN baseline
+  (body hash/similarity, title, redirect-to-domain). A non-CDN answer matching the baseline
+  while the public edge is behind a CDN is `origin-direct-access` (medium). `--no-probe` does
+  DNS/CDN analysis only; `--probe-aux` also probes SPF/MX-derived IPs; `--max-ips` caps probes
+  (default 20).
+- **Backup mutation scan** — `bh.py backups` mutates source URLs (`.php`, `.js`, `.env`, docs…)
+  into classic backup names (`.bak`, `.old`, `.orig`, `~`, `.save`, `.swp`, `.tmp`, `.backup`,
+  plus stem `.bak/.old/.zip/.tar.gz` and vim `.name.swp`) and probes each with read-only GET
+  (`--max-urls` default 20 sources, `--max-candidates` default 250). Soft-404 baselines,
+  source-body hash and challenge pages are filtered out, and only validated content is
+  reported: code, env, SQL dump, zip, config/JSON, secret-looking text. Hits become
+  `backup-file` (critical env with secret keys, high for env/sql/zip/secret-bearing
+  code/config, medium otherwise) with redacted snippets.
+- **Bounded same-origin crawl** — `bh.py crawl` performs a bounded same-domain BFS (fetch
+  `robots.txt` + up to 4 sitemaps, then HTML pages) starting from `-u URL` or `-d domain`
+  (https/http roots + cached URLs), default `--max-pages 30`, `--max-depth 2`. Static assets
+  and destructive-looking URLs (logout/delete/remove/unsubscribe) are never fetched as pages,
+  though assets stay in the discovered URL set, and off-domain links are dropped. Discovered
+  URLs merge into `urls.json` (re-triaged: params/files/keywords/js_files) for `secrets`,
+  `api`, `api-probe`, `authz`, `backups`, etc.; the crawl record is saved to `crawl.json`.
 - **Retest diff mode** — `bh.py diff --old <prev> --new <cur>` compares two output directories
   and highlights **new** and **resolved** findings/modules, writes `diff.md` + `diff.json`, and
   `--fail-on-new` exits 2 when new medium/high/critical findings appear (CI-friendly).
@@ -219,6 +266,12 @@ python bh.py recon -d target.com
 | `takeover`| Subdomain takeover: DoH CNAME chain + provider fingerprint + dangling-DNS detection |
 | `graphql` | GraphQL endpoint discovery + `{__typename}` confirm + IDE/suggestions/batch/GET probes + introspection + safe root-query probes (no mutations) |
 | `api`     | OpenAPI/Swagger spec discovery (JSON/YAML) + API-docs UI refs + endpoint/param/auth extraction + sensitive-operation findings |
+| `api-probe` | Live read-only probe of sensitive endpoints from `api.json`: unauth GET (custom headers ignored) vs authorized GET when headers are configured, write methods `OPTIONS`-only (`write-skipped`); flags `api-unauth-accessible` |
+| `cache`   | Cache poisoning + deception probes with cache-buster URLs: 6 unkeyed headers → `cache-poisoning` / `cache-unkeyed-reflection`; path-confusion variants → `cache-deception` (`--no-deception` skips) |
+| `authz`   | Two-session authorization differential (`--auth-a`/`--auth-b`, `--urls-file`): BOLA candidates on object-ID URLs, session differential and access asymmetry; bodies/header values never stored |
+| `origin`  | CDN/origin discovery: DoH A/AAAA/CNAME/MX/SPF + `hosts.json` IP candidates, CDN fingerprint, Host-header probes vs baseline → `origin-direct-access` (`--no-probe`, `--probe-aux`, `--max-ips`) |
+| `backups` | Backup/source mutation scan (`.bak/.old/.orig/~/.swp/.tmp/.zip/.tar.gz`): soft-404 + source-hash guards, content-validated → `backup-file` findings with redacted snippets (`--max-urls`, `--max-candidates`) |
+| `crawl`   | Bounded same-origin crawl (robots/sitemap/HTML links; `--max-pages`, `--max-depth`): skips logout/delete/static pages, merges discovered URLs into `urls.json` + writes `crawl.json` |
 | `params`  | Hidden query-parameter discovery: baseline ×2 vs random-param controls, builtin/`-w` names, raw-XSS follow-up, `--probe` full probes on accepted params |
 | `diff`    | Retest mode: compare two output dirs, list new/resolved findings, write `diff.md` + `diff.json`; `--fail-on-new` exits 2 |
 | `history` | Multi-run timeline from run dirs (`--runs` or `--root`): new/resolved per run, open findings with first-seen/age, `history.md` + `history.json` |
@@ -227,7 +280,7 @@ python bh.py recon -d target.com
 | `ingest`  | Import `nuclei -json`/`-jsonl` and `httpx -json` output into a run dir (offline): parse → merge by key → `nuclei.json`/`httpx.json` + regenerated `report.md`, so imported hits land in `diff`/`history`/`watch`/`export`/`triage` |
 | `triage`  | Offline P1/P2/P3 prioritized work queue from a previous run: severity + exploitability scoring, `triage.json` (`T-NNN` ids) + `triage.md` checkbox sections; `--min-severity`, `--only`, `--top` |
 | `config`  | Show resolved config/profile (secrets redacted), print path, or write an example `--init` |
-| `all`     | `recon` + `urls` + `secrets` + offline `jwt` in one pass; add `--active` to chain `takeover` + `cors` + `fuzz` + `graphql` + `api` + `sourcemaps` + `headers` + `redirects` + `exposure` + `wellknown` + `dns` + `oidc` |
+| `all`     | `recon` + `urls` + `secrets` + offline `jwt` in one pass; add `--active` to chain `crawl` + `takeover` + `cors` + `fuzz` + `graphql` + `api` + `api-probe` + `cache` + `backups` + `origin` + `sourcemaps` + `headers` + `redirects` + `exposure` + `wellknown` + `dns` + `oidc` |
 
 ## Usage
 
@@ -343,6 +396,33 @@ python bh.py oidc -u https://target.com --json --quiet | jq -c 'select(.event=="
 python bh.py triage --dir ./bh_out/target.com
 python bh.py triage -d target.com --min-severity medium --only fuzz,cors,graphql
 python bh.py triage -d target.com --top 25 --json --quiet | jq -c 'select(.event=="triage_item")'
+
+# 10n. Live OpenAPI endpoint probe (needs api.json; unauth GET vs authorized GET, writes OPTIONS only)
+python bh.py api-probe -d target.com
+python bh.py api-probe -d target.com -H "Authorization: Bearer $TOKEN" --max-endpoints 25
+python bh.py api-probe -d target.com --all-endpoints
+
+# 10o. Cache poisoning + cache deception probes (cache-buster controlled)
+python bh.py cache -u https://target.com/account
+python bh.py cache -d target.com --max-urls 5
+python bh.py cache -u https://target.com/account --no-deception
+
+# 10p. Two-session authorization differential (BOLA/IDOR candidates)
+python bh.py authz -u https://target.com/api/orders/1001 --auth-a @a.txt --auth-b @b.txt
+python bh.py authz -d target.com --urls-file urls.txt --auth-a "Cookie: sid=A" --auth-b "Cookie: sid=B"
+
+# 10q. CDN / origin discovery (DoH + Host-header probes; read-only GET)
+python bh.py origin -d target.com
+python bh.py origin -d target.com --probe-aux --max-ips 20
+python bh.py origin -d target.com --no-probe
+
+# 10r. Backup/source mutation scan (.bak/.old/~/.swp/.zip, content-validated)
+python bh.py backups -u https://target.com/config.php
+python bh.py backups -d target.com --max-urls 20 --max-candidates 250
+
+# 10s. Bounded same-origin crawl (robots/sitemap/links -> urls.json)
+python bh.py crawl -u https://target.com --max-pages 30 --max-depth 2
+python bh.py crawl -d target.com --max-pages 30
 
 # 11. NDJSON for jq / CI (logs stay on stderr)
 python bh.py fuzz -d target.com --json --quiet | jq -c 'select(.severity=="high")'
@@ -1028,6 +1108,166 @@ and **OIDC Discovery Audit** with `DNS audit findings` / `OIDC docs found` summa
 NDJSON `event: "dns"` / `event: "oidc"` and `event: "finding"`; integrated with `export`,
 `diff`, `history`, `watch` (URL-mode capable) and `all --active`.
 
+## Live OpenAPI endpoint probe (`api-probe`)
+
+```bash
+python bh.py api-probe -d target.com
+python bh.py api-probe -d target.com -H "Authorization: Bearer $TOKEN" --max-endpoints 25
+python bh.py api-probe -d target.com --all-endpoints
+python bh.py api-probe -d target.com --json --quiet | jq -c 'select(.event=="finding")'
+```
+
+Reads specs from `api.json` (run `api` first) and probes up to `--max-endpoints` (default 25)
+sensitive endpoints (or all with `--all-endpoints`). **GET** endpoints get an unauthenticated
+request with `no_custom=True` (global `-H`/`-b`/`--user-agent` headers are ignored) and, when
+custom headers exist, a second request with only those headers as the authorized comparison.
+Non-GET methods are **never called** — only `OPTIONS` is sent and recorded as `write-skipped`.
+Path placeholders (`{id}` → `1`, other → `bhprobe`) and required query params are filled
+safely, and redirects are not followed.
+
+Verdicts: `unauth-accessible`, `auth-required-ok`, `auth-required`, `auth-redirect`,
+`not-found`, `blocked` (challenge/WAF), `write-skipped`, `error`. A 2xx non-HTML response that
+looks like real data (JSON/object/array/text) without credentials is `api-unauth-accessible`
+— **high** when the spec declares auth or the path/operation matches a high-risk word
+(`admin`, `internal`, `export`, `backup`, `token`, `secret`, `password`, `billing`, `debug`…),
+otherwise **medium**. Response bodies are not stored — only status, length, digest,
+content-type, top-level JSON keys and block class. Output `api_probe.json` merges by
+(spec, method, path, url); `report.md` gets `## API Live Probe`; NDJSON events `api_probe`
+and `finding`.
+
+## Cache poisoning & deception (`cache`)
+
+```bash
+python bh.py cache -u https://target.com/account
+python bh.py cache -d target.com --max-urls 5
+python bh.py cache -u https://target.com/account --no-deception
+python bh.py cache -d target.com --json --quiet | jq -c 'select(.event=="finding")'
+```
+
+For each URL (one with `-u`; up to `--max-urls` default 5 via cached `urls.json`/hosts/live
+discovery with `-d`), it first fetches the URL without redirects and skips challenge/WAF
+pages. For each of six unkeyed headers (`X-Forwarded-Host`, `X-Forwarded-Scheme`,
+`X-Forwarded-Proto`, `X-Host`, `X-Original-URL`, `X-Rewrite-URL`) it requests a random
+cache-buster baseline, then a poisoned request with a unique `bhcache<hex>` token on a second
+buster, then a clean follow-up on the **same** buster:
+
+- `cache-poisoning` — the token persists in the follow-up response (body or header) and was
+  not in the baseline: **high** when it appears in `Location`, `Content-Security-Policy` or
+  `Strict-Transport-Security`, otherwise **medium** (ref = header name).
+- `cache-unkeyed-reflection` — the token is reflected only on the direct poisoned response
+  (low; not a confirmed cache hit).
+
+With deception enabled (default), path-confusion variants (`/path/<tok>.css`,
+`/path;<tok>.js`) are compared with the original page and a random `.css` control: if a
+sensitive path (`/account`, `/api/`, `/order`, `/me`, …) serves the same body (similarity
+≥ 0.90) from the decoy while lacking `no-store`/`private` and the control differs, it reports
+`cache-deception` (medium). A second follow-up records whether the decoy response looks
+cached. `--no-deception` skips this. Output `cache.json` (per URL: base summary `status`,
+`len`, `hash`, headers/cache summary, `probes`, `deception`, `findings`) — response bodies are
+compared in memory only and not written. `report.md` gets `## Cache Poisoning / Deception Probe`;
+NDJSON events `cache_probe` and `finding`.
+
+## Two-session authorization differential (`authz`)
+
+```bash
+python bh.py authz -u https://target.com/api/orders/1001 --auth-a @a.txt --auth-b @b.txt
+python bh.py authz -d target.com --urls-file urls.txt --auth-a "Cookie: sid=A" --auth-b "Cookie: sid=B"
+python bh.py authz -u https://target.com/api/orders/1001 --json --quiet | jq -c 'select(.event=="finding")'
+```
+
+Requires both `--auth-a` and `--auth-b` (repeatable `Name: value`, or `@FILE` with one header
+per line, `#` comments allowed; duplicate names are merged — cookies with `; `, others with
+`, `). URLs come from `-u`, `--urls-file` (plain lines or a `urls.json`), or cached `urls.json`
+with `-d`; destructive-looking URLs (logout/delete/remove) are skipped; `--max-urls` caps the
+list (default 15). Each URL is fetched once with session A and once with session B using
+`no_custom=True` and **no redirects**.
+
+Both 2xx:
+- URL carries an object ID (numeric path segment, UUID, long opaque token, or an ID-ish query
+  param) → `authz-bola-candidate` (**medium** when bodies match ≥ 0.95/hash equal, **low**
+  when they differ).
+- No object ID and bodies differ (similarity < 0.80) → `authz-session-differential` (info;
+  normal for `/me`-style endpoints).
+
+One session 2xx and the other 401/403 → `authz-access-asymmetry` (low; the evidence notes
+which side was allowed). Both denied → `authz-enforced` (no finding). Bodies and header
+values are never stored: only status/length/hash, content-type, similarity, top-level JSON
+keys and block class. Output `authz.json` merges by URL; `report.md` gets
+`## Authorization Differential (Two-Session)`; NDJSON events `authz_probe` and `finding`.
+
+## CDN / origin discovery (`origin`)
+
+```bash
+python bh.py origin -d target.com
+python bh.py origin -d target.com --probe-aux --max-ips 20
+python bh.py origin -d target.com --no-probe
+python bh.py origin -d target.com --json --quiet | jq -c 'select(.event=="finding")'
+```
+
+Collects candidate IPs over **DoH** (apex `A`/`AAAA`, `CNAME`, `MX` target A records, SPF
+`ip4:`/`ip6:` plus `include:`/`a:`/`mx:` host A/TXT records) and merges any IPs from cached
+`hosts.json`. Detects the CDN/edge provider from response headers (`cf-ray`, `x-vercel-id`,
+`x-amz-cf-id`, `x-fastly-*`, `x-akamai-*`, `x-azure-ref`, …) and CNAME suffixes
+(`cloudfront.net`, `cloudflare.net`, `fastly.net`, `vercel-dns.com`, …), then fetches a
+baseline from the public site (`-u URL` or `https://domain/`).
+
+Unless `--no-probe`, primary public IPs (up to `--max-ips`, default 20) are probed with
+`Host: <domain>` over HTTP then HTTPS (`no_custom`; redirects not followed). An IP is a
+**direct origin** when it does not answer as a CDN edge itself and its response matches the
+baseline via body-hash equality, body similarity ≥ 0.75, matching title, or a redirect back
+to the domain — and only when the public baseline is behind a CDN. That becomes
+`origin-direct-access` (medium, ref = IP). `--probe-aux` also probes SPF/MX-only (auxiliary)
+candidates; `--no-probe` records DNS/CDN analysis only. Output `origin.json` (per domain:
+dns summary, baseline summary, `candidates`, `aux_candidates`, `findings`); `report.md` gets
+`## CDN / Origin Discovery`; NDJSON events `origin_probe` and `finding`.
+
+## Backup mutation scan (`backups`)
+
+```bash
+python bh.py backups -u https://target.com/config.php
+python bh.py backups -d target.com --max-urls 20 --max-candidates 250
+python bh.py backups -d target.com --json --quiet | jq -c 'select(.event=="finding")'
+```
+
+Sources: with `-u` a file URL (a bare origin expands to `index.php`, `index.html`,
+`config.php`, `app.js`); with `-d` up to `--max-urls` (default 20) URLs from cached
+`urls.json`/`dirs.json` plus those seed paths on the first live origins. Each source is
+mutated into classic backup names: append `.bak`, `.old`, `.orig`, `~`, `.save`, `.swp`,
+`.tmp`, `.backup`; stem `.bak`, `.old`, `.zip`, `.tar.gz`; and vim `.<name>.swp`
+(`--max-candidates`, default 250 total probes, GET only, no redirect follow).
+
+Probes that are non-200/206, challenge pages, soft-404 responses (matching a random-path
+baseline status+length/hash), or identical to the source body are dropped. Remaining bodies
+must pass content validation: ZIP magic, SQL dump markers, `.env`-style `KEY=value` pairs,
+`package.json`/`composer.json` JSON, source code markers (`<?php`, `function `, `import `…),
+non-empty JSON, or secret-looking keys. Hits become `backup-file` findings: **critical** for
+env with secret keys; **high** for env, SQL dump, ZIP, secrets-bearing content, or
+code/config/JSON containing password/secret/api-key/token strings; **medium** otherwise.
+Snippets in outputs are redacted and truncated. Output `backups.json` (per base origin:
+`hits`, `findings`, `checked`, `blocked`); `report.md` gets `## Backup Mutation Scan`; NDJSON
+events `backup` and `finding`.
+
+## Same-origin crawl (`crawl`)
+
+```bash
+python bh.py crawl -u https://target.com --max-pages 30 --max-depth 2
+python bh.py crawl -d target.com --max-pages 30
+```
+
+Bounded BFS crawl seeded from `-u URL`, or from `-d DOMAIN` (`https://domain/` + `http://domain/`
+— the HTTPS root is dropped if it does not answer — plus up to 5 cached page URLs). It first
+harvests `robots.txt` (Sitemap entries) and up to 4 `sitemap.xml` / sitemap-index documents per
+start origin, then fetches HTML pages (up to `--max-pages` default 30, link depth up to
+`--max-depth` default 2). Static assets (`.js`, `.css`, images, fonts, media, archives, docs,
+`.map`, `.wasm`) and destructive-looking URLs (`logout`, `signout`, `delete`, `destroy`,
+`unsubscribe`, `remove`) are never fetched as pages; off-domain links are ignored. Discovered
+URLs (including assets and sitemap entries) are merged into `urls.json` and re-triaged into
+`param_urls`/`file_urls`/`kw_urls`/`js_files` (capped at 5000 URLs) so `secrets`, `api`,
+`api-probe`, `authz`, `cache` and `backups` can consume them. Challenge/blocked pages and
+fetch errors are counted in `stats`; crawl itself produces no findings. Output `crawl.json`
+(one record: `domain`, `start`, `pages`, `urls`, `stats`, `merged`, `findings[]`); `report.md`
+gets `## Same-Origin Crawl`; NDJSON emits one `crawl` event per run.
+
 ## Retest / diff mode
 
 ```bash
@@ -1045,7 +1285,10 @@ token findings, `sourcemaps.json` → source map exposure + embedded-source secr
 `headers.json` → security header/CSP/HSTS/cookie-flag findings, `redirects.json` → redirect
 chain + open-redirect findings, `params.json`, `exposure.json` → sensitive file/surface hits +
 findings per origin, `wellknown.json` → well-known file inventory + analysis findings,
-`dns.json` → DNS record audit findings, `oidc.json` → OIDC discovery + JWKS findings) and
+`dns.json` → DNS record audit findings, `oidc.json` → OIDC discovery + JWKS findings,
+`api_probe.json` → live OpenAPI probe findings, `cache.json` → cache poisoning/deception
+findings, `authz.json` → authorization differential findings, `origin.json` → direct-origin
+findings, `backups.json` → validated backup-file hits, `crawl.json` → crawl findings) and
 compares by stable keys, so wording/token
 changes in evidence don't create false "new" findings.
 
@@ -1117,7 +1360,8 @@ across them.
   takes every immediate subdirectory containing a known module JSON file (`hosts.json`,
   `secrets.json`, `dirs.json`, `fuzz.json`, `cors.json`, `takeover.json`, `graphql.json`,
   `api.json`, `jwt.json`, `sourcemaps.json`, `headers.json`, `redirects.json`, `params.json`,
-  `exposure.json`, `wellknown.json`, `dns.json`, `oidc.json`), sorted naturally (`run2` before `run10`); if the root itself is a run dir it is
+  `exposure.json`, `wellknown.json`, `dns.json`, `oidc.json`, `api_probe.json`, `cache.json`,
+  `authz.json`, `origin.json`, `backups.json`, `crawl.json`), sorted naturally (`run2` before `run10`); if the root itself is a run dir it is
   used directly.
 - **Per-module state** — each module is compared against its latest known state, so a module
   that was skipped in an intermediate run is carried over (listed under `skipped_modules`) and is
@@ -1145,7 +1389,7 @@ python bh.py watch -d target.com --root ./bh_runs --params --iterations 6 --inte
 # active-only cycle on cached runs (fast; needs a previous run or --seed)
 python bh.py watch -d target.com --root ./bh_runs --modules takeover,cors,fuzz,graphql,api,sourcemaps,headers,redirects,params,exposure,wellknown,dns,oidc
 
-# monitor one endpoint (URL mode: cors,fuzz,graphql,api,params,exposure,wellknown,dns,oidc)
+# monitor one endpoint (URL mode: cors,fuzz,graphql,api,params,exposure,wellknown,dns,oidc,cache,authz,backups,crawl)
 python bh.py watch -u https://target.com/api/me --root ./bh_runs --modules params,fuzz,cors,api
 
 # CI / cron: exit 2 when a new medium/high/critical finding appears
@@ -1162,14 +1406,17 @@ python bh.py watch -d target.com --root ./bh_runs --webhook https://discord.com/
 
 - **Cycles** — each cycle writes `ROOT/run-<timestamp>/` and runs the selected modules into it.
   `--iterations N` (default 1, `0` = until Ctrl+C) and `--interval SECONDS` control the loop.
-- **Module selection** — `--modules recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps,headers,redirects,params,exposure,wellknown,dns,oidc`
+- **Module selection** — `--modules recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,api-probe,cache,authz,origin,backups,crawl,sourcemaps,headers,redirects,params,exposure,wellknown,dns,oidc`
   (canonical order is always used). Defaults: domain mode = full pipeline without `params`
   (add `--params`), i.e. `recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps,headers,redirects,exposure,wellknown,dns,oidc`;
   URL mode (`-u`)
-  = `cors,fuzz,graphql,params` (`api`, `exposure`, `wellknown`, `dns` and `oidc` are URL-capable
-  and allowed when selected explicitly).
-  Domain-only modules (`recon`, `urls`, `secrets`, `jwt`, `takeover`, `sourcemaps`, `headers`,
-  `redirects`) are rejected with `-u`.
+  = `cors,fuzz,graphql,params` (`api`, `exposure`, `wellknown`, `dns`, `oidc`, `cache`,
+  `authz`, `backups` and `crawl` are URL-capable and allowed when selected explicitly).
+  Domain-only modules (`recon`, `urls`, `secrets`, `jwt`, `takeover`, `api-probe`, `origin`,
+  `sourcemaps`, `headers`, `redirects`) are rejected with `-u`. The v1.19 modules (`api-probe`,
+  `cache`, `authz`, `origin`, `backups`, `crawl`) are **opt-in** via `--modules` so scheduled
+  monitors keep their runtime; `authz` additionally needs `--auth-a`/`--auth-b` headers (run it
+  directly, not through `watch`).
   `-w/--wordlist` is passed to `params` (param names) and to `jwt` (HMAC secret candidates);
   `--max-files` (default 25) and `--no-guess` are passed to `sourcemaps`; `--max-urls` is passed
   to `headers`, `redirects`, `exposure` and `wellknown` (domain mode); `--max-hops` (default 10)
@@ -1371,7 +1618,7 @@ box at the end of every command.
 
 ```
   ────────────────────────────────────────────────────────────────
-  ◆ bh.py v1.18.2  · Bug Hunter Lite  · zero-dep recon
+  ◆ bh.py v1.19  · Bug Hunter Lite  · zero-dep recon
   ────────────────────────────────────────────────────────────────
 
   ╭────────────────────────────────────────────────────────────────╮
@@ -1424,6 +1671,12 @@ bh_out/<domain>/
 ├── wellknown.json # per-origin well-known/config file inventory + analysis findings
 ├── dns.json       # DNS record audit over DoH: records, policy TXTs, dangling NS/MX, findings
 ├── oidc.json      # OIDC discovery candidates: endpoints, features, JWKS summary, findings
+├── api_probe.json # OpenAPI live probes: verdict, unauth/auth summaries, findings
+├── cache.json     # cache poisoning/deception probes per URL + findings
+├── authz.json     # two-session differential per URL: status/hash/similarity, verdict, findings
+├── origin.json    # CDN/origin discovery: dns, baseline, candidates, aux_candidates, findings
+├── backups.json   # backup mutation hits per origin (content-validated, redacted snippets)
+├── crawl.json     # same-origin crawl: pages, discovered URLs, stats, merge counts, findings
 ├── nuclei.json    # imported nuclei hits: template id, severity, matched URL, findings (written by `ingest`)
 ├── httpx.json     # imported httpx probe rows: tech/headers/status + findings (written by `ingest`)
 ├── triage.json    # triage queue: T-NNN ids, priority/score, summary (written by `triage`)
@@ -1450,8 +1703,10 @@ audit (per-URL table, findings, cookie attributes without values), redirect chai
 (per-URL final status/hops/stopped, hop table, findings), sensitive file exposure
 (per-origin hits with severity/evidence), well-known files & configuration (inventory +
 analysis findings), DNS record audit (records, policy checks, dangling targets), OIDC
-discovery audit (candidates, endpoints, JWKS hygiene), hidden parameter
-discovery (accepted params + follow-up findings), imported nuclei/httpx sections
+discovery audit (candidates, endpoints, JWKS hygiene), API live probe, cache poisoning/
+deception probes, authorization differential, CDN/origin discovery, backup mutation scan,
+same-origin crawl, hidden parameter discovery (accepted params + follow-up findings), imported
+nuclei/httpx sections
 (`## Imported Nuclei Findings` with template/severity/URL and `## Imported httpx Probes`
 with tech/status rows), and a next-steps checklist.
 
@@ -1648,6 +1903,53 @@ unauthenticated dynamic registration) and the JWKS (empty, symmetric `oct` keys,
 RSA modulus < 2048, missing `kid`, unreachable `jwks_uri`). Discovery responses are public by
 design — the findings are configuration weaknesses, not "the doc is exposed".
 
+**API live probe** (`api-probe`) — builds probe URLs from `api.json` endpoints (path
+placeholders and required query params filled with harmless `1`/`bhprobe` values), sends each
+GET endpoint once with no custom headers and once with the configured custom headers, and
+never calls non-GET methods (only `OPTIONS` to record `write-skipped`). A reading is
+`accessible` only for a 2xx non-HTML response with a non-empty body (JSON, object/array or
+plain text); challenge/WAF pages and redirects are classified separately. A finding requires
+an accessible unauthenticated response; severity is high when the spec declares auth or the
+path/operation matches a high-risk keyword, else medium.
+
+**Cache probes** (`cache`) — every request uses a cache-buster query param (`bhcb=<hex>`) so
+probe pairs never touch the same cache key as the base page. For each unkeyed header the
+poison request injects a unique `bhcache<hex>` token on buster B; the verify request repeats
+buster B clean. If the token appears in the verify response (headers or body) and not in a
+clean baseline on buster A, the response is treated as cached and poisoned (high when the
+reflected header is `Location`/CSP/HSTS, else medium). Reflection that does not survive to the
+verify request is only low. Deception compares a sensitive page with `/path/<tok>.css` and
+`/path;<tok>.js` decoy URLs against a random `.css` control and requires high body similarity
+with no `no-store`/`private` on the original.
+
+**Authorization differential** (`authz`) — identical URLs are replayed with the two header sets
+and never store bodies: the comparison uses status, length, body hash, a similarity ratio of
+the two bodies (computed in memory), top-level JSON keys and block class. An object-ID URL
+(numeric segment, UUID, long opaque ID, or an `id`/`order_id`-style query parameter) readable
+by both sessions is a BOLA candidate (medium if bodies match, low otherwise); non-ID pages
+that differ by session are informational; one-sided 2xx vs 401/403 is low asymmetry.
+
+**Origin discovery** (`origin`) — gathers candidate IPs from DoH (apex A/AAAA, MX hosts,
+SPF ip4/ip6 and include/a/mx host lookups) plus cached host IPs, identifies the edge provider
+from response headers and CNAME suffixes, fetches a baseline from the public site, then sends
+`Host: <domain>` requests directly to candidate public IPs over HTTP and HTTPS. An IP counts
+as a direct origin only when the baseline itself is behind a CDN, the candidate response is
+not an edge/challenge/WAF page, and its body hash/similarity, title or redirect matches the
+baseline. SPF/MX-only IPs are probed only with `--probe-aux`.
+
+**Backup scan** (`backups`) — derives mutated paths per source URL (suffix appends, stem
+replacements, vim swap names), probes with plain GET without following redirects, drops
+non-200/206, challenges, soft-404 matches (random-path baseline status + length/hash) and
+responses identical to the source, then validates the remaining body as zip/sql/env/config/
+code/json/secrets markers. Severity depends on kind and whether secret-looking values are
+present; snippets are redacted before being stored.
+
+**Crawl** (`crawl`) — fetches robots.txt and up to 4 sitemap/index documents per start origin,
+then a FIFO BFS over same-domain links (anchors/scripts/links) bounded by page count and
+depth. Destructive-looking URLs and static asset extensions are never fetched as pages;
+off-domain URLs are discarded and discovered assets remain in the URL list. URLs merge into
+`urls.json` with fresh param/file/keyword/JS triage.
+
 **Triage** (`triage`) — pure offline post-processing: collects findings with the same
 normalizer as `export`, then scores each one = severity weight + exploitability boost
 (substring rules on the finding type: confirmed `.env`/`.git`/takeover +20, secrets/JWT +15,
@@ -1689,7 +1991,7 @@ dirs. No extra requests beyond the selected modules' normal behavior.
 
 **Export** (`export`) — collects the same normalized findings as `diff`/`history` from a local
 run directory (no network requests), deduplicates by key, clamps severities, sorts by severity
-and assigns `F-NNN` IDs. Each item gets a verification hint matched from its type (134 specific
+and assigns `F-NNN` IDs. Each item gets a verification hint matched from its type (145 specific
 patterns plus a generic fallback) and a fixed 5-step checklist. The HTML report is generated
 from escaped strings with inline CSS/JS only; the PDF is assembled directly (PDF 1.4 objects,
 Helvetica/Bold/Courier base-14 fonts, simple word wrapping using the standard AFM widths, xref
@@ -1727,10 +2029,48 @@ in `export`, and score in `triage` like any native finding.
   credentialed cross-origin read to be high impact.
 - `takeover` only checks CNAME-based candidates; NS/MX delegation and wildcard DNS
   takeovers are out of scope.
-- `--active` on `all` chains `takeover` → `cors` → `fuzz` → `graphql` → `api` → `sourcemaps` → `headers` → `redirects`
-  after `recon`/`urls`/`secrets`; it sends active probes, so use it only on assets inside your
-  written scope. `params` is intentionally not part of `all --active` — run it separately on
-  URLs worth the extra requests.
+- `--active` on `all` chains `crawl` → `takeover` → `cors` → `fuzz` → `graphql` → `api` → `api-probe` → `cache` → `backups` → `origin` → `sourcemaps` → `headers` → `redirects` → `exposure` → `wellknown` → `dns` → `oidc`
+  after `recon`/`urls`/`secrets`; it sends active probes (including cache-buster header probes
+  and `Host:` origin probes), so use it only on assets inside your written scope. `authz` and
+  `params` are intentionally not part of `all --active` (authz needs two sessions; params is
+  request-heavy) — run them separately on URLs worth the extra requests.
+- `api-probe` findings are leads from live read-only requests: a 200 JSON response may be a
+  public/health/sample endpoint, so replay the unauth request manually and confirm the data is
+  sensitive production data before reporting. Only GET is sent (plus OPTIONS for non-GET
+  methods — never POST/PUT/PATCH/DELETE); the unauth probe ignores your `-H`/`-b` headers on
+  purpose and the auth comparison sends only those custom headers. Response bodies are not
+  stored (status/len/hash/content-type/top-level JSON keys only); `api_probe.json` merges by
+  spec/method/path/url.
+- `cache` treats a persisted token as a probable cached/poisoned response, not proof of a
+  shared cache: re-test with fresh cache-busters, check `Age`/`X-Cache`/`CF-Cache-Status` and
+  confirm a second client sees the poisoned response (CDN purges or uncacheable responses can
+  hide it). Each URL triggers 3 requests per header (baseline, poison, verify) plus deception
+  probes, and domain mode probes up to `--max-urls` (default 5) URLs without following
+  redirects. Challenge/WAF pages mark the URL blocked and skip remaining probes.
+- `authz` proves only that two sessions got different (or matching) responses — a BOLA
+  candidate must be confirmed with two accounts you own (does session B really not own the
+  object?). Values of auth headers are never written to `authz.json` or `report.md` (only
+  counts/booleans), but response JSON key names and statuses are; `--auth-a`/`--auth-b`
+  accept repeatable `Name: value` or `@FILE`. Only GET is sent, redirects are not followed,
+  and destructive-looking URLs (logout/delete/remove) are skipped; `--max-urls` default 15.
+- `origin-direct-access` is a lead: confirm the IP belongs to the target (certificate,
+  WHOIS/cloud console) and is still serving the site directly, and remember that bypassing a
+  WAF/CDN may be out of scope without approval. Probing sends `Host: <domain>` to public
+  candidate IPs only (`--max-ips` default 20; loopback/private/reserved skipped); SPF/MX
+  auxiliary IPs are not probed unless `--probe-aux`; `--no-probe` does DNS/CDN analysis only.
+  Baseline uses `-u URL` or `https://<domain>/`.
+- `backup-file` hits must be re-downloaded manually without credentials to confirm they are
+  live production artifacts; snippets are redacted/truncated in outputs but treat
+  `backups.json` as sensitive and rotate any exposed credentials. Mutations are limited to
+  `--max-urls` sources (default 20) and `--max-candidates` probes (default 250, GET only, no
+  redirect following); soft-404/source-identical responses and challenges are discarded.
+  Domain mode sources come from cached `urls.json`/`dirs.json` plus 4 seed paths on live
+  origins; a bare `-u` origin expands to those seed paths.
+- `crawl` is an inventory step (no findings): it fetches robots.txt, up to 4 sitemaps and HTML
+  pages only (up to `--max-pages` default 30, `--max-depth` default 2), never fetches
+  logout/delete/remove/unsubscribe-looking URLs or static assets as pages, and drops
+  off-domain links. Discovered URLs are capped at 5000 when merged into `urls.json`; redirects
+  are followed for page fetches, so the recorded `url` may not be the final URL on redirect.
 - `graphql` sends POST queries (introspection + minimal root-query probes) but never mutations;
   treat exposed schema/mutation names as recon leads and verify each manually. Domain mode
   probes up to `--max-urls` candidates (default 10) — keep `--delay` sane on production targets.
@@ -1842,6 +2182,8 @@ in `export`, and score in `triage` like any native finding.
 - [x] SARIF export + watch webhook + nuclei/httpx ingest + Python 3.13/3.14 CI + `--retries` — v1.18
 - [x] `export --format checklist` alias for `md` + timezone-aware JWT timestamp formatting (no Python 3.12 deprecation warning) — v1.18.1
 - [x] `params` query-echo guard: suppress hash/len false positives when the target reflects arbitrary query input (`echo_target`) — v1.18.2
+- [x] Live OpenAPI endpoint probe (`api-probe`) + cache poisoning/deception (`cache`) + two-session authorization differential (`authz`) — v1.19
+- [x] CDN/origin discovery (`origin`) + backup mutation scan (`backups`) + bounded same-origin crawl (`crawl`) + `http(no_custom=...)` — v1.19
 
 ## Legal
 

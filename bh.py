@@ -23,6 +23,12 @@ Modules:
   takeover : subdomain takeover detector (DoH CNAME chain + dangling fingerprints)
   graphql  : GraphQL endpoint discovery, introspection, IDE/suggestions/batch/query probes
   api      : OpenAPI/Swagger spec discovery (JSON/YAML), endpoint + sensitive-op extraction
+  api-probe: live read-only probe of sensitive OpenAPI endpoints (unauth GET vs auth GET; writes OPTIONS-only)
+  cache    : cache poisoning (unkeyed headers) + web cache deception probes (cache-buster controlled)
+  authz    : two-session authorization diff (BOLA/IDOR candidates) with --auth-a/--auth-b
+  origin   : CDN/origin discovery (DoH DNS + Host-header fingerprints), edge vs direct origin compare
+  backups  : backup/source mutation scan (.bak/.old/~/.swp/.zip) with content validation
+  crawl    : bounded same-origin crawl (robots/sitemap/links) -> merges discovered URLs into urls.json
   params   : hidden query-parameter discovery (baseline vs random control, optional probes)
   dns      : DNS record audit over DoH (SPF/DMARC/DKIM/CAA/MTA-STS/TLS-RPT, dangling NS/MX, wildcard)
   oidc     : OIDC discovery audit (openid-configuration inventory, issuer match, JWKS hygiene)
@@ -64,6 +70,12 @@ Usage:
   python bh.py graphql  -d example.com
   python bh.py api      -u https://example.com/openapi.json
   python bh.py api      -d example.com --max-urls 16
+  python bh.py api-probe -d example.com -H "Authorization: Bearer TOKEN"
+  python bh.py cache    -u https://example.com/account
+  python bh.py authz    -u https://example.com/api/orders/1001 --auth-a @a.txt --auth-b @b.txt
+  python bh.py origin   -d example.com --probe-aux
+  python bh.py backups  -u https://example.com/config.php
+  python bh.py crawl    -d example.com --max-pages 30 --max-depth 2
   python bh.py params   -u https://example.com/search --probe
   python bh.py diff     --old ./bh_out_before --new ./bh_out_after
   python bh.py history  --root ./bh_runs
@@ -83,9 +95,11 @@ Author: operator tooling. Use only on assets inside your scope.
 import argparse
 import base64
 import csv
+import difflib
 import hashlib
 import hmac
 import html
+import ipaddress
 import json
 import os
 import random
@@ -103,7 +117,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
-VERSION = "1.18.2"
+VERSION = "1.19"
 MAXBODY = 3 * 1024 * 1024
 
 # Runtime output mode (set from CLI before any command runs).
@@ -417,7 +431,7 @@ set_proxy(None)
 
 
 def http(url, method="GET", timeout=15, headers=None, data=None, maxbody=MAXBODY,
-         follow_redirects=True, passive=False):
+         follow_redirects=True, passive=False, no_custom=False):
     """Return (status, headers_dict, body_text). Never raises for HTTP errors.
 
     With follow_redirects=False a 3xx is returned as-is (Location in headers),
@@ -426,6 +440,9 @@ def http(url, method="GET", timeout=15, headers=None, data=None, maxbody=MAXBODY
     passive=True marks OSINT/DoH requests: they bypass the --scope/--exclude gate
     (they talk to third-party providers, never the target). All requests count
     against --rps spacing and the --max-requests budget.
+
+    no_custom=True ignores -H/-b/--user-agent (used for unauthenticated baselines
+    and per-session auth comparisons); only the explicit `headers` argument applies.
 
     With --retries N, transport failures (connection reset, timeout, refused/DNS
     errors) are retried up to N extra times with capped exponential backoff.
@@ -438,7 +455,8 @@ def http(url, method="GET", timeout=15, headers=None, data=None, maxbody=MAXBODY
     for attempt in range(attempts):
         st, hdrs, body, retryable = _http_attempt(
             url, method=method, timeout=timeout, headers=headers, data=data,
-            maxbody=maxbody, follow_redirects=follow_redirects, passive=passive)
+            maxbody=maxbody, follow_redirects=follow_redirects, passive=passive,
+            no_custom=no_custom)
         if st > 0 or not retryable:
             return st, hdrs, body
         last_body = body
@@ -448,7 +466,8 @@ def http(url, method="GET", timeout=15, headers=None, data=None, maxbody=MAXBODY
 
 
 def _http_attempt(url, method="GET", timeout=15, headers=None, data=None,
-                  maxbody=MAXBODY, follow_redirects=True, passive=False):
+                  maxbody=MAXBODY, follow_redirects=True, passive=False,
+                  no_custom=False):
     """One request attempt -> (status, headers_dict, body_text, retryable)."""
     slot = _rate.wait()
     if slot != "ok":
@@ -458,7 +477,7 @@ def _http_attempt(url, method="GET", timeout=15, headers=None, data=None,
         return 0, {}, "bh: blocked by --scope/--exclude", False
     opener = OPENER if follow_redirects else OPENER_NOREDIRECT
     req = urllib.request.Request(url, method=method, data=data)
-    custom = _headers_apply(url)
+    custom = False if no_custom else _headers_apply(url)
     ua = CUSTOM_UA if (custom and CUSTOM_UA) else random.choice(UA_POOL)
     req.add_header("User-Agent", ua)
     req.add_header("Accept", "*/*")
@@ -1640,6 +1659,14 @@ def load_previous(outdir):
             d["oidc"] = json.load(f)
     except Exception:
         pass
+    for _jkey, _jfile in (("api_probe", "api_probe.json"), ("cache", "cache.json"),
+                          ("authz", "authz.json"), ("origin", "origin.json"),
+                          ("backups", "backups.json"), ("crawl", "crawl.json")):
+        try:
+            with open(os.path.join(outdir, _jfile), encoding="utf-8") as f:
+                d[_jkey] = json.load(f)
+        except Exception:
+            pass
     try:
         with open(os.path.join(outdir, "nuclei.json"), encoding="utf-8") as f:
             d["nuclei"] = json.load(f)
@@ -1710,6 +1737,17 @@ def write_report(outdir, domain, data):
                                           if isinstance(r, dict)))
     a("| OIDC docs found | %d |" % len([r for r in (data.get("oidc") or [])
                                         if isinstance(r, dict) and r.get("found")]))
+    a("| API live probes | %d |" % len([r for r in (data.get("api_probe") or [])
+                                        if isinstance(r, dict)]))
+    a("| Cache probe findings | %d |" % sum(len(r.get("findings") or []) for r in (data.get("cache") or [])
+                                             if isinstance(r, dict)))
+    a("| Authz probes | %d |" % len([r for r in (data.get("authz") or []) if isinstance(r, dict)]))
+    a("| Origin candidates | %d |" % sum(len(r.get("candidates") or []) for r in (data.get("origin") or [])
+                                          if isinstance(r, dict)))
+    a("| Backup scan hits | %d |" % sum(len(r.get("hits") or []) for r in (data.get("backups") or [])
+                                         if isinstance(r, dict)))
+    crawl_obj = data.get("crawl") if isinstance(data.get("crawl"), dict) else {}
+    a("| Crawl pages fetched | %d |" % len(crawl_obj.get("pages") or []))
     a("| Imported Nuclei findings | %d |" % sum(len(r.get("findings") or []) for r in (data.get("nuclei") or [])
                                                if isinstance(r, dict)))
     a("| Imported httpx probes | %d |" % len([r for r in (data.get("httpx") or [])
@@ -2303,6 +2341,158 @@ def write_report(outdir, domain, data):
                     (f.get("evidence") or "-").replace("|", "\\|")[:120]))
             a("")
 
+    ap_rows = [r for r in (data.get("api_probe") or []) if isinstance(r, dict)]
+    ap_findings = [(r.get("url") or "?", f) for r in ap_rows
+                   for f in (r.get("findings") or []) if isinstance(f, dict)]
+    if ap_rows:
+        a("## API Live Probe")
+        a("")
+        a("| Method | Path | Verdict | Unauth | Auth | Declared auth |")
+        a("|---|---|---|---|---|---|")
+        for r in ap_rows[:150]:
+            ua = r.get("unauth") or {}
+            au = r.get("auth") or {}
+            a("| %s | `%s` | %s | %s | %s | %s |" % (
+                r.get("probed_method") or r.get("method") or "-",
+                str(r.get("path") or "-").replace("|", "\\|").replace("`", "'"),
+                r.get("verdict") or "-",
+                ("%s %db" % (ua.get("status"), ua.get("len") or 0)) if ua else "-",
+                ("%s %db" % (au.get("status"), au.get("len") or 0)) if au else "-",
+                "yes" if r.get("declared_auth") else "no"))
+        a("")
+        if ap_findings:
+            a("| Severity | Type | URL | Evidence |")
+            a("|---|---|---|---|")
+            for u, f in ap_findings:
+                a("| %s | %s | %s | %s |" % (
+                    f.get("severity", "-"), f.get("type", "-"),
+                    str(u).replace("|", "\\|"),
+                    (f.get("evidence") or "-").replace("|", "\\|")[:160]))
+            a("")
+
+    cache_rows = [r for r in (data.get("cache") or []) if isinstance(r, dict)]
+    cache_findings = [(r.get("url") or "?", f) for r in cache_rows
+                      for f in (r.get("findings") or []) if isinstance(f, dict)]
+    if cache_rows:
+        a("## Cache Poisoning / Deception Probe")
+        a("")
+        a("| URL | Status | Header probes | Deception probes | Findings |")
+        a("|---|---|---|---|---|")
+        for r in cache_rows[:100]:
+            a("| %s | %s | %d | %d | %d |" % (
+                str(r.get("url") or "-").replace("|", "\\|"),
+                r.get("status", "-"), len(r.get("probes") or []),
+                len(r.get("deception") or []), len(r.get("findings") or [])))
+        a("")
+        if cache_findings:
+            a("| Severity | Type | URL | Evidence |")
+            a("|---|---|---|---|")
+            for u, f in cache_findings:
+                a("| %s | %s | %s | %s |" % (
+                    f.get("severity", "-"), f.get("type", "-"),
+                    str(u).replace("|", "\\|"),
+                    (f.get("evidence") or "-").replace("|", "\\|")[:160]))
+            a("")
+
+    authz_rows = [r for r in (data.get("authz") or []) if isinstance(r, dict)]
+    authz_findings = [(r.get("url") or "?", f) for r in authz_rows
+                      for f in (r.get("findings") or []) if isinstance(f, dict)]
+    if authz_rows:
+        a("## Authorization Differential (Two-Session)")
+        a("")
+        a("| URL | Object ID | A | B | Similarity | Verdict |")
+        a("|---|---|---|---|---|---|")
+        for r in authz_rows[:150]:
+            ra = r.get("a") or {}
+            rb = r.get("b") or {}
+            a("| %s | %s | %s | %s | %.2f | %s |" % (
+                str(r.get("url") or "-").replace("|", "\\|"),
+                "yes" if r.get("object_id") else "no",
+                ra.get("status", "-"), rb.get("status", "-"),
+                float(r.get("similarity") or 0), r.get("verdict") or "-"))
+        a("")
+        if authz_findings:
+            a("| Severity | Type | URL | Evidence |")
+            a("|---|---|---|---|")
+            for u, f in authz_findings:
+                a("| %s | %s | %s | %s |" % (
+                    f.get("severity", "-"), f.get("type", "-"),
+                    str(u).replace("|", "\\|"),
+                    (f.get("evidence") or "-").replace("|", "\\|")[:160]))
+            a("")
+
+    origin_rows = [r for r in (data.get("origin") or []) if isinstance(r, dict)]
+    origin_findings = [(r.get("domain") or "?", f) for r in origin_rows
+                       for f in (r.get("findings") or []) if isinstance(f, dict)]
+    if origin_rows:
+        a("## CDN / Origin Discovery")
+        a("")
+        a("| Domain | CDN | CNAME | Candidates | Direct | Findings |")
+        a("|---|---|---|---|---|---|")
+        for r in origin_rows:
+            base = r.get("baseline") or {}
+            dns = r.get("dns") or {}
+            a("| `%s` | %s | %s | %d | %d | %d |" % (
+                str(r.get("domain") or "?").replace("|", "\\|").replace("`", "'"),
+                str(base.get("cdn") or dns.get("cdn_hint") or "-").replace("|", "\\|"),
+                str(", ".join(dns.get("cnames") or []) or "-").replace("|", "\\|")[:80],
+                len(r.get("candidates") or []),
+                len([c for c in (r.get("candidates") or []) if c.get("direct")]),
+                len(r.get("findings") or [])))
+        a("")
+        if origin_findings:
+            a("| Severity | Type | IP | Evidence |")
+            a("|---|---|---|---|")
+            for dom, f in origin_findings:
+                a("| %s | %s | `%s` | %s |" % (
+                    f.get("severity", "-"), f.get("type", "-"),
+                    str(f.get("ip") or f.get("ref") or "-"),
+                    (f.get("evidence") or "-").replace("|", "\\|")[:160]))
+            a("")
+
+    bk_rows = [r for r in (data.get("backups") or []) if isinstance(r, dict)]
+    bk_hits = [h for r in bk_rows for h in (r.get("hits") or []) if isinstance(h, dict)]
+    if bk_rows:
+        a("## Backup Mutation Scan")
+        a("")
+        a("| Base | Checked | Hits | Blocked |")
+        a("|---|---|---|---|")
+        for r in bk_rows[:100]:
+            a("| %s | %s | %d | %s |" % (
+                str(r.get("base") or "-").replace("|", "\\|"),
+                r.get("checked", "-"), len(r.get("hits") or []),
+                "yes" if r.get("blocked") else "no"))
+        a("")
+        if bk_hits:
+            a("| Severity | Kind | Status | Size | URL | Snippet |")
+            a("|---|---|---|---|---|---|")
+            for h in bk_hits[:150]:
+                a("| %s | %s | %s | %s | %s | %s |" % (
+                    h.get("severity", "-"), h.get("kind", "-"),
+                    h.get("status", "-"), h.get("len", "-"),
+                    str(h.get("url") or "-").replace("|", "\\|"),
+                    (h.get("snippet") or "-").replace("|", "\\|")[:120]))
+            a("")
+
+    if crawl_obj:
+        cstats = crawl_obj.get("stats") or {}
+        a("## Same-Origin Crawl")
+        a("")
+        a("- Pages fetched: %d | URLs discovered: %d | robots: %s | sitemaps: %s | challenge pages: %s"
+          % (len(crawl_obj.get("pages") or []), len(crawl_obj.get("urls") or []),
+             cstats.get("robots", 0), cstats.get("sitemaps", 0), cstats.get("challenge", 0)))
+        a("")
+        cpages = [p for p in (crawl_obj.get("pages") or []) if isinstance(p, dict)]
+        if cpages:
+            a("| Status | Depth | Links | URL | Title |")
+            a("|---|---|---|---|---|")
+            for p in cpages[:150]:
+                a("| %s | %s | %s | %s | %s |" % (
+                    p.get("status", "-"), p.get("depth", "-"), p.get("links", "-"),
+                    str(p.get("url") or "-").replace("|", "\\|"),
+                    str(p.get("title") or "-").replace("|", "\\|")[:60]))
+            a("")
+
     a("## Next Steps")
     a("")
     a("1. Confirm fuzz hits manually (Burp Repeater) before reporting — rule out reflection-only noise.")
@@ -2320,6 +2510,12 @@ def write_report(outdir, domain, data):
     a("13. For exposed sensitive files (.env/.git/backups/actuator), re-check reachability without credentials, confirm the content is production data, and recommend removal + credential rotation — redact any secret values in the report.")
     a("14. For DNS/OIDC findings, confirm each item with a second read-only lookup before reporting: align SPF/DKIM/DMARC and add CAA/MTA-STS, verify a dangling NS/MX is genuinely unclaimed (two resolvers), and re-fetch the OIDC discovery document to verify issuer match, PKCE and endpoint schemes.")
     a("15. Re-run later into a new directory and use `bh.py diff --old <prev> --new <cur>`.")
+    a("16. For `api-probe` hits, replay the unauth GET manually and confirm the JSON/data is real production data (not a public/health endpoint); compare with an authorized session.")
+    a("17. For `cache-poisoning` / `cache-deception` hits, re-test with a fresh cache-buster and a second browser/session; confirm no CDN purge happened between poison and verify requests.")
+    a("18. For `authz` BOLA candidates, verify with two test accounts you own that account B is not the owner of the object, and capture both status/body snippets.")
+    a("19. For `origin-direct-access` hits, confirm the IP belongs to the target (certificate/WHOIS/cloud console) and still serves the site directly; do not bypass WAF protections in production without approval.")
+    a("20. For `backup-file` hits, re-download the file without credentials, confirm it is production data, redact secrets, and recommend deletion + credential rotation.")
+    a("21. Run `bh.py crawl -d <domain>` to refresh urls.json before deeper modules, then `api`, `api-probe`, `cache`, `backups` and `origin`.")
     a("")
 
     with open(path, "w", encoding="utf-8") as f:
@@ -6560,6 +6756,2037 @@ def audit_wellknown_bases(bases, timeout=12, delay=0.0, threads=25, baseline_cac
     return records
 
 
+# ------------------------------------------------- v1.19 active modules
+
+def _digest_text(text):
+    return hashlib.sha1((text or "").encode("utf-8", "replace")).hexdigest()[:12]
+
+
+def _text_similarity(a, b, limit=6000):
+    """Cheap normalized text similarity in [0, 1] for short response bodies."""
+    a = re.sub(r"\s+", " ", str(a or ""))[:limit].strip().lower()
+    b = re.sub(r"\s+", " ", str(b or ""))[:limit].strip().lower()
+    if not a and not b:
+        return 1.0
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    return round(difflib.SequenceMatcher(None, a, b).ratio(), 3)
+
+
+def _json_top_keys(body, max_keys=25):
+    try:
+        obj = json.loads(body or "")
+    except Exception:
+        return []
+    if isinstance(obj, dict):
+        return sorted(str(k) for k in obj.keys())[:max_keys]
+    if isinstance(obj, list):
+        if obj and isinstance(obj[0], dict):
+            return ["[]"] + sorted(str(k) for k in obj[0].keys())[:max_keys - 1]
+        return ["[]"]
+    return []
+
+
+def _resp_summary(status, hdrs, body):
+    hdrs = hdrs or {}
+    return {
+        "status": int(status or 0),
+        "len": len(body or ""),
+        "hash": _digest_text(body),
+        "ctype": str(hdrs.get("content-type") or "")[:80],
+    }
+
+
+def _redact_evidence_text(text, limit=160):
+    t = re.sub(r"\s+", " ", str(text or ""))
+    t = re.sub(r"(?i)((?:password|passwd|secret|token|api[_-]?key|authorization)"
+               r"\s*[=:]\s*)(\S+)", r"\1<redacted>", t)
+    t = re.sub(r"\b[A-Za-z0-9_\-]{32,}\b", "<redacted>", t)
+    return t[:limit]
+
+
+# ---------------------------------------------------------- api-probe (v1.19)
+
+API_PROBE_MAX_BODY = 64 * 1024
+API_PROBE_MAX_ENDPOINTS = 25
+API_PROBE_HIGH_RE = re.compile(
+    r"(?i)(?:admin|internal|export|backup|token|secret|password|passwd|config|"
+    r"billing|invoice|debug|credential|private|audit|role|permission)")
+
+
+def api_probe_build_url(base_url, path, parameters=None):
+    """Build a safe read-only probe URL from an OpenAPI base_url + path/params."""
+    base = str(base_url or "").rstrip("/")
+    p = "/" + str(path or "").lstrip("/")
+
+    def sub_param(m):
+        name = m.group(1).lower()
+        return "1" if re.search(r"(?:id|num|index|page|count|limit)", name) else "bhprobe"
+
+    p = re.sub(r"\{([^}/]+)\}", sub_param, p)
+    url = urllib.parse.urljoin(base + "/", p.lstrip("/")) if base else p
+    q = []
+    for prm in (parameters or []):
+        if not isinstance(prm, dict) or str(prm.get("in") or "") != "query":
+            continue
+        if not prm.get("required"):
+            continue
+        name = str(prm.get("name") or "").strip()
+        if not name:
+            continue
+        val = "1" if re.search(r"(?i)(?:^id$|_id$|id$|page|limit|count|num)", name) else "bhprobe"
+        q.append((name, val))
+    if q:
+        url += ("&" if "?" in url else "?") + urllib.parse.urlencode(q)
+    return url
+
+
+def _api_probe_block_class(status, hdrs, body):
+    if is_challenge_response(hdrs, body):
+        return "challenge"
+    if is_waf_deny(hdrs, body):
+        return "waf"
+    if status in (301, 302, 303, 307, 308):
+        loc = str((hdrs or {}).get("location") or "").lower()
+        if any(x in loc for x in ("login", "signin", "sign-in", "auth", "sso")):
+            return "auth-redirect"
+        return "redirect"
+    if status in (401, 403):
+        return "auth-required"
+    if status == 404 or status == 410:
+        return "not-found"
+    if status == 0:
+        return "error"
+    if 200 <= status < 300:
+        return "ok"
+    return "other"
+
+
+def _api_probe_looks_data(status, hdrs, body):
+    """True only for a 2xx non-HTML response that looks like real endpoint data."""
+    if status < 200 or status >= 300:
+        return False
+    if is_challenge_response(hdrs, body) or is_waf_deny(hdrs, body):
+        return False
+    b = str(body or "").strip()
+    if not b:
+        return False
+    ctype = str((hdrs or {}).get("content-type") or "").lower()
+    if "json" in ctype or b[:1] in ("{", "["):
+        return True
+    if "html" in ctype or b[:200].lower().startswith(("<!doctype html", "<html")):
+        return False
+    return True
+
+
+def probe_api_endpoint(base_url, ep, timeout=8, delay=0.0, auth_headers=None):
+    """Probe one OpenAPI endpoint read-only (GET, or OPTIONS for write methods).
+
+    Unauth request deliberately bypasses global custom headers (no_custom=True);
+    auth comparison uses only the explicit auth_headers mapping.
+    """
+    if delay:
+        time.sleep(delay)
+    method = str((ep or {}).get("method") or "GET").upper()
+    path = str((ep or {}).get("path") or "")
+    url = api_probe_build_url(base_url, path, (ep or {}).get("parameters"))
+    probed_method = "GET" if method == "GET" else "OPTIONS"
+    rec = {
+        "method": method, "probed_method": probed_method, "path": path,
+        "url": url, "operation_id": (ep or {}).get("operation_id"),
+        "declared_auth": bool((ep or {}).get("auth")),
+        "sensitive": bool((ep or {}).get("sensitive")),
+        "unauth": None, "auth": None, "verdict": "error", "findings": [],
+    }
+    if not url:
+        return rec
+    st, hdrs, body = http(url, method=probed_method, timeout=timeout,
+                          follow_redirects=False, maxbody=API_PROBE_MAX_BODY,
+                          no_custom=True)
+    unauth = _resp_summary(st, hdrs, body)
+    unauth["json_keys"] = _json_top_keys(body)
+    unauth["block_class"] = _api_probe_block_class(st, hdrs, body)
+    unauth["accessible"] = bool(probed_method == "GET" and
+                                _api_probe_looks_data(st, hdrs, body))
+    rec["unauth"] = unauth
+
+    auth = None
+    if probed_method == "GET" and auth_headers:
+        st2, hdrs2, body2 = http(url, timeout=timeout, follow_redirects=False,
+                                 maxbody=API_PROBE_MAX_BODY,
+                                 headers=dict(auth_headers), no_custom=True)
+        ah = _resp_summary(st2, hdrs2, body2)
+        ah["json_keys"] = _json_top_keys(body2)
+        ah["block_class"] = _api_probe_block_class(st2, hdrs2, body2)
+        ah["accessible"] = bool(_api_probe_looks_data(st2, hdrs2, body2))
+        auth = ah
+        rec["auth"] = auth
+
+    if probed_method != "GET":
+        rec["verdict"] = "write-skipped" if st > 0 else "error"
+        return rec
+    if unauth["accessible"]:
+        rec["verdict"] = "unauth-accessible"
+        high = bool(rec["declared_auth"] or API_PROBE_HIGH_RE.search(path)
+                    or API_PROBE_HIGH_RE.search(str(rec["operation_id"] or "")))
+        sev = "high" if high else "medium"
+        evidence = "%s %s -> %s, %dB, %s | keys=%s | declared_auth=%s" % (
+            probed_method, path, unauth["status"], unauth["len"],
+            unauth["ctype"] or "-",
+            ",".join(unauth.get("json_keys") or []) or "-",
+            "yes" if rec["declared_auth"] else "no")
+        rec["findings"].append({
+            "type": "api-unauth-accessible", "severity": sev, "ref": path,
+            "url": url, "evidence": evidence[:300],
+        })
+    elif auth and auth["accessible"] and not unauth["accessible"]:
+        rec["verdict"] = "auth-required-ok"
+    elif unauth["block_class"] in ("auth-required", "auth-redirect"):
+        rec["verdict"] = unauth["block_class"]
+    elif unauth["block_class"] in ("challenge", "waf"):
+        rec["verdict"] = "blocked"
+    elif unauth["block_class"] == "not-found":
+        rec["verdict"] = "not-found"
+    else:
+        rec["verdict"] = unauth["block_class"]
+    return rec
+
+
+def build_api_probe_tasks(specs, max_endpoints=API_PROBE_MAX_ENDPOINTS,
+                          include_all=False):
+    """Extract bounded (spec_url, base_url, endpoint) probe tasks from api.json rows."""
+    tasks, seen = [], set()
+    for spec in (specs or []):
+        if not isinstance(spec, dict) or not spec.get("is_spec"):
+            continue
+        spec_url = spec.get("url") or ""
+        base = spec.get("base_url") or ""
+        if not base and spec_url:
+            p = urllib.parse.urlparse(spec_url)
+            if p.scheme and p.netloc:
+                base = "%s://%s/" % (p.scheme, p.netloc)
+        for ep in (spec.get("endpoints") or []):
+            if not isinstance(ep, dict) or not ep.get("path"):
+                continue
+            if not include_all and not ep.get("sensitive"):
+                continue
+            key = (spec_url, str(ep.get("method") or "GET").upper(),
+                   str(ep.get("path")), base)
+            if key in seen:
+                continue
+            seen.add(key)
+            tasks.append((spec_url, base, ep))
+            if len(tasks) >= max(0, int(max_endpoints or 0)):
+                return tasks
+    return tasks
+
+
+def cmd_api_probe(args):
+    domain = norm_host(args.domain) if getattr(args, "domain", None) else None
+    url = getattr(args, "url", None)
+    if url:
+        host = urllib.parse.urlparse(url).hostname or "target"
+    else:
+        host = domain or "target"
+    outdir = getattr(args, "out", None) or os.path.join("bh_out", host)
+    timeout = getattr(args, "timeout", None) or 12
+    delay = getattr(args, "delay", None) or 0.0
+    max_endpoints = getattr(args, "max_endpoints", None) or API_PROBE_MAX_ENDPOINTS
+    include_all = bool(getattr(args, "all_endpoints", False))
+    banner("API LIVE PROBE: %s" % (url or domain or outdir))
+
+    specs = _read_json_file(os.path.join(outdir, "api.json"))
+    if not isinstance(specs, list):
+        specs = []
+    tasks = build_api_probe_tasks(specs, max_endpoints=max_endpoints,
+                                  include_all=include_all)
+    log("  [*] %d spec(s) in api.json, %d endpoint probe(s) queued (read-only GET/OPTIONS)"
+        % (len([s for s in specs if isinstance(s, dict) and s.get("is_spec")]), len(tasks)))
+    auth_headers = dict(DEFAULT_HEADERS) if DEFAULT_HEADERS else None
+    if auth_headers:
+        log("  [*] auth comparison enabled (%d custom header(s)); values hidden" % len(auth_headers))
+    else:
+        log("  [*] no custom headers configured -> unauthenticated probes only")
+    if not tasks:
+        log("  [!] no sensitive endpoints found (run `bh.py api -d %s` first, or use --all-endpoints)"
+            % (domain or host))
+
+    results, attempted = [], set()
+    for spec_url, base, ep in tasks:
+        try:
+            rec = probe_api_endpoint(base, ep, timeout=timeout, delay=delay,
+                                     auth_headers=auth_headers)
+        except Exception as e:
+            log("  [-] %s %s error: %s" % (ep.get("method"), ep.get("path"), e))
+            continue
+        rec["spec"] = spec_url
+        key = (spec_url, rec.get("method"), rec.get("path"), rec.get("url"))
+        attempted.add(key)
+        results.append(rec)
+        emit({"event": "api_probe", "module": "api-probe", "spec": spec_url,
+              "url": rec["url"], "method": rec["method"],
+              "probed_method": rec["probed_method"], "verdict": rec["verdict"],
+              "unauth_status": (rec.get("unauth") or {}).get("status"),
+              "auth_status": (rec.get("auth") or {}).get("status")})
+        ua = rec.get("unauth") or {}
+        log("  [%s] %-7s %-36s %s | %s" % (
+            "+" if rec["findings"] else "-", rec["probed_method"],
+            rec["path"], rec["verdict"],
+            "unauth=%s %dB" % (ua.get("status"), ua.get("len") or 0)))
+        for f in rec["findings"]:
+            sev = f.get("severity", "info")
+            log("  [%s] %-5s %-28s %s | %s" % (
+                "!" if sev in ("critical", "high", "medium", "low") else "+",
+                sev.upper(), f["type"], f.get("url") or rec["url"],
+                (f.get("evidence") or "")[:140]))
+            emit({"event": "finding", "module": "api-probe",
+                  "url": f.get("url") or rec["url"], "type": f["type"],
+                  "severity": sev, "ref": f.get("ref"),
+                  "evidence": f.get("evidence")})
+
+    data = load_previous(outdir)
+    data.setdefault("domain", host)
+    prev = {}
+    for row in (data.get("api_probe") or []):
+        if isinstance(row, dict) and row.get("url"):
+            k = (row.get("spec"), row.get("method"), row.get("path"), row.get("url"))
+            prev[k] = row
+    for rec in results:
+        k = (rec.get("spec"), rec.get("method"), rec.get("path"), rec.get("url"))
+        prev[k] = rec
+    for k in list(prev.keys()):
+        if k in attempted and k not in {(r.get("spec"), r.get("method"), r.get("path"),
+                                        r.get("url")) for r in results}:
+            prev.pop(k, None)
+    data["api_probe"] = sorted(prev.values(),
+                               key=lambda x: (str(x.get("spec") or ""),
+                                              str(x.get("path") or "")))
+    save_json(outdir, "api_probe.json", data["api_probe"])
+    rp = write_report(outdir, host, data)
+
+    all_f = [f for rec in results for f in (rec.get("findings") or [])]
+    medhigh = sum(1 for f in all_f if f.get("severity") in ("critical", "high", "medium"))
+    unauth_n = sum(1 for rec in results if rec.get("verdict") == "unauth-accessible")
+    auth_ok = sum(1 for rec in results if rec.get("verdict") == "auth-required-ok")
+    summary_box("API LIVE PROBE COMPLETE", [
+        ("probed", len(results)),
+        ("unauth accessible", unauth_n, BRED if unauth_n else GREEN),
+        ("auth-required ok", auth_ok),
+        ("findings", "%d (%d med/high)" % (len(all_f), medhigh),
+         BRED if medhigh else (YELLOW if all_f else GREEN)),
+        ("report", rp),
+    ])
+    return data
+
+# -------------------------------------------------------------- authz (v1.19)
+
+AUTHZ_MAX_BODY = 64 * 1024
+AUTHZ_ID_PARAM_RE = re.compile(
+    r"(?i)^(?:id|uid|user_?id|account_?id|order_?id|invoice_?id|profile_?id|"
+    r"post_?id|msg_?id|message_?id|item_?id|object_?id|key|customer_?id|"
+    r"member_?id|project_?id|document_?id|file_?id)$")
+AUTHZ_UUID_RE = re.compile(
+    r"(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+AUTHZ_OPAQUE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{16,}$")
+AUTHZ_SENSITIVE_PATH_RE = re.compile(
+    r"(?i)(?:admin|internal|staff|manage|billing|invoice|settings|export|"
+    r"audit|roles?|permissions?|users?|accounts?|orders?|customers?)")
+
+
+def parse_authz_headers(entries):
+    """Parse repeatable 'Name: value' entries (or @FILE lines) -> (headers, warnings)."""
+    raw_lines = []
+    for raw in (entries or []):
+        raw = str(raw or "").strip()
+        if not raw:
+            continue
+        if raw.startswith("@"):
+            path = raw[1:]
+            try:
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    lines = f.read().splitlines()
+            except Exception as e:
+                raw_lines.append("!")
+                continue
+            for line in lines:
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    raw_lines.append(line)
+        else:
+            raw_lines.append(raw)
+    headers, warnings = {}, []
+    for raw in raw_lines:
+        parsed = parse_header_arg(raw)
+        if not parsed:
+            warnings.append("invalid header argument ignored")
+            continue
+        name, value = parsed
+        low = name.lower()
+        existing = next((k for k in headers if k.lower() == low), None)
+        if existing:
+            sep = "; " if low == "cookie" else ", "
+            headers[existing] = headers[existing] + sep + value
+        else:
+            headers[name] = value
+    return headers, warnings
+
+
+def url_has_object_id(url):
+    """True when the URL path or query clearly carries an object identifier."""
+    try:
+        p = urllib.parse.urlparse(str(url or ""))
+    except Exception:
+        return False
+    for name, val in urllib.parse.parse_qsl(p.query, keep_blank_values=False):
+        if AUTHZ_ID_PARAM_RE.match(name) and val and (
+                val.isdigit() or AUTHZ_UUID_RE.match(val) or
+                (AUTHZ_OPAQUE_ID_RE.match(val) and any(c.isdigit() for c in val))):
+            return True
+    for seg in (p.path or "").split("/"):
+        if not seg:
+            continue
+        if seg.isdigit() and len(seg) <= 12:
+            return True
+        if AUTHZ_UUID_RE.match(seg):
+            return True
+        if len(seg) >= 16 and AUTHZ_OPAQUE_ID_RE.match(seg) and \
+                any(c.isdigit() for c in seg):
+            return True
+    return False
+
+
+def _authz_summary(status, hdrs, body):
+    s = _resp_summary(status, hdrs, body)
+    s["json_keys"] = _json_top_keys(body)
+    s["block_class"] = _api_probe_block_class(status, hdrs, body)
+    return s
+
+
+def evaluate_authz_pair(url, a, b, body_a="", body_b=""):
+    """Classify a URL replayed under two different sessions (pure).
+
+    a/b are response summaries (status/len/hash/ctype/json_keys/block_class).
+    Never stores response bodies; only similarity and top-level JSON keys.
+    """
+    findings = []
+    object_id = url_has_object_id(url)
+    status_a = int(a.get("status") or 0)
+    status_b = int(b.get("status") or 0)
+    a_ok = 200 <= status_a < 300 and a.get("block_class") not in ("challenge", "waf")
+    b_ok = 200 <= status_b < 300 and b.get("block_class") not in ("challenge", "waf")
+    sim = _text_similarity(body_a, body_b)
+    same_body = sim >= 0.95 or (a.get("hash") and a.get("hash") == b.get("hash"))
+
+    def add(ftype, sev, evidence, ref=""):
+        findings.append({"type": ftype, "severity": sev, "ref": ref,
+                         "url": url, "evidence": evidence[:300]})
+
+    if a_ok and b_ok:
+        if object_id:
+            sev = "medium" if same_body else "low"
+            add("authz-bola-candidate", sev,
+                "object-ID URL readable with both sessions: A=%s %dB B=%s %dB "
+                "sim=%.2f same_body=%s json_keys=%s | verify B must not own this object"
+                % (status_a, a.get("len") or 0, status_b, b.get("len") or 0,
+                   sim, "yes" if same_body else "no",
+                   ",".join(b.get("json_keys") or []) or "-"))
+            verdict = "bola-candidate"
+        elif (b.get("len") or 0) > 0 and sim < 0.8:
+            add("authz-session-differential", "info",
+                "response differs by session: A=%s %dB B=%s %dB sim=%.2f (no object ID; "
+                "expected for /me-style endpoints)" % (
+                    status_a, a.get("len") or 0, status_b, b.get("len") or 0, sim))
+            verdict = "session-differential"
+        else:
+            verdict = "shared-response"
+    elif status_a in (401, 403) and b_ok:
+        add("authz-access-asymmetry", "low",
+            "session A denied (%s) while session B succeeded (%s, %dB) — verify role expectations"
+            % (status_a, status_b, b.get("len") or 0))
+        verdict = "asymmetry-b-allowed"
+    elif a_ok and status_b in (401, 403):
+        verdict = "authz-enforced"
+    elif status_a in (401, 403) and status_b in (401, 403):
+        verdict = "both-denied"
+    elif status_a == 0 or status_b == 0:
+        verdict = "error"
+    else:
+        verdict = "unclassified"
+    return {
+        "url": url, "object_id": object_id, "similarity": sim,
+        "same_body": bool(same_body), "verdict": verdict,
+        "a": a, "b": b, "findings": findings,
+    }
+
+
+def audit_authz_url(url, headers_a, headers_b, timeout=12, delay=0.0):
+    """Replay one URL with session A and session B (read-only GET, no redirects)."""
+    if not str(url or "").lower().startswith(("http://", "https://")):
+        return None
+    if delay:
+        time.sleep(delay)
+    st_a, h_a, body_a = http(url, timeout=timeout, follow_redirects=False,
+                             maxbody=AUTHZ_MAX_BODY, headers=dict(headers_a),
+                             no_custom=True)
+    if delay:
+        time.sleep(delay)
+    st_b, h_b, body_b = http(url, timeout=timeout, follow_redirects=False,
+                             maxbody=AUTHZ_MAX_BODY, headers=dict(headers_b),
+                             no_custom=True)
+    a = _authz_summary(st_a, h_a, body_a)
+    b = _authz_summary(st_b, h_b, body_b)
+    return evaluate_authz_pair(url, a, b, body_a, body_b)
+
+
+def _authz_read_urls_file(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            raw = f.read()
+    except Exception:
+        return []
+    raw = raw.strip()
+    if not raw:
+        return []
+    if raw.startswith("[") or raw.startswith("{"):
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            obj = None
+        if isinstance(obj, list):
+            return [str(x) for x in obj if isinstance(x, str)]
+        if isinstance(obj, dict):
+            out = []
+            for key in ("param_urls", "kw_urls", "urls", "file_urls"):
+                for u in (obj.get(key) or []):
+                    if isinstance(u, str):
+                        out.append(u)
+            return out
+    return [line.strip() for line in raw.splitlines()
+            if line.strip() and not line.strip().startswith("#")]
+
+
+def _authz_candidates(args, outdir, domain, max_urls):
+    url = getattr(args, "url", None)
+    if url:
+        return [url], {"url": 1}
+    urls_file = getattr(args, "urls_file", None)
+    stats = {"urls_file": 0, "cached": 0}
+    out, seen = [], set()
+    if urls_file:
+        raw = _authz_read_urls_file(urls_file)
+        stats["urls_file"] = len(raw)
+    else:
+        obj = _load_urls_obj(outdir)
+        raw = []
+        for key in ("param_urls", "kw_urls", "urls", "file_urls"):
+            for u in (obj.get(key) or []):
+                if isinstance(u, str):
+                    raw.append(u)
+        stats["cached"] = len(raw)
+    for u in raw:
+        u = (u or "").strip()
+        if not u.lower().startswith(("http://", "https://")) or u in seen:
+            continue
+        h = (urllib.parse.urlparse(u).hostname or "").lower()
+        if domain and h and not is_sub_of(h, domain):
+            continue
+        if re.search(r"(?i)(?:logout|signout|delete|destroy|remove)", u):
+            continue
+        seen.add(u)
+        out.append(u)
+        if len(out) >= max_urls:
+            break
+    return out, stats
+
+
+def cmd_authz(args):
+    domain = norm_host(args.domain) if getattr(args, "domain", None) else None
+    url = getattr(args, "url", None)
+    if url:
+        host = urllib.parse.urlparse(url).hostname or "target"
+    else:
+        host = domain or "target"
+    outdir = getattr(args, "out", None) or os.path.join("bh_out", host)
+    timeout = getattr(args, "timeout", None) or 12
+    delay = getattr(args, "delay", None) or 0.0
+    max_urls = getattr(args, "max_urls", None) or 15
+    banner("AUTHZ DIFFERENTIAL PROBE: %s" % (url or domain or outdir))
+
+    headers_a, warns_a = parse_authz_headers(getattr(args, "auth_a", None))
+    headers_b, warns_b = parse_authz_headers(getattr(args, "auth_b", None))
+    if warns_a or warns_b:
+        log("  [!] %d invalid auth header argument(s) ignored" % (len(warns_a) + len(warns_b)))
+    if not headers_a or not headers_b:
+        log("  [!] authz requires both --auth-a and --auth-b headers (e.g. 'Cookie: sid=...')")
+        data = load_previous(outdir)
+        data.setdefault("domain", host)
+        data.setdefault("authz", [])
+        rp = write_report(outdir, host, data)
+        summary_box("AUTHZ DIFFERENTIAL PROBE COMPLETE", [
+            ("tested", 0, YELLOW), ("report", rp)])
+        return data
+    log("  [*] session A headers: %d | session B headers: %d (values hidden)"
+        % (len(headers_a), len(headers_b)))
+
+    candidates, cstats = _authz_candidates(args, outdir, domain, max_urls)
+    log("  [*] %d candidate URL(s) (cached %d, urls-file %d), delay %.2fs"
+        % (len(candidates), cstats.get("cached", 0), cstats.get("urls_file", 0), delay))
+    if not candidates:
+        log("  [!] no candidate URLs (pass -u URL, --urls-file, or run urls -d %s first)"
+            % (domain or "target"))
+
+    results, seen = [], set()
+    for u in candidates:
+        if u in seen:
+            continue
+        seen.add(u)
+        try:
+            rec = audit_authz_url(u, headers_a, headers_b, timeout=timeout, delay=delay)
+        except Exception as e:
+            log("  [-] %s error: %s" % (u, e))
+            continue
+        if not rec:
+            continue
+        results.append(rec)
+        emit({"event": "authz_probe", "module": "authz", "url": u,
+              "verdict": rec["verdict"], "object_id": rec["object_id"],
+              "a_status": rec["a"]["status"], "b_status": rec["b"]["status"],
+              "similarity": rec["similarity"],
+              "findings_count": len(rec["findings"])})
+        log("  [%s] A=%-3s B=%-3s sim=%.2f %-22s %s" % (
+            "!" if any(f["severity"] in ("critical", "high", "medium") for f in rec["findings"])
+            else "+", rec["a"]["status"], rec["b"]["status"], rec["similarity"],
+            rec["verdict"], u))
+        for f in rec["findings"]:
+            sev = f.get("severity", "info")
+            log("  [%s] %-5s %-28s %s | %s" % (
+                "!" if sev in ("critical", "high", "medium", "low") else "+",
+                sev.upper(), f["type"], u, (f.get("evidence") or "")[:140]))
+            emit({"event": "finding", "module": "authz", "url": u,
+                  "type": f["type"], "severity": sev,
+                  "ref": f.get("ref"), "evidence": f.get("evidence")})
+
+    data = load_previous(outdir)
+    data.setdefault("domain", host)
+    prev = {a["url"]: a for a in (data.get("authz") or [])
+            if isinstance(a, dict) and a.get("url")}
+    for rec in results:
+        prev[rec["url"]] = rec
+    data["authz"] = sorted(prev.values(), key=lambda x: str(x.get("url") or ""))
+    save_json(outdir, "authz.json", data["authz"])
+    rp = write_report(outdir, host, data)
+
+    all_f = [f for rec in results for f in (rec.get("findings") or [])]
+    medhigh = sum(1 for f in all_f if f.get("severity") in ("critical", "high", "medium"))
+    bola = sum(1 for rec in results if rec.get("verdict") == "bola-candidate")
+    summary_box("AUTHZ DIFFERENTIAL PROBE COMPLETE", [
+        ("tested", len(results)),
+        ("bola candidates", bola, BRED if bola else GREEN),
+        ("findings", "%d (%d med/high)" % (len(all_f), medhigh),
+         BRED if medhigh else (YELLOW if all_f else GREEN)),
+        ("report", rp),
+    ])
+    return data
+
+# -------------------------------------------------------------- cache (v1.19)
+
+CACHE_MAX_BODY = 128 * 1024
+CACHE_POISON_HEADERS = (
+    ("X-Forwarded-Host", lambda tok: "%s.invalid" % tok),
+    ("X-Forwarded-Scheme", lambda tok: tok),
+    ("X-Forwarded-Proto", lambda tok: tok),
+    ("X-Host", lambda tok: "%s.invalid" % tok),
+    ("X-Original-URL", lambda tok: "/" + tok),
+    ("X-Rewrite-URL", lambda tok: "/" + tok),
+)
+CACHE_SENSITIVE_PATH_RE = re.compile(
+    r"(?i)(?:account|profile|dashboard|admin|settings|billing|invoice|wallet|"
+    r"session|checkout|cart|order|/me(?:/|$)|/user|api/|internal|private)")
+CACHE_HEADER_KEYS = ("cache-control", "age", "x-cache", "x-cache-hits",
+                     "cf-cache-status", "x-vercel-cache", "x-served-by",
+                     "x-fastly-request-id", "x-proxy-cache", "cdn-cache",
+                     "x-drupal-cache", "x-cache-status", "vary")
+
+
+def _cache_headers_summary(hdrs):
+    hdrs = hdrs or {}
+    cc = str(hdrs.get("cache-control") or "").strip()
+    try:
+        age = int(str(hdrs.get("age") or "0").strip() or 0)
+    except ValueError:
+        age = 0
+    x_cache = str(hdrs.get("x-cache") or "")
+    cf = str(hdrs.get("cf-cache-status") or "")
+    vc = str(hdrs.get("x-vercel-cache") or "")
+    hits = bool(age > 0
+                or re.search(r"\bhit\b", x_cache, re.I)
+                or re.search(r"\bhit\b", cf, re.I)
+                or re.search(r"\bhits?\b", vc, re.I))
+    explicit_public = "public" in cc.lower()
+    restrictive = bool(re.search(r"(?i)(?:no-store|private)", cc))
+    return {
+        "cache_control": cc[:120], "age": age,
+        "x_cache": x_cache[:80], "cf_cache_status": cf[:80],
+        "x_vercel_cache": vc[:80], "vary": str(hdrs.get("vary") or "")[:120],
+        "hit": hits, "cacheable_hint": bool(hits or explicit_public or cc),
+        "restrictive": restrictive,
+    }
+
+
+def _cache_resp(st, hdrs, body):
+    hdrs = hdrs or {}
+    d = _resp_summary(st, hdrs, body)
+    d["headers"] = {str(k).lower(): str(v) for k, v in hdrs.items()}
+    d["body"] = body or ""
+    d["cache"] = _cache_headers_summary(hdrs)
+    return d
+
+
+def _cache_get(url, timeout=12, delay=0.0, headers=None, follow=False):
+    if delay:
+        time.sleep(delay)
+    st, hdrs, body = http(url, timeout=timeout, headers=headers,
+                          follow_redirects=follow, maxbody=CACHE_MAX_BODY)
+    return _cache_resp(st, hdrs, body)
+
+
+def _cache_bust_url(url, token):
+    return with_param(url, "bhcb", token)
+
+
+def _cache_token_find(resp, token):
+    """Return list of locations where token appears in a response (headers/body)."""
+    if not isinstance(resp, dict):
+        return []
+    low = token.lower()
+    where = []
+    for k, v in (resp.get("headers") or {}).items():
+        if low in str(v or "").lower():
+            where.append("header:%s" % str(k).lower())
+    if low in str(resp.get("body") or "").lower():
+        where.append("body")
+    return where
+
+
+def evaluate_cache_poison_probe(poison, verify, token, header_name="X-Forwarded-Host",
+                                base=None):
+    """Decide whether a unique unkeyed-header token survived into a later request.
+
+    poison/verify are response dicts from _cache_resp/constructed with
+    status/len/hash/headers/body. Returns (finding_or_None, probe_record).
+    """
+    token = str(token or "")
+    poison_where = _cache_token_find(poison, token)
+    verify_where = _cache_token_find(verify, token)
+    base_where = _cache_token_find(base, token) if base else []
+    rec = {
+        "header": header_name,
+        "token": token,
+        "poison": {"status": poison.get("status"), "len": poison.get("len"),
+                   "hash": poison.get("hash"), "reflected": bool(poison_where),
+                   "where": poison_where},
+        "verify": {"status": verify.get("status"), "len": verify.get("len"),
+                   "hash": verify.get("hash"), "reflected": bool(verify_where),
+                   "where": verify_where,
+                   "cache_hit": bool((verify.get("cache") or {}).get("hit"))},
+        "cached": bool(verify_where and not base_where),
+    }
+    if not verify_where or base_where:
+        if poison_where:
+            finding = {
+                "type": "cache-unkeyed-reflection", "severity": "low",
+                "ref": header_name,
+                "evidence": "%s reflected in direct response (%s) but not in the "
+                            "follow-up request" % (header_name, ",".join(poison_where)),
+            }
+            rec["finding_type"] = finding["type"]
+            return finding, rec
+        return None, rec
+    where_txt = ",".join(verify_where)
+    sec_hdr = any(w in ("header:location", "header:content-security-policy",
+                        "header:strict-transport-security")
+                  for w in verify_where)
+    sev = "high" if sec_hdr else "medium"
+    cache = verify.get("cache") or {}
+    evidence = ("%s token persisted in follow-up response (%s) | cache age=%s "
+                "x-cache=%s cf-cache-status=%s | poison=%s verify=%s"
+                % (header_name, where_txt, cache.get("age", 0),
+                   cache.get("x_cache") or "-", cache.get("cf_cache_status") or "-",
+                   poison.get("status"), verify.get("status")))
+    finding = {
+        "type": "cache-poisoning", "severity": sev, "ref": header_name,
+        "evidence": evidence[:300],
+    }
+    rec["finding_type"] = finding["type"]
+    return finding, rec
+
+
+def evaluate_cache_deception(url, original, decoy, control):
+    """Decide whether a path-confusion URL serves the same sensitive body.
+
+    original/decoy/control are response dicts with status/body. Returns
+    (finding_or_None, record).
+    """
+    p = urllib.parse.urlparse(str(url or ""))
+    sensitive = bool(CACHE_SENSITIVE_PATH_RE.search(p.path or ""))
+    orig_body = original.get("body") or ""
+    decoy_body = decoy.get("body") or ""
+    sim_orig = _text_similarity(orig_body, decoy_body)
+    sim_ctrl = _text_similarity(decoy_body, control.get("body") or "")
+    orig_ok = 200 <= int(original.get("status") or 0) < 300 and bool(orig_body.strip())
+    decoy_ok = 200 <= int(decoy.get("status") or 0) < 300 and bool(decoy_body.strip())
+    ctrl_ok = 200 <= int(control.get("status") or 0) < 300
+    no_store = bool(re.search(r"(?i)(?:no-store|private)",
+                              str((original.get("headers") or {}).get("cache-control") or "")))
+    hit = bool((decoy.get("cache") or {}).get("hit"))
+    rec = {"variant": decoy.get("url") or "", "status": decoy.get("status"),
+           "len": decoy.get("len"), "similarity": sim_orig,
+           "control_similarity": sim_ctrl, "cache_hit": hit,
+           "sensitive_path": sensitive}
+    if (sensitive and orig_ok and decoy_ok and not no_store
+            and sim_orig >= 0.9 and (not ctrl_ok or sim_ctrl < 0.8)):
+        sev = "medium"
+        evidence = ("sensitive path also served at %s (status %s, %dB, sim=%.2f, "
+                    "control_sim=%.2f, cache_hit=%s) with missing no-store/private"
+                    % (decoy.get("url") or "-", decoy.get("status"),
+                       decoy.get("len") or 0, sim_orig, sim_ctrl,
+                       "yes" if hit else "no"))
+        finding = {"type": "cache-deception", "severity": sev,
+                   "ref": "cache-deception", "evidence": evidence[:300]}
+        rec["finding_type"] = finding["type"]
+        return finding, rec
+    return None, rec
+
+
+def _cache_deception_urls(url, token):
+    p = urllib.parse.urlparse(str(url or ""))
+    if p.scheme not in ("http", "https") or not p.netloc:
+        return []
+    origin = "%s://%s" % (p.scheme, p.netloc)
+    path = (p.path or "/").rstrip("/")
+    if not path:
+        path = ""
+    return [
+        ("%s%s/%s.css" % (origin, path, token), "subpath-css"),
+        ("%s%s;%s.js" % (origin, path, token), "matrix-js"),
+    ]
+
+
+def audit_cache_url(url, timeout=12, delay=0.0, probe_deception=True):
+    """Probe one URL for unkeyed-header cache poisoning and cache deception."""
+    rec = {"url": url, "status": 0, "blocked": False,
+           "checked": len(CACHE_POISON_HEADERS), "base": None,
+           "cache": {}, "probes": [], "deception": [], "findings": []}
+    if not str(url or "").lower().startswith(("http://", "https://")):
+        return rec
+    original = _cache_get(url, timeout=timeout, delay=delay, follow=False)
+    rec["status"] = original["status"]
+    rec["cache"] = original["cache"]
+    rec["base"] = {"status": original["status"], "len": original["len"],
+                   "hash": original["hash"], "headers": original["headers"],
+                   "cache": original["cache"]}
+    if original["status"] <= 0 or is_challenge_response(original["headers"],
+                                                         original["body"]):
+        rec["blocked"] = True
+        return rec
+    if is_waf_deny(original["headers"], original["body"]):
+        rec["blocked"] = True
+        return rec
+
+    for hname, maker in CACHE_POISON_HEADERS:
+        tok = "bhcache%08x" % random.getrandbits(32)
+        hval = maker(tok)
+        base_buster = "bhcb%08x" % random.getrandbits(32)
+        probe_buster = "bhcb%08x" % random.getrandbits(32)
+        base = _cache_get(_cache_bust_url(url, base_buster), timeout=timeout,
+                          delay=delay, follow=False)
+        probe_url = _cache_bust_url(url, probe_buster)
+        poison = _cache_get(probe_url, timeout=timeout, delay=delay,
+                            headers={hname: hval}, follow=False)
+        verify = _cache_get(probe_url, timeout=timeout, delay=delay, follow=False)
+        if is_challenge_response(poison["headers"], poison["body"]) or \
+                is_challenge_response(verify["headers"], verify["body"]):
+            rec["blocked"] = True
+            continue
+        finding, probe = evaluate_cache_poison_probe(
+            poison, verify, tok, header_name=hname, base=base)
+        rec["probes"].append(probe)
+        if finding:
+            finding["url"] = url
+            rec["findings"].append(finding)
+
+    if probe_deception and 200 <= int(original["status"] or 0) < 300:
+        p = urllib.parse.urlparse(url)
+        base_origin = "%s://%s" % (p.scheme, p.netloc)
+        control_tok = "bhcache%08x" % random.getrandbits(32)
+        control = _cache_get("%s/%s.css" % (base_origin.rstrip("/"), control_tok),
+                             timeout=timeout, delay=delay, follow=False)
+        for decoy_url, kind in _cache_deception_urls(url, control_tok):
+            decoy = _cache_get(decoy_url, timeout=timeout, delay=delay, follow=False)
+            if decoy["status"] <= 0:
+                continue
+            finding, drec = evaluate_cache_deception(url, original, decoy, control)
+            if finding:
+                second = _cache_get(decoy_url, timeout=timeout, delay=delay, follow=False)
+                drec["second_status"] = second["status"]
+                drec["second_cache_hit"] = bool((second.get("cache") or {}).get("hit"))
+                if drec["second_cache_hit"]:
+                    drec["cache_hit"] = True
+            drec["kind"] = kind
+            drec["url"] = decoy_url
+            rec["deception"].append(drec)
+            if finding:
+                finding["url"] = url
+                rec["findings"].append(finding)
+    return rec
+
+
+def cmd_cache(args):
+    domain = norm_host(args.domain) if getattr(args, "domain", None) else None
+    url = getattr(args, "url", None)
+    if url:
+        host = urllib.parse.urlparse(url).hostname or "target"
+    else:
+        host = domain or "target"
+    outdir = getattr(args, "out", None) or os.path.join("bh_out", host)
+    timeout = getattr(args, "timeout", None) or 12
+    delay = getattr(args, "delay", None) or 0.0
+    max_urls = getattr(args, "max_urls", None) or 5
+    probe_deception = not bool(getattr(args, "no_deception", False))
+    banner("CACHE POISONING / DECEPTION PROBE: %s" % (url or domain))
+
+    if url:
+        candidates = [url]
+    elif domain:
+        candidates, cstats = _redirects_candidates(domain, outdir, timeout=timeout,
+                                                   max_urls=max_urls)
+        log("  [*] cached urls: %d | hosts: %d | live: %d"
+            % (cstats.get("cached", 0), cstats.get("hosts", 0), cstats.get("live", 0)))
+        if not candidates:
+            log("  [!] no candidate URLs (pass -u URL or run urls -d %s first)" % domain)
+    else:
+        candidates = []
+    log("  [*] %d URL(s), max %d, %d header probes/URL, deception=%s, delay %.2fs"
+        % (len(candidates), max_urls, len(CACHE_POISON_HEADERS),
+           "on" if probe_deception else "off", delay))
+
+    results, seen = [], set()
+    for cand in candidates[:max_urls]:
+        if cand in seen:
+            continue
+        seen.add(cand)
+        try:
+            rec = audit_cache_url(cand, timeout=timeout, delay=delay,
+                                  probe_deception=probe_deception)
+        except Exception as e:
+            log("  [-] %s error: %s" % (cand, e))
+            continue
+        results.append(rec)
+        if rec.get("blocked"):
+            log("  [!] %s returns a challenge/block page — probes incomplete" % cand)
+        log("  [%s] %s | probes %d | findings %d" % (
+            "!" if rec["findings"] else "+", cand, len(rec["probes"]),
+            len(rec["findings"])))
+        emit({"event": "cache_probe", "module": "cache", "url": cand,
+              "status": rec["status"], "blocked": rec["blocked"],
+              "probes": len(rec["probes"]), "deception_probes": len(rec["deception"]),
+              "findings_count": len(rec["findings"])})
+        for f in rec["findings"]:
+            sev = f.get("severity", "info")
+            log("  [%s] %-5s %-26s %s | %s" % (
+                "!" if sev in ("critical", "high", "medium", "low") else "+",
+                sev.upper(), f["type"], cand, (f.get("evidence") or "")[:140]))
+            emit({"event": "finding", "module": "cache", "url": cand,
+                  "type": f["type"], "severity": sev,
+                  "ref": f.get("ref"), "evidence": f.get("evidence")})
+    if not any(r["findings"] for r in results):
+        log("  [-] no cache poisoning/deception indicator confirmed")
+
+    data = load_previous(outdir)
+    data.setdefault("domain", host)
+    prev = {a["url"]: a for a in (data.get("cache") or [])
+            if isinstance(a, dict) and a.get("url")}
+    for rec in results:
+        prev[rec["url"]] = rec
+    data["cache"] = sorted(prev.values(), key=lambda x: str(x.get("url") or ""))
+    save_json(outdir, "cache.json", data["cache"])
+    rp = write_report(outdir, host, data)
+
+    all_f = [f for rec in results for f in (rec.get("findings") or [])]
+    medhigh = sum(1 for f in all_f if f.get("severity") in ("critical", "high", "medium"))
+    poison_n = sum(1 for f in all_f if f.get("type") == "cache-poisoning")
+    dec_n = sum(1 for f in all_f if f.get("type") == "cache-deception")
+    summary_box("CACHE PROBE COMPLETE", [
+        ("urls", len(results)),
+        ("poisoned", poison_n, BRED if poison_n else GREEN),
+        ("deception", dec_n, YELLOW if dec_n else GREEN),
+        ("findings", "%d (%d med/high)" % (len(all_f), medhigh),
+         BRED if medhigh else (YELLOW if all_f else GREEN)),
+        ("report", rp),
+    ])
+    return data
+
+# ------------------------------------------------------------- origin (v1.19)
+
+ORIGIN_MAX_BODY = 128 * 1024
+ORIGIN_PROVIDERS = (
+    ("Cloudflare", ("cf-ray", "cf-cache-status", "cf-mitigated")),
+    ("Vercel", ("x-vercel-id", "x-vercel-cache", "x-vercel-mitigated")),
+    ("AWS CloudFront", ("x-amz-cf-id", "x-amz-cf-pop")),
+    ("Fastly", ("x-fastly-request-id", "x-served-by")),
+    ("Akamai", ("x-akamai-transformed", "x-akamai-request-id",
+                "x-akamai-session-id", "akamai-grn")),
+    ("Azure Front Door", ("x-azure-ref", "x-msedge-ref")),
+    ("Sucuri", ("x-sucuri-id", "x-sucuri-cache")),
+    ("Imperva", ("x-iinfo",)),
+    ("Netlify", ("x-nf-request-id",)),
+)
+ORIGIN_CNAME_SUFFIXES = (
+    ("Cloudflare", ("cloudflare.net", "cloudflare.com", "cdn.cloudflare.net")),
+    ("Akamai", ("akamai.net", "akamaiedge.net", "edgekey.net",
+                "edgesuite.net", "akamaized.net")),
+    ("AWS CloudFront", ("cloudfront.net",)),
+    ("Fastly", ("fastly.net", "fastlylb.net")),
+    ("Vercel", ("vercel-dns.com", "vercel.com", "now.sh")),
+    ("Netlify", ("netlify.app", "netlify.com")),
+    ("Azure Front Door", ("azurefd.net", "azureedge.net", "trafficmanager.net")),
+    ("Imperva", ("incapdns.com", "impervadns.net")),
+    ("Sucuri", ("sucuri.net",)),
+)
+ORIGIN_SERVER_NAMES = (
+    ("Cloudflare", ("cloudflare",)),
+    ("AWS CloudFront", ("cloudfront",)),
+    ("Akamai", ("akamai", "akamaighost")),
+    ("Fastly", ("fastly",)),
+    ("Vercel", ("vercel",)),
+    ("Netlify", ("netlify",)),
+    ("Sucuri", ("sucuri",)),
+    ("Imperva", ("incapsula", "imperva")),
+)
+
+
+def origin_detect_cdn(hdrs):
+    """Detect CDN/edge fronting from response headers -> (provider, matched_headers)."""
+    hdrs = {str(k).lower(): str(v) for k, v in (hdrs or {}).items()}
+    for provider, keys in ORIGIN_PROVIDERS:
+        matched = [k for k in keys if k in hdrs]
+        if matched:
+            return provider, matched
+    dynamic = []
+    for key in hdrs:
+        if (key.startswith(("cf-", "x-vercel-", "x-amz-cf-", "x-akamai-",
+                            "x-azure-", "x-msedge-", "x-sucuri-"))
+                or key in ("x-cache", "via")):
+            dynamic.append(key)
+    if dynamic:
+        return "CDN/edge", sorted(dynamic)
+    blob = " ".join([str(hdrs.get("server") or ""), str(hdrs.get("via") or ""),
+                     str(hdrs.get("x-cache") or ""), str(hdrs.get("x-powered-by") or "")]).lower()
+    for provider, needles in ORIGIN_SERVER_NAMES:
+        if any(n in blob for n in needles):
+            return provider, ["server"]
+    return None, []
+
+
+def origin_edge_headers(hdrs):
+    hdrs = {str(k).lower(): str(v) for k, v in (hdrs or {}).items()}
+    out = []
+    for key in hdrs:
+        if (key.startswith(("cf-", "x-vercel-", "x-amz-cf-", "x-akamai-",
+                            "x-azure-", "x-msedge-", "x-sucuri-"))
+                or key in ("x-cache", "x-served-by", "x-fastly-request-id",
+                           "x-nf-request-id", "x-iinfo", "via")):
+            out.append(key)
+    return sorted(out)
+
+
+def origin_cname_provider(cnames):
+    for name in (cnames or []):
+        low = str(name or "").lower().rstrip(".")
+        for provider, suffixes in ORIGIN_CNAME_SUFFIXES:
+            if any(low == s or low.endswith("." + s) for s in suffixes):
+                return provider
+    return None
+
+
+def origin_parse_spf(txt):
+    """Extract ip4/ip6 and host tokens from one SPF TXT record (pure)."""
+    ipaddress_ok = []
+    hosts = []
+    for tok in str(txt or "").split():
+        low = tok.lower()
+        if low.startswith(("ip4:", "ip6:")):
+            val = tok.split(":", 1)[1]
+            if "/" in val:
+                val = val.split("/", 1)[0]
+            try:
+                ipaddress.ip_address(val)
+                ipaddress_ok.append(val)
+            except Exception:
+                pass
+        elif low.startswith(("include:", "a:", "mx:", "redirect=")):
+            h = tok.split(":", 1)[1] if ":" in tok else tok.split("=", 1)[1]
+            h = h.rstrip(".").lower()
+            if h and re.match(r"^[a-z0-9_.-]+$", h):
+                hosts.append(h)
+    return {"ips": sorted(set(ipaddress_ok)), "hosts": sorted(set(hosts))}
+
+
+def _origin_is_public_ip(ip):
+    try:
+        a = ipaddress.ip_address(str(ip or "").strip("[]"))
+    except Exception:
+        return False
+    return not (a.is_private or a.is_loopback or a.is_link_local or
+                a.is_multicast or a.is_reserved or a.is_unspecified)
+
+
+def _origin_url_for_ip(ip, scheme="http", port=None):
+    host = "[%s]" % ip if ":" in str(ip) else str(ip)
+    if port:
+        host = "%s:%s" % (host, port)
+    return "%s://%s/" % (scheme, host)
+
+
+def _origin_baseline_fetch(domain, baseline_url=None, timeout=12, delay=0.0):
+    urls = [baseline_url] if baseline_url else ["https://%s/" % domain,
+                                                "http://%s/" % domain]
+    last = None
+    for u in urls:
+        if delay:
+            time.sleep(delay)
+        st, hdrs, body = http(u, timeout=timeout, follow_redirects=True,
+                              maxbody=ORIGIN_MAX_BODY)
+        last = (u, st, hdrs, body)
+        if st > 0:
+            break
+    if not last:
+        return None
+    u, st, hdrs, body = last
+    cdn, matched = origin_detect_cdn(hdrs)
+    if not cdn and st > 0:
+        cdn = origin_cname_provider([domain])
+    title = ""
+    m = TITLE_RE.search(body or "")
+    if m:
+        title = re.sub(r"\s+", " ", m.group(1)).strip()[:120]
+    return {
+        "url": u, "status": st, "len": len(body or ""),
+        "hash": _digest_text(body), "title": title, "body": body or "",
+        "cdn": cdn, "cdn_headers": matched,
+        "edge_headers": origin_edge_headers(hdrs),
+        "headers": {str(k).lower(): str(v) for k, v in (hdrs or {}).items()},
+        "findings": [],
+    }
+
+
+def _origin_response_check(domain, cand_resp, baseline):
+    """Compare one candidate IP response with baseline -> (strong, reason, weak)."""
+    if not cand_resp or cand_resp.get("status", 0) <= 0:
+        return False, "no-response", False
+    status = int(cand_resp.get("status") or 0)
+    if is_challenge_response(cand_resp.get("headers"), cand_resp.get("body")):
+        return False, "challenge", False
+    if is_waf_deny(cand_resp.get("headers"), cand_resp.get("body")):
+        return False, "waf-blocked", False
+    cprov, _cedge = origin_detect_cdn(cand_resp.get("headers"))
+    if cprov:
+        return False, "edge-provider:%s" % cprov, False
+    base = baseline or {}
+    if status in (301, 302, 303, 307, 308):
+        loc = str((cand_resp.get("headers") or {}).get("location") or "")
+        try:
+            lh = (urllib.parse.urlparse(loc).hostname or "").lower()
+        except Exception:
+            lh = ""
+        if lh and (lh == domain or is_sub_of(lh, domain)):
+            return True, "redirect-to-domain", True
+    b_st = int(base.get("status") or 0)
+    b_body = base.get("body") or ""
+    c_body = cand_resp.get("body") or ""
+    if b_body.strip() and c_body.strip():
+        if baseline.get("hash") and cand_resp.get("hash") == baseline.get("hash"):
+            return True, "body-hash-match", True
+        sim = _text_similarity(b_body, c_body)
+        if sim >= 0.75:
+            return True, "body-similarity=%.2f" % sim, True
+    b_title = (base.get("title") or "").strip().lower()
+    c_title = (cand_resp.get("title") or "").strip().lower()
+    if b_title and c_title and b_title == c_title:
+        return True, "title-match", True
+    if status == b_st and 200 <= status < 400 and c_body.strip():
+        return False, "status-match-no-content-match", True
+    return False, "different-response", False
+
+
+def probe_origin_candidates(domain, candidates, baseline_url=None,
+                            timeout=8, delay=0.0, baseline=None, max_ips=20):
+    """HTTP-probe candidate origin IPs with Host: domain and compare to baseline."""
+    domain = norm_host(domain)
+    baseline = baseline or _origin_baseline_fetch(domain, baseline_url=baseline_url,
+                                                  timeout=timeout, delay=delay)
+    if baseline is None:
+        baseline = {"url": "", "status": 0, "len": 0, "hash": "", "title": "",
+                    "body": "", "cdn": None, "cdn_headers": [], "edge_headers": []}
+    baseline_has_cdn = bool(baseline.get("cdn"))
+    out_candidates, findings = [], []
+    for cand in (candidates or [])[:max(0, int(max_ips or 0))]:
+        if isinstance(cand, str):
+            cand = {"ip": cand, "sources": []}
+        ip = str(cand.get("ip") or "").strip()
+        if not ip:
+            continue
+        port = cand.get("port")
+        probes = []
+        direct, reason = False, ""
+        for scheme in ("http", "https"):
+            target = _origin_url_for_ip(ip, scheme=scheme, port=port)
+            if delay:
+                time.sleep(delay)
+            st, hdrs, body = http(target, timeout=timeout, follow_redirects=False,
+                                  maxbody=ORIGIN_MAX_BODY, headers={"Host": domain},
+                                  no_custom=True)
+            if st <= 0:
+                probes.append({"scheme": scheme, "url": target, "status": 0})
+                continue
+            resp = _cache_resp(st, hdrs, body)
+            resp["url"] = target
+            cprov, cedge = origin_detect_cdn(hdrs)
+            strong, why, weak = _origin_response_check(domain, resp, baseline)
+            title = ""
+            m = TITLE_RE.search(body or "")
+            if m:
+                title = re.sub(r"\s+", " ", m.group(1)).strip()[:120]
+            loc = str((hdrs or {}).get("location") or "")
+            probes.append({
+                "scheme": scheme, "url": target, "status": st,
+                "len": len(body or ""), "ctype": str(hdrs.get("content-type") or "")[:80],
+                "title": title, "location": loc[:200], "strong": bool(strong),
+                "reason": why, "edge_provider": cprov,
+                "edge_headers": cedge,
+            })
+            if strong and not cprov and baseline_has_cdn and not direct:
+                direct, reason = True, why
+            if strong:
+                break
+        rec = {"ip": ip, "sources": sorted(set(cand.get("sources") or [])),
+               "probes": probes, "direct": bool(direct), "reason": reason}
+        out_candidates.append(rec)
+        if direct:
+            ev = ("candidate origin %s (sources: %s) answers Host: %s on %s -> "
+                  "%s | baseline CDN=%s"
+                  % (ip, ", ".join(rec["sources"]) or "-", domain,
+                     probes[-1].get("url") if probes else "-", reason,
+                     baseline.get("cdn") or "unknown"))
+            findings.append({
+                "type": "origin-direct-access", "severity": "medium", "ref": ip,
+                "url": "https://%s/" % domain, "evidence": ev[:300],
+                "ip": ip, "reason": reason,
+            })
+    return {"domain": domain, "baseline": {
+        "url": baseline.get("url"), "status": baseline.get("status"),
+        "len": baseline.get("len"), "hash": baseline.get("hash"),
+        "title": baseline.get("title"), "cdn": baseline.get("cdn"),
+        "cdn_headers": baseline.get("cdn_headers") or [],
+        "edge_headers": baseline.get("edge_headers") or [],
+    }, "candidates": out_candidates, "findings": findings}
+
+
+def _origin_collect_dns(domain, timeout=10):
+    """DoH-only candidate gathering (passive). Returns (record, candidates_map, notes)."""
+    notes = []
+    recs, failed = {}, []
+    for rtype in ("A", "AAAA", "CNAME", "MX", "TXT", "NS"):
+        ans, _ad = _doh_answers(domain, rtype, timeout=timeout)
+        if ans is None:
+            failed.append("%s/%s" % (domain, rtype))
+            continue
+        recs[rtype] = ans
+    cnames = [a.rstrip(".").lower() for a in (recs.get("CNAME") or [])]
+    cdn_hint = origin_cname_provider(cnames)
+    sources = {}
+
+    def add_ip(ip, src):
+        ip = str(ip or "").strip()
+        if not ip:
+            return
+        try:
+            ipaddress.ip_address(ip)
+        except Exception:
+            return
+        sources.setdefault(ip, set()).add(src)
+
+    for a in (recs.get("A") or []) + (recs.get("AAAA") or []):
+        add_ip(a, "apex")
+
+    mx_hosts = []
+    for raw in (recs.get("MX") or []):
+        h = _mx_clean(raw)
+        if h and h not in mx_hosts:
+            mx_hosts.append(h)
+    for h in mx_hosts[:5]:
+        ans, _ = _doh_answers(h, "A", timeout=timeout)
+        for a in (ans or []):
+            add_ip(a, "mx:%s" % h)
+    spf_txts = _find_spf([_txt_clean(t) for t in (recs.get("TXT") or [])])
+    spf_hosts = []
+    for txt in spf_txts:
+        parsed = origin_parse_spf(txt)
+        for ip in parsed["ips"]:
+            add_ip(ip, "spf")
+        spf_hosts.extend(parsed["hosts"])
+    for h in list(dict.fromkeys(spf_hosts))[:5]:
+        ans, _ = _doh_answers(h, "A", timeout=timeout)
+        for a in (ans or []):
+            add_ip(a, "spf:%s" % h)
+        txt_ans, _tad = _doh_answers(h, "TXT", timeout=timeout)
+        for t in (txt_ans or []):
+            for ip in origin_parse_spf(_txt_clean(t))["ips"]:
+                add_ip(ip, "spf:%s" % h)
+    if failed:
+        notes.append("DoH lookup failed: %s" % ", ".join(failed))
+    candidates = []
+    for ip, srcs in sorted(sources.items()):
+        srcs = sorted(srcs)
+        aux = all(s.startswith(("spf", "mx:")) for s in srcs)
+        candidates.append({"ip": ip, "sources": srcs, "aux": aux})
+    return {
+        "records": {k: v for k, v in recs.items()}, "cnames": cnames,
+        "cdn_hint": cdn_hint, "spf": spf_txts, "mx_hosts": mx_hosts,
+        "notes": notes, "failed": failed,
+    }, candidates
+
+
+def cmd_origin(args):
+    domain = norm_host(args.domain) if getattr(args, "domain", None) else None
+    if not domain and getattr(args, "url", None):
+        domain = norm_host(urllib.parse.urlparse(args.url).hostname or "")
+    if not domain:
+        log("  [!] origin requires -d DOMAIN or -u URL")
+        return {}
+    outdir = getattr(args, "out", None) or os.path.join("bh_out", domain)
+    timeout = getattr(args, "timeout", None) or 12
+    delay = getattr(args, "delay", None) or 0.0
+    max_ips = getattr(args, "max_ips", None) or 20
+    no_probe = bool(getattr(args, "no_probe", False))
+    probe_aux = bool(getattr(args, "probe_aux", False))
+    banner("CDN / ORIGIN DISCOVERY: %s" % domain)
+
+    dns_rec, candidates = _origin_collect_dns(domain, timeout=timeout)
+    for n in dns_rec.get("notes") or []:
+        log("  [!] %s" % n)
+    log("  [*] DNS: A=%d AAAA=%d CNAME=%d MX=%d SPF=%d | cdn hint=%s"
+        % (len(dns_rec.get("records", {}).get("A") or []),
+           len(dns_rec.get("records", {}).get("AAAA") or []),
+           len(dns_rec.get("cnames") or []),
+           len(dns_rec.get("mx_hosts") or []),
+           len(dns_rec.get("spf") or []),
+           dns_rec.get("cdn_hint") or "-"))
+
+    hosts_data = _read_json_file(os.path.join(outdir, "hosts.json"))
+    host_entries = []
+    if isinstance(hosts_data, list):
+        for h in hosts_data:
+            if not isinstance(h, dict) or not h.get("host"):
+                continue
+            for ip in (h.get("ips") or []):
+                try:
+                    ipaddress.ip_address(str(ip))
+                except Exception:
+                    continue
+                host_entries.append({"ip": str(ip),
+                                     "sources": ["host:%s" % h["host"]], "aux": False})
+    merged = {}
+    for cand in candidates + host_entries:
+        cur = merged.setdefault(cand["ip"], {"ip": cand["ip"], "sources": set(),
+                                             "aux": True})
+        cur["sources"] |= set(cand.get("sources") or [])
+        cur["aux"] = cur["aux"] and bool(cand.get("aux"))
+    all_cands = []
+    for ip, cur in sorted(merged.items()):
+        all_cands.append({"ip": ip, "sources": sorted(cur["sources"]),
+                          "aux": bool(cur["aux"]),
+                          "public": _origin_is_public_ip(ip)})
+    aux_cands = [c for c in all_cands if c["aux"]]
+    primary = [c for c in all_cands if not c["aux"]]
+    log("  [*] %d candidate IP(s): %d primary, %d aux (SPF/MX)"
+        % (len(all_cands), len(primary), len(aux_cands)))
+
+    baseline_url = getattr(args, "url", None) or "https://%s/" % domain
+    baseline = _origin_baseline_fetch(domain, baseline_url=baseline_url,
+                                      timeout=timeout, delay=delay)
+    if baseline and baseline.get("cdn"):
+        log("  [+ ] baseline edge/CDN: %s (%s)"
+            % (baseline["cdn"], ", ".join(baseline.get("cdn_headers") or []) or "hint"))
+
+    probe_list = []
+    if not no_probe:
+        probe_list = [c for c in primary if c.get("public")]
+        if probe_aux:
+            probe_list += [c for c in aux_cands if c.get("public")]
+    else:
+        log("  [*] --no-probe: skipping Host-header HTTP probes")
+    rec = {"domain": domain, "url": "https://%s/" % domain,
+           "dns": {"cnames": dns_rec.get("cnames") or [],
+                   "cdn_hint": dns_rec.get("cdn_hint"),
+                   "mx_hosts": dns_rec.get("mx_hosts") or [],
+                   "spf": dns_rec.get("spf") or [],
+                   "failed": dns_rec.get("failed") or []},
+           "baseline": None, "candidates": [], "aux_candidates": aux_cands,
+           "findings": []}
+    if baseline:
+        rec["baseline"] = {
+            "url": baseline.get("url"), "status": baseline.get("status"),
+            "len": baseline.get("len"), "hash": baseline.get("hash"),
+            "title": baseline.get("title"), "cdn": baseline.get("cdn"),
+            "cdn_headers": baseline.get("cdn_headers") or [],
+            "edge_headers": baseline.get("edge_headers") or [],
+        }
+    probed = probe_origin_candidates(domain, probe_list, timeout=timeout,
+                                     delay=delay, baseline=baseline,
+                                     max_ips=max_ips) if probe_list else {
+        "candidates": [], "findings": []}
+    rec["candidates"] = probed.get("candidates") or []
+    rec["findings"] = probed.get("findings") or []
+    emit({"event": "origin_probe", "module": "origin", "domain": domain,
+          "cdn": (baseline or {}).get("cdn"),
+          "candidate_ips": len(all_cands), "probed_ips": len(rec["candidates"]),
+          "direct_origins": len(rec["findings"])})
+    for f in rec["findings"]:
+        log("  [!] %-5s %-24s %s | %s" % (
+            f.get("severity", "info").upper(), f["type"], f.get("ip"),
+            (f.get("evidence") or "")[:140]))
+        emit({"event": "finding", "module": "origin",
+              "url": f.get("url") or rec["url"], "type": f["type"],
+              "severity": f.get("severity", "info"),
+              "ref": f.get("ref") or f.get("ip"),
+              "evidence": f.get("evidence")})
+    if not rec["findings"]:
+        log("  [-] no direct origin candidate confirmed")
+
+    data = load_previous(outdir)
+    data.setdefault("domain", domain)
+    prev = {a["domain"]: a for a in (data.get("origin") or [])
+            if isinstance(a, dict) and a.get("domain")}
+    prev[domain] = rec
+    data["origin"] = sorted(prev.values(), key=lambda x: str(x.get("domain") or ""))
+    save_json(outdir, "origin.json", data["origin"])
+    rp = write_report(outdir, domain, data)
+
+    all_f = rec["findings"]
+    medhigh = sum(1 for f in all_f if f.get("severity") in ("critical", "high", "medium"))
+    summary_box("CDN / ORIGIN DISCOVERY COMPLETE", [
+        ("candidate IPs", len(all_cands)),
+        ("probed", len(rec["candidates"])),
+        ("direct origins", len(all_f), BRED if all_f else GREEN),
+        ("cdn", (baseline or {}).get("cdn") or "-"),
+        ("report", rp),
+    ])
+    return data
+
+# ------------------------------------------------------------ backups (v1.19)
+
+BACKUPS_MAX_BODY = 512 * 1024
+BACKUPS_MAX_SOURCES = 20
+BACKUPS_MAX_CANDIDATES = 250
+BACKUPS_SEED_PATHS = ("index.php", "index.html", "config.php", "app.js")
+BACKUP_SUFFIXES = (".bak", ".old", ".orig", "~", ".save", ".swp", ".tmp", ".backup")
+BACKUP_CODE_MARKERS = ("<?php", "<%", "function ", "class ", "def ", "import ",
+                       "package ", "#include", "module.exports", "require(",
+                       "require ", "from ")
+
+
+def backup_mutation_paths(path):
+    """Return [(mutated_path, label)] for one URL path (pure)."""
+    p = str(path or "/")
+    if "?" in p:
+        p = p.split("?", 1)[0]
+    if not p.startswith("/"):
+        p = "/" + p
+    if p == "/" or not p.strip("/"):
+        return []
+    out, seen = [], set()
+
+    def add(cand, label):
+        if cand and cand not in seen:
+            seen.add(cand)
+            out.append((cand, label))
+
+    for suf in BACKUP_SUFFIXES:
+        add(p + suf, "append " + suf)
+    dirn, _, fname = p.rpartition("/")
+    stem, dot, ext = fname.rpartition(".")
+    if dot and stem and ext and len(ext) <= 8 and re.match(r"^[A-Za-z0-9]+$", ext):
+        for suf in (".bak", ".old", ".zip", ".tar.gz"):
+            add(dirn + "/" + stem + suf, "stem " + suf)
+        add(dirn + "/." + fname + ".swp", "vim swp")
+    return out
+
+
+def backup_candidate_urls(url):
+    p = urllib.parse.urlparse(str(url or ""))
+    if p.scheme not in ("http", "https") or not p.netloc:
+        return []
+    origin = "%s://%s" % (p.scheme, p.netloc)
+    return [(origin + cpath, label)
+            for cpath, label in backup_mutation_paths(p.path or "/")]
+
+
+def backup_validate_body(body, ctype=""):
+    """Return a validated backup content kind or None (content-validated)."""
+    b = str(body or "")
+    if len(b.strip()) < 12:
+        return None
+    if _exposure_is_zip(b, ctype):
+        return "zip"
+    if _exposure_is_sql_dump(b):
+        return "sql"
+    if _exposure_is_env(b, ctype):
+        return "env"
+    if _exposure_is_package_json(b, ctype) or _exposure_is_composer_json(b, ctype):
+        return "config"
+    low = b.lower()
+    if any(m in low for m in BACKUP_CODE_MARKERS):
+        return "code"
+    if "json" in str(ctype or "").lower():
+        try:
+            obj = json.loads(b)
+        except Exception:
+            obj = None
+        if isinstance(obj, (dict, list)) and obj:
+            return "json"
+    if EXPOSURE_SENSITIVE_KEY_RE.search(b):
+        return "secrets"
+    return None
+
+
+def backup_severity(kind, body):
+    if kind == "env":
+        return "critical" if EXPOSURE_SENSITIVE_KEY_RE.search(body or "") else "high"
+    if kind in ("sql", "zip", "secrets"):
+        return "high"
+    if kind in ("code", "config", "json"):
+        if EXPOSURE_SENSITIVE_KEY_RE.search(body or "") or \
+                re.search(r"(?i)(?:password|secret|api[_-]?key|private key|token)", body or ""):
+            return "high"
+        return "medium"
+    return "medium"
+
+
+def _backups_soft_baseline(base, timeout=12):
+    rnd = "bh404%08x" % random.getrandbits(32)
+    st, _h, body = http(base.rstrip("/") + "/" + rnd, timeout=timeout,
+                        follow_redirects=False, maxbody=32 * 1024)
+    return {"status": st, "len": len(body or ""), "hash": _digest_text(body)}
+
+
+def scan_backups_sources(sources, timeout=12, delay=0.0, threads=10,
+                         max_candidates=BACKUPS_MAX_CANDIDATES, baseline_cache=None,
+                         source_cache=None):
+    """Mutate source URLs into backup paths, probe read-only GET, validate content."""
+    baseline_cache = baseline_cache if baseline_cache is not None else {}
+    source_cache = source_cache if source_cache is not None else {}
+    sources = [u for u in (sources or []) if str(u).lower().startswith(("http://", "https://"))]
+    tasks, seen_cand = [], set()
+    for src in sources:
+        if src not in source_cache:
+            st, _h, body = http(src, timeout=timeout, follow_redirects=True,
+                                maxbody=BACKUPS_MAX_BODY)
+            if delay:
+                time.sleep(delay)
+            source_cache[src] = {"status": st, "hash": _digest_text(body)}
+        for cand_url, label in backup_candidate_urls(src):
+            if cand_url in seen_cand:
+                continue
+            seen_cand.add(cand_url)
+            tasks.append((src, cand_url, label))
+            if len(tasks) >= max(0, int(max_candidates or 0)):
+                break
+        if len(tasks) >= max(0, int(max_candidates or 0)):
+            break
+    origins = sorted({_url_origin(s) for s in sources if _url_origin(s)})
+    for base in origins:
+        if base not in baseline_cache:
+            baseline_cache[base] = _backups_soft_baseline(base, timeout=timeout)
+
+    def worker(task):
+        src, cand_url, label = task
+        base = _url_origin(src)
+        st, hdrs, body = http(cand_url, timeout=timeout, follow_redirects=False,
+                              maxbody=BACKUPS_MAX_BODY)
+        if st <= 0 or st not in (200, 206):
+            return None
+        if is_challenge_response(hdrs, body):
+            return {"base": base, "challenge": True}
+        if is_waf_deny(hdrs, body):
+            return None
+        b = baseline_cache.get(base) or {}
+        if b.get("status") == st and (b.get("hash") == _digest_text(body)
+                                      or abs(len(body or "") - int(b.get("len") or 0)) < 60):
+            return None
+        sinfo = source_cache.get(src) or {}
+        if sinfo.get("status") == 200 and sinfo.get("hash") == _digest_text(body):
+            return None
+        ctype = str((hdrs or {}).get("content-type") or "")
+        kind = backup_validate_body(body, ctype)
+        if not kind:
+            return None
+        sev = backup_severity(kind, body)
+        snippet = _redact_evidence_text(body, limit=140)
+        hit = {
+            "source": src, "url": cand_url, "path": urllib.parse.urlparse(cand_url).path,
+            "mutation": label, "kind": kind, "status": st, "len": len(body or ""),
+            "ctype": ctype[:80], "hash": _digest_text(body), "severity": sev,
+            "type": "backup-file", "snippet": snippet,
+        }
+        finding = {
+            "type": "backup-file", "severity": sev, "ref": hit["path"],
+            "url": cand_url,
+            "evidence": "GET %s -> %d, %dB, %s | kind=%s | source=%s | %s" % (
+                hit["path"], st, hit["len"], hit["ctype"] or "-", kind,
+                urllib.parse.urlparse(src).path, snippet),
+        }
+        return {"base": base, "hit": hit, "finding": finding}
+
+    raw = _run_probe_tasks(tasks, worker, threads, delay, "checking backup mutations")
+    by_base, blocked = {}, set()
+    for r in raw:
+        if not isinstance(r, dict):
+            continue
+        if r.get("challenge"):
+            blocked.add(r.get("base"))
+            continue
+        rec = by_base.setdefault(r["base"], {"base": r["base"], "hits": [],
+                                             "findings": []})
+        rec["hits"].append(r["hit"])
+        rec["findings"].append(r["finding"])
+    records = []
+    for base in origins:
+        rec = by_base.get(base) or {"base": base, "hits": [], "findings": []}
+        rec["checked"] = len([t for t in tasks if _url_origin(t[0]) == base])
+        rec["blocked"] = base in blocked
+        records.append(rec)
+    return records
+
+
+def _backups_discover_sources(domain, outdir, timeout, max_urls):
+    """Collect source URLs from urls.json/dirs.json + root seed paths."""
+    out, seen = [], set()
+
+    def add(u):
+        u = str(u or "").strip()
+        if not u.lower().startswith(("http://", "https://")):
+            return
+        h = (urllib.parse.urlparse(u).hostname or "").lower()
+        if domain and h and not is_sub_of(h, domain):
+            return
+        u = u.split("#", 1)[0]
+        if u in seen:
+            return
+        seen.add(u)
+        out.append(u)
+
+    obj = _load_urls_obj(outdir)
+    for key in ("file_urls", "kw_urls", "param_urls", "urls"):
+        for u in (obj.get(key) or []):
+            add(u)
+            if len(out) >= max_urls:
+                break
+        if len(out) >= max_urls:
+            break
+    dirs = _read_json_file(os.path.join(outdir, "dirs.json"))
+    if isinstance(dirs, list):
+        for d in dirs:
+            if isinstance(d, dict) and d.get("url"):
+                add(d["url"])
+            if len(out) >= max_urls:
+                break
+    if domain and len(out) < max_urls:
+        try:
+            bases, _stats = _probe_origin_bases(domain, outdir, timeout=timeout,
+                                                 max_urls=2)
+        except Exception:
+            bases = []
+        for base in bases[:2]:
+            for seed in BACKUPS_SEED_PATHS:
+                add(base.rstrip("/") + "/" + seed)
+                if len(out) >= max_urls:
+                    break
+    return out[:max_urls]
+
+
+def cmd_backups(args):
+    domain = norm_host(args.domain) if getattr(args, "domain", None) else None
+    url = getattr(args, "url", None)
+    if url:
+        host = urllib.parse.urlparse(url).hostname or "target"
+    else:
+        host = domain or "target"
+    outdir = getattr(args, "out", None) or os.path.join("bh_out", host)
+    timeout = getattr(args, "timeout", None) or 12
+    delay = getattr(args, "delay", None) or 0.0
+    threads = min(getattr(args, "threads", None) or 10, 20)
+    max_urls = getattr(args, "max_urls", None) or BACKUPS_MAX_SOURCES
+    max_candidates = getattr(args, "max_candidates", None) or BACKUPS_MAX_CANDIDATES
+    banner("BACKUP MUTATION SCAN: %s" % (url or domain))
+
+    if url:
+        origin = _url_origin(url)
+        p = urllib.parse.urlparse(url).path or "/"
+        if p in ("", "/"):
+            sources = [origin.rstrip("/") + "/" + s for s in BACKUPS_SEED_PATHS]
+        else:
+            sources = [url]
+        sources = sources[:max_urls]
+    elif domain:
+        log("  [*] collecting source URLs from urls.json / dirs.json / live origins...")
+        sources = _backups_discover_sources(domain, outdir, timeout, max_urls)
+        if not sources:
+            log("  [!] no source URLs found (pass -u URL or run recon/urls -d %s first)" % domain)
+    else:
+        sources = []
+    log("  [*] %d source URL(s), max %d candidate mutations, %d thread(s), delay %.2fs"
+        % (len(sources), max_candidates, threads, delay))
+    records = scan_backups_sources(sources, timeout=timeout, delay=delay,
+                                   threads=threads, max_candidates=max_candidates)
+    for rec in records:
+        if rec.get("blocked"):
+            log("  [!] %s returns a challenge page — backup checks incomplete" % rec["base"])
+        for hit in rec["hits"]:
+            log("  [+] BACKUP %-8s %s | %s" % (
+                hit["severity"].upper(), hit["url"],
+                (hit.get("snippet") or "")[:100]))
+            emit({"event": "backup", "module": "backups", "url": hit["url"],
+                  "source": hit["source"], "mutation": hit["mutation"],
+                  "status": hit["status"], "len": hit["len"], "kind": hit["kind"],
+                  "severity": hit["severity"]})
+        for f in rec["findings"]:
+            emit({"event": "finding", "module": "backups",
+                  "url": f.get("url") or rec["base"], "type": f["type"],
+                  "severity": f["severity"], "ref": f.get("ref"),
+                  "evidence": f.get("evidence")})
+
+    data = load_previous(outdir)
+    data.setdefault("domain", host)
+    prev = {a["base"]: a for a in (data.get("backups") or [])
+            if isinstance(a, dict) and a.get("base")}
+    for rec in records:
+        prev[rec["base"]] = rec
+    data["backups"] = sorted(prev.values(), key=lambda x: str(x.get("base") or ""))
+    save_json(outdir, "backups.json", data["backups"])
+    rp = write_report(outdir, host, data)
+
+    hits_n = sum(len(r.get("hits") or []) for r in records)
+    all_f = [f for r in records for f in (r.get("findings") or [])]
+    medhigh = sum(1 for f in all_f if f.get("severity") in ("critical", "high", "medium"))
+    summary_box("BACKUP MUTATION SCAN COMPLETE", [
+        ("sources", len(sources)),
+        ("hits", hits_n, BRED if hits_n else GREEN),
+        ("findings", "%d (%d med/high)" % (len(all_f), medhigh),
+         BRED if medhigh else (YELLOW if all_f else GREEN)),
+        ("report", rp),
+    ])
+    return data
+
+# -------------------------------------------------------------- crawl (v1.19)
+
+CRAWL_MAX_BODY = 512 * 1024
+CRAWL_MAX_PAGES = 30
+CRAWL_MAX_DEPTH = 2
+CRAWL_MAX_URLS = 5000
+CRAWL_STATIC_RE = re.compile(
+    r"(?i)\.(?:js|mjs|css|png|jpe?g|gif|svg|webp|ico|bmp|woff2?|ttf|eot|otf|"
+    r"mp4|webm|mp3|wav|ogg|avi|mov|pdf|zip|gz|tar|rar|7z|docx?|xlsx?|pptx?|"
+    r"csv|xls|ppt|map|wasm)(?:$|\?)")
+CRAWL_FETCH_SKIP_RE = re.compile(
+    r"(?i)(?:logout|signout|sign-out|log-out|delete|destroy|unsubscribe|"
+    r"(?:^|[/?&])remove(?:[/?&=]|$))")
+
+
+def crawl_extract_links(html, base_url, domain):
+    """Same-domain links from one HTML page (anchors + script/link assets), deduped."""
+    links = extract_page_urls(html or "", base_url, domain, include_links=True)
+    return sorted(urllib.parse.urldefrag(u)[0] for u in links if u)
+
+
+def crawl_parse_sitemap(xml, base_url, domain):
+    """Extract same-domain <loc> URLs from a sitemap/sitemap-index document (pure)."""
+    out = set()
+    for m in re.finditer(r"(?is)<loc>\s*(.*?)\s*</loc>", xml or ""):
+        raw = m.group(1).strip()
+        raw = raw.replace("&amp;", "&").replace("&#038;", "&")
+        u = _same_domain_url(raw, base_url, domain)
+        if u:
+            out.add(urllib.parse.urldefrag(u)[0])
+    return sorted(out)
+
+
+def crawl_is_page_url(url):
+    """True when a same-domain URL is worth fetching as an HTML page (pure)."""
+    try:
+        p = urllib.parse.urlparse(str(url or ""))
+    except Exception:
+        return False
+    if p.scheme not in ("http", "https") or not p.hostname:
+        return False
+    path = p.path or "/"
+    if CRAWL_STATIC_RE.search(path):
+        return False
+    if CRAWL_FETCH_SKIP_RE.search(path) or CRAWL_FETCH_SKIP_RE.search(p.query or ""):
+        return False
+    return True
+
+
+def crawl_site(start_urls, domain, timeout=12, delay=0.0, max_pages=CRAWL_MAX_PAGES,
+               max_depth=CRAWL_MAX_DEPTH):
+    """Bounded same-origin BFS crawl. Returns a dict with pages, urls, stats.
+
+    Fetch-only GETs. Logout/delete/destructive-looking URLs and static assets are
+    never fetched as pages (assets are still recorded in the discovered URL set).
+    robots.txt/sitemap.xml are harvested at the start origin.
+    """
+    domain = norm_host(domain)
+    start_urls = [u for u in (start_urls or [])
+                  if str(u).lower().startswith(("http://", "https://"))]
+    pages, discovered = [], set()
+    stats = {"queued": 0, "fetched": 0, "skipped_static": 0, "skipped_unsafe": 0,
+             "challenge": 0, "errors": 0, "robots": 0, "sitemaps": 0, "sitemap_urls": 0,
+             "max_pages": max(0, int(max_pages or 0)),
+             "max_depth": max(0, int(max_depth or 0))}
+    if not start_urls or stats["max_pages"] <= 0:
+        return {"domain": domain, "start": start_urls[:1], "pages": pages,
+                "urls": [], "stats": stats}
+
+    origins = []
+    for u in start_urls:
+        o = _url_origin(u)
+        if o and o not in origins:
+            origins.append(o)
+
+    # Harvest robots.txt + sitemap.xml per start origin (bounded).
+    sitemap_queue = []
+    for origin in origins[:2]:
+        if delay:
+            time.sleep(delay)
+        st, hdrs, body = http(origin.rstrip("/") + "/robots.txt", timeout=timeout,
+                              follow_redirects=True, maxbody=200 * 1024)
+        if st == 200 and body and not is_challenge_response(hdrs, body):
+            stats["robots"] += 1
+            r_urls, _paths, _notes = parse_robots(body, origin.rstrip("/") + "/", domain)
+            for u in sorted(r_urls):
+                if u not in sitemap_queue:
+                    sitemap_queue.append(u)
+        for sm in (origin.rstrip("/") + "/sitemap.xml",):
+            if sm not in sitemap_queue:
+                sitemap_queue.append(sm)
+    seen_sitemaps = set()
+    while sitemap_queue and stats["sitemaps"] < 4:
+        sm = sitemap_queue.pop(0)
+        if sm in seen_sitemaps:
+            continue
+        seen_sitemaps.add(sm)
+        if delay:
+            time.sleep(delay)
+        st, hdrs, body = http(sm, timeout=timeout, follow_redirects=True,
+                              maxbody=CRAWL_MAX_BODY)
+        if st != 200 or not body or is_challenge_response(hdrs, body):
+            continue
+        low = body[:4000].lower()
+        if "<sitemapindex" in low:
+            for child in crawl_parse_sitemap(body, sm, domain):
+                if child not in seen_sitemaps and child not in sitemap_queue:
+                    sitemap_queue.append(child)
+            stats["sitemaps"] += 1
+            continue
+        if "<urlset" not in low and "<loc>" not in low:
+            continue
+        stats["sitemaps"] += 1
+        locs = crawl_parse_sitemap(body, sm, domain)
+        stats["sitemap_urls"] += len(locs)
+        for u in locs:
+            discovered.add(u)
+
+    queue, seen = [], set()
+    for u in start_urls:
+        if u not in seen:
+            seen.add(u)
+            queue.append((u, 0))
+    stats["queued"] = len(queue)
+    fetched = 0
+    while queue and fetched < stats["max_pages"]:
+        url, depth = queue.pop(0)
+        if not crawl_is_page_url(url):
+            if CRAWL_FETCH_SKIP_RE.search(url):
+                stats["skipped_unsafe"] += 1
+            else:
+                stats["skipped_static"] += 1
+            continue
+        if delay:
+            time.sleep(delay)
+        st, hdrs, body = http(url, timeout=timeout, follow_redirects=True,
+                              maxbody=CRAWL_MAX_BODY)
+        fetched += 1
+        stats["fetched"] = fetched
+        if st <= 0:
+            stats["errors"] += 1
+            pages.append({"url": url, "status": 0, "depth": depth, "links": 0})
+            continue
+        if is_challenge_response(hdrs, body) or is_waf_deny(hdrs, body):
+            stats["challenge"] += 1
+            pages.append({"url": url, "status": st, "depth": depth, "links": 0,
+                          "blocked": True})
+            continue
+        title = ""
+        m = TITLE_RE.search(body or "")
+        if m:
+            title = re.sub(r"\s+", " ", m.group(1)).strip()[:120]
+        ctype = str((hdrs or {}).get("content-type") or "")
+        links = []
+        if "html" in ctype.lower() or "<a" in (body or "")[:20000].lower() or \
+                "<script" in (body or "")[:20000].lower():
+            links = crawl_extract_links(body, url, domain)
+        page_links = 0
+        for lu in links:
+            discovered.add(lu)
+            if lu in seen:
+                continue
+            if not crawl_is_page_url(lu):
+                continue
+            if depth + 1 > stats["max_depth"]:
+                continue
+            seen.add(lu)
+            queue.append((lu, depth + 1))
+            page_links += 1
+        pages.append({
+            "url": url, "final_url": url, "status": st, "depth": depth,
+            "len": len(body or ""), "title": title, "ctype": ctype[:80],
+            "links": page_links,
+        })
+    stats["queued"] = len(seen)
+    stats["discovered"] = len(discovered)
+    stats["pending"] = max(0, len(queue))
+    urls = sorted(u for u in discovered
+                  if is_sub_of((urllib.parse.urlparse(u).hostname or "").lower(), domain))
+    return {"domain": domain, "start": start_urls[:1], "pages": pages,
+            "urls": urls, "stats": stats}
+
+
+def _crawl_merge_into_urls(outdir, domain, crawl_urls, max_urls=CRAWL_MAX_URLS):
+    """Merge crawled URLs into urls.json (re-triage existing + new); returns counts."""
+    data = load_previous(outdir)
+    existing = [u for u in (data.get("urls") or []) if isinstance(u, str)]
+    merged = sorted(set(existing) | set(crawl_urls))
+    if len(merged) > max_urls:
+        merged = merged[:max_urls]
+    params, files, kw = triage_urls(merged)
+    data.update({
+        "domain": domain,
+        "urls": merged,
+        "param_urls": params,
+        "file_urls": files,
+        "kw_urls": kw,
+        "js_files": collect_js(merged),
+    })
+    save_json(outdir, "urls.json", data)
+    return {"urls": len(merged), "new_urls": len(set(merged) - set(existing)),
+            "params": len(params), "files": len(files), "kw": len(kw),
+            "js_files": len(data["js_files"])}
+
+
+def cmd_crawl(args):
+    domain = norm_host(args.domain) if getattr(args, "domain", None) else None
+    url = getattr(args, "url", None)
+    if url:
+        host = urllib.parse.urlparse(url).hostname or "target"
+        if not domain:
+            domain = norm_host(host)
+    else:
+        host = domain or "target"
+    outdir = getattr(args, "out", None) or os.path.join("bh_out", host)
+    timeout = getattr(args, "timeout", None) or 12
+    delay = getattr(args, "delay", None) or 0.0
+    max_pages = getattr(args, "max_pages", None) or CRAWL_MAX_PAGES
+    max_depth = getattr(args, "max_depth", None)
+    if max_depth is None:
+        max_depth = CRAWL_MAX_DEPTH
+    banner("SAME-ORIGIN CRAWL: %s" % (url or domain or outdir))
+
+    seeds = []
+    if url:
+        seeds = [url]
+    elif domain:
+        cached = _load_urls_obj(outdir)
+        cached_urls = [u for u in (cached.get("urls") or []) if isinstance(u, str)]
+        seeds = ["https://%s/" % domain, "http://%s/" % domain]
+        # Try https root first; crawl_site treats each seed as depth-0.
+        # If https fails to answer, keep http as fallback seed too.
+        for u in cached_urls[:5]:
+            if crawl_is_page_url(u) and u not in seeds:
+                seeds.append(u)
+    if not seeds:
+        log("  [!] crawl requires -d DOMAIN or -u URL")
+        return {}
+
+    # Root fallback: if the first https root doesn't respond at all, drop it from seeds
+    # so the crawl budget goes to the http fallback instead of burning a page slot.
+    if not url and domain and seeds and seeds[0] == "https://%s/" % domain:
+        if delay:
+            time.sleep(delay)
+        st0, _h0, _b0 = http(seeds[0], timeout=timeout, follow_redirects=True,
+                             maxbody=64 * 1024)
+        if st0 <= 0 and len(seeds) > 1 and seeds[1] == "http://%s/" % domain:
+            seeds = seeds[1:]
+
+    log("  [*] %d seed(s), max %d page(s), depth %d, delay %.2fs"
+        % (len(seeds), max_pages, max_depth, delay))
+    result = crawl_site(seeds, domain or host, timeout=timeout, delay=delay,
+                        max_pages=max_pages, max_depth=max_depth)
+    st = result["stats"]
+    log("  [*] fetched %d page(s) | discovered %d url(s) | robots %d | sitemaps %d (%d urls)"
+        % (st.get("fetched", 0), st.get("discovered", 0), st.get("robots", 0),
+           st.get("sitemaps", 0), st.get("sitemap_urls", 0)))
+    if st.get("challenge"):
+        log("  [!] %d page(s) returned a bot-challenge/block page — crawl incomplete"
+            % st["challenge"])
+    if st.get("errors"):
+        log("  [!] %d page fetch error(s)" % st["errors"])
+    for pg in result["pages"]:
+        log("  [%s] %-3s depth=%d links=%-3d %s" % (
+            "!" if pg.get("blocked") else "+", pg.get("status"),
+            pg.get("depth", 0), pg.get("links", 0), pg.get("url")))
+
+    merge = _crawl_merge_into_urls(outdir, domain or host, result.get("urls") or [])
+    log("  [+] urls.json: %d total (%d new) | params %d | files %d | js %d"
+        % (merge["urls"], merge["new_urls"], merge["params"], merge["files"],
+           merge["js_files"]))
+
+    record = {
+        "domain": domain or host, "start": result.get("start") or seeds[:1],
+        "pages": result.get("pages") or [], "urls": result.get("urls") or [],
+        "stats": st, "merged": merge,
+        "findings": [],
+    }
+    data = load_previous(outdir)
+    data.setdefault("domain", domain or host)
+    data["crawl"] = record
+    save_json(outdir, "crawl.json", record)
+    emit({"event": "crawl", "module": "crawl", "domain": domain or host,
+          "pages": len(record["pages"]), "urls": len(record["urls"]),
+          "new_urls": merge["new_urls"], "fetched": st.get("fetched", 0),
+          "challenges": st.get("challenge", 0)})
+    rp = write_report(outdir, domain or host, data)
+    summary_box("SAME-ORIGIN CRAWL COMPLETE", [
+        ("pages", len(record["pages"]), GREEN if record["pages"] else YELLOW),
+        ("urls found", len(record["urls"])),
+        ("new urls", merge["new_urls"], YELLOW if merge["new_urls"] else ""),
+        ("js files", merge["js_files"]),
+        ("report", rp),
+    ])
+    return data
+
+
 # ----------------------------------------------------------------- commands
 
 def cmd_recon(args):
@@ -8687,11 +10914,16 @@ def cmd_all(args):
         ns.no_methods = getattr(args, "no_methods", False)
         ns.max_probes = getattr(args, "max_probes", 5)
         ns.no_query_probe = getattr(args, "no_query_probe", False)
+        cmd_crawl(ns)
         cmd_takeover(ns)
         cmd_cors(ns)
         cmd_fuzz(ns)
         cmd_graphql(ns)
         cmd_api(ns)
+        cmd_api_probe(ns)
+        cmd_cache(ns)
+        cmd_backups(ns)
+        cmd_origin(ns)
         cmd_sourcemaps(ns)
         cmd_headers(ns)
         cmd_redirects(ns)
@@ -8765,6 +10997,24 @@ def cmd_all(args):
                       if f.get("severity") in ("critical", "high", "medium"))
         rows.append(("active dns/oidc", "dns %d | oidc %d" % (dns_hi, oidc_hi),
                      BRED if (dns_hi or oidc_hi) else GREEN))
+        ap_hi = sum(1 for a in (d.get("api_probe") or []) if isinstance(a, dict)
+                    for f in (a.get("findings") or [])
+                    if f.get("severity") in ("critical", "high", "medium"))
+        ca_hi = sum(1 for a in (d.get("cache") or []) if isinstance(a, dict)
+                    for f in (a.get("findings") or [])
+                    if f.get("severity") in ("critical", "high", "medium"))
+        az_hi = sum(1 for a in (d.get("authz") or []) if isinstance(a, dict)
+                    for f in (a.get("findings") or [])
+                    if f.get("severity") in ("critical", "high", "medium"))
+        og_hi = sum(1 for a in (d.get("origin") or []) if isinstance(a, dict)
+                    for f in (a.get("findings") or [])
+                    if f.get("severity") in ("critical", "high", "medium"))
+        bk_hi = sum(1 for a in (d.get("backups") or []) if isinstance(a, dict)
+                    for f in (a.get("findings") or [])
+                    if f.get("severity") in ("critical", "high", "medium"))
+        rows.append(("active live", "api-probe %d | cache %d | authz %d | origin %d | backups %d"
+                     % (ap_hi, ca_hi, az_hi, og_hi, bk_hi),
+                     BRED if (ap_hi or ca_hi or az_hi or og_hi or bk_hi) else GREEN))
     rows.append(("report", rp))
     summary_box("FULL PIPELINE COMPLETE", rows)
     return d
@@ -9125,6 +11375,104 @@ def collect_outdir_findings(outdir):
                             "httpx", f["type"], f.get("severity", "info"),
                             f.get("url") or u, f.get("evidence", ""),
                             key_extra=f.get("ref") or ""))
+
+    # api-probe: live unauth endpoint accessibility findings
+    p = os.path.join(outdir, "api_probe.json")
+    if os.path.exists(p):
+        obj = _read_json_file(p)
+        present.add("api-probe")
+        if isinstance(obj, list):
+            for row in obj:
+                if not isinstance(row, dict):
+                    continue
+                ru = row.get("url") or ""
+                for f in (row.get("findings") or []):
+                    if isinstance(f, dict) and f.get("type"):
+                        records.append(_norm_record(
+                            "api-probe", f["type"], f.get("severity", "info"),
+                            f.get("url") or ru, f.get("evidence", ""),
+                            key_extra=f.get("ref") or row.get("path") or ""))
+
+    # cache: poisoning / deception probes
+    p = os.path.join(outdir, "cache.json")
+    if os.path.exists(p):
+        obj = _read_json_file(p)
+        present.add("cache")
+        if isinstance(obj, list):
+            for row in obj:
+                if not isinstance(row, dict):
+                    continue
+                ru = row.get("url") or ""
+                for f in (row.get("findings") or []):
+                    if isinstance(f, dict) and f.get("type"):
+                        records.append(_norm_record(
+                            "cache", f["type"], f.get("severity", "info"),
+                            f.get("url") or ru, f.get("evidence", ""),
+                            key_extra=f.get("ref") or ""))
+
+    # authz: two-session differential probes
+    p = os.path.join(outdir, "authz.json")
+    if os.path.exists(p):
+        obj = _read_json_file(p)
+        present.add("authz")
+        if isinstance(obj, list):
+            for row in obj:
+                if not isinstance(row, dict):
+                    continue
+                ru = row.get("url") or ""
+                for f in (row.get("findings") or []):
+                    if isinstance(f, dict) and f.get("type"):
+                        records.append(_norm_record(
+                            "authz", f["type"], f.get("severity", "info"),
+                            f.get("url") or ru, f.get("evidence", ""),
+                            key_extra=f.get("ref") or ""))
+
+    # origin: direct-origin candidates behind CDN
+    p = os.path.join(outdir, "origin.json")
+    if os.path.exists(p):
+        obj = _read_json_file(p)
+        present.add("origin")
+        if isinstance(obj, list):
+            for row in obj:
+                if not isinstance(row, dict):
+                    continue
+                ru = row.get("url") or ("https://%s/" % (row.get("domain") or ""))
+                for f in (row.get("findings") or []):
+                    if isinstance(f, dict) and f.get("type"):
+                        records.append(_norm_record(
+                            "origin", f["type"], f.get("severity", "info"),
+                            f.get("url") or ru, f.get("evidence", ""),
+                            key_extra=f.get("ip") or f.get("ref") or ""))
+
+    # backups: mutated backup/source files
+    p = os.path.join(outdir, "backups.json")
+    if os.path.exists(p):
+        obj = _read_json_file(p)
+        present.add("backups")
+        if isinstance(obj, list):
+            for row in obj:
+                if not isinstance(row, dict):
+                    continue
+                base = row.get("base") or ""
+                for f in (row.get("findings") or []):
+                    if isinstance(f, dict) and f.get("type"):
+                        records.append(_norm_record(
+                            "backups", f["type"], f.get("severity", "info"),
+                            f.get("url") or base, f.get("evidence", ""),
+                            key_extra=f.get("ref") or ""))
+
+    # crawl: URL inventory (findings list reserved; usually empty)
+    p = os.path.join(outdir, "crawl.json")
+    if os.path.exists(p):
+        obj = _read_json_file(p)
+        present.add("crawl")
+        if isinstance(obj, dict):
+            for f in (obj.get("findings") or []):
+                if isinstance(f, dict) and f.get("type"):
+                    records.append(_norm_record(
+                        "crawl", f["type"], f.get("severity", "info"),
+                        f.get("url") or obj.get("domain") or "",
+                        f.get("evidence", ""), key_extra=f.get("ref") or ""))
     return records, present
 
 
@@ -9292,7 +11640,9 @@ RUN_MODULE_FILES = ("hosts.json", "secrets.json", "dirs.json", "fuzz.json",
                     "cors.json", "takeover.json", "graphql.json", "api.json",
                     "jwt.json", "sourcemaps.json", "headers.json", "redirects.json",
                     "params.json", "exposure.json", "wellknown.json", "dns.json",
-                    "oidc.json", "nuclei.json", "httpx.json")
+                    "oidc.json", "api_probe.json", "cache.json", "authz.json",
+                    "origin.json", "backups.json", "crawl.json",
+                    "nuclei.json", "httpx.json")
 
 
 def _natural_key(name):
@@ -9571,10 +11921,11 @@ def cmd_history(args):
 # ------------------------------------------------------------------- watch
 
 WATCH_MODULES = ("recon", "urls", "secrets", "jwt", "takeover", "cors", "fuzz",
-                 "graphql", "api", "sourcemaps", "headers", "redirects", "params",
+                 "graphql", "api", "api-probe", "cache", "authz", "origin", "backups",
+                 "crawl", "sourcemaps", "headers", "redirects", "params",
                  "exposure", "wellknown", "dns", "oidc")
 WATCH_URL_MODULES = ("cors", "fuzz", "graphql", "api", "params", "exposure",
-                     "wellknown", "dns", "oidc")
+                     "wellknown", "dns", "oidc", "cache", "authz", "backups", "crawl")
 WATCH_URL_DEFAULT = ("cors", "fuzz", "graphql", "params")
 
 
@@ -9582,10 +11933,12 @@ def normalize_watch_modules(spec, url_mode, include_params=False):
     """Return (modules, error) for the watch command.
 
     URL mode (`watch -u URL`) only allows URL-capable modules (cors/fuzz/graphql/api/
-    params/exposure/wellknown/dns/oidc) and defaults to cors,fuzz,graphql,params.
-    Domain mode defaults to the full pipeline (recon,urls,secrets,jwt,takeover,cors,
-    fuzz,graphql,api,sourcemaps,headers,redirects,exposure,wellknown,dns,oidc), plus
-    params when include_params is set. Explicit `spec` is comma-separated module names.
+    params/exposure/wellknown/dns/oidc/cache/authz/backups/crawl) and defaults to
+    cors,fuzz,graphql,params. Domain mode defaults to the full pipeline (recon,urls,
+    secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps,headers,redirects,exposure,
+    wellknown,dns,oidc), plus params when include_params is set. v1.19 modules
+    (api-probe/cache/authz/origin/backups/crawl) are opt-in via `spec` so scheduled
+    monitors keep their runtime. Explicit `spec` is comma-separated module names.
     """
     if spec:
         raw = [m.strip().lower() for m in str(spec).split(",") if m.strip()]
@@ -9663,6 +12016,19 @@ def _watch_cycle_args(args, cycle_dir):
     ns.max_hops = getattr(args, "max_hops", None) or REDIRECTS_MAX_HOPS
     ns.no_probe = bool(getattr(args, "no_probe", False))
     ns.ext = None
+    ns.max_endpoints = getattr(args, "max_endpoints", None) or API_PROBE_MAX_ENDPOINTS
+    ns.all_endpoints = bool(getattr(args, "all_endpoints", False))
+    ns.no_deception = bool(getattr(args, "no_deception", False))
+    ns.auth_a = getattr(args, "auth_a", None)
+    ns.auth_b = getattr(args, "auth_b", None)
+    ns.urls_file = getattr(args, "urls_file", None)
+    ns.max_ips = getattr(args, "max_ips", None) or 20
+    ns.probe_aux = bool(getattr(args, "probe_aux", False))
+    ns.max_candidates = getattr(args, "max_candidates", None) or BACKUPS_MAX_CANDIDATES
+    ns.max_pages = getattr(args, "max_pages", None) or CRAWL_MAX_PAGES
+    ns.max_depth = getattr(args, "max_depth", None)
+    if ns.max_depth is None:
+        ns.max_depth = CRAWL_MAX_DEPTH
     return ns
 
 
@@ -9773,7 +12139,10 @@ def cmd_watch(args):
 
     cmds = {"recon": cmd_recon, "urls": cmd_urls, "secrets": cmd_secrets, "jwt": cmd_jwt,
             "takeover": cmd_takeover, "cors": cmd_cors, "fuzz": cmd_fuzz,
-            "graphql": cmd_graphql, "api": cmd_api, "sourcemaps": cmd_sourcemaps,
+            "graphql": cmd_graphql, "api": cmd_api, "api-probe": cmd_api_probe,
+            "cache": cmd_cache, "authz": cmd_authz, "origin": cmd_origin,
+            "backups": cmd_backups, "crawl": cmd_crawl,
+            "sourcemaps": cmd_sourcemaps,
             "headers": cmd_headers, "redirects": cmd_redirects, "params": cmd_params,
             "exposure": cmd_exposure, "wellknown": cmd_wellknown, "dns": cmd_dns,
             "oidc": cmd_oidc}
@@ -10295,6 +12664,45 @@ FINDING_HINTS = (
     (r"^oidc-",
      "Re-fetch the live discovery document (read-only), confirm the exact endpoint/config, and "
      "document a demonstrated impact chain before reporting."),
+    (r"^api-unauth-accessible$",
+     "An OpenAPI endpoint that declares auth (or is high-risk) answered a GET without credentials. "
+     "Replay the request manually without cookies, confirm the response is real production data "
+     "(not a public/health/sample endpoint), then compare with an authorized session."),
+    (r"^api-probe-",
+     "Replay the probe manually, confirm the data is sensitive and production, and document the "
+     "missing authentication check with the exact request/response."),
+    (r"^cache-poisoning$",
+     "A unique header token persisted into a follow-up request for the same cache-buster URL. "
+     "Re-test with fresh cache-busters and confirm the response is actually stored by a shared "
+     "cache (Age/X-Cache/CF-Cache-Status) before reporting; a cache purge can hide it."),
+    (r"^cache-unkeyed-reflection$",
+     "The header is reflected in the direct response but did not persist into the follow-up "
+     "request. Treat as low/info unless you can show the response is cached for other users."),
+    (r"^cache-deception$",
+     "A path-confusion URL (.css/;.js suffix) served the same sensitive body as the original path. "
+     "Confirm with a fresh session that the decoy URL is cacheable and returns your private "
+     "content, then check whether a CDN would serve it to other users."),
+    (r"^authz-bola-candidate$",
+     "Two different sessions both read the object-ID URL. Verify with two test accounts you own "
+     "that session B is not the owner of the object; capture both status codes and a short "
+     "body snippet as evidence."),
+    (r"^authz-session-differential$",
+     "Different responses per session on a non-object-ID URL are usually expected (/me-style). "
+     "Only report if the endpoint exposes another user's data or role-gated content."),
+    (r"^authz-access-asymmetry$",
+     "Session A was denied while session B succeeded. Check whether the role difference is "
+     "intended; report only if the lower-privileged session should not have access."),
+    (r"^authz-",
+     "Re-run the two-session comparison manually and confirm the authorization expectation "
+     "before reporting."),
+    (r"^origin-direct-access$",
+     "A candidate IP answered with the target's content when sent Host: <domain>, bypassing the "
+     "CDN. Confirm the IP belongs to the target (certificate, cloud console, WHOIS), note "
+     "whether the CDN/WAF is bypassed, and do not use it to evade protections without approval."),
+    (r"^backup-file$",
+     "A mutated backup/source path returned validated content (code, env, SQL dump, zip, config). "
+     "Re-download it without credentials, confirm it is production data, redact secrets in the "
+     "report, and recommend deleting the file plus rotating any exposed credentials."),
     (r"^secret$",
      "Verify whether the key/token is live (read-only call within scope), do not abuse it, and "
      "recommend rotation; redact the value in reports."),
@@ -11583,6 +13991,12 @@ examples:
   python bh.py dns      -u https://example.com --selectors default,google,selector1
   python bh.py oidc     -u https://example.com
   python bh.py oidc     -d example.com --max-candidates 6
+  python bh.py api-probe -d example.com --max-endpoints 25 --all-endpoints
+  python bh.py cache    -d example.com --max-urls 5 --no-deception
+  python bh.py authz    -d example.com --urls-file urls.txt --auth-a "Cookie: sid=A" --auth-b "Cookie: sid=B"
+  python bh.py origin   -d example.com --no-probe
+  python bh.py backups  -d example.com --max-urls 20 --max-candidates 250
+  python bh.py crawl    -u https://example.com --max-pages 30
   python bh.py dirs     -u https://example.com --preset backup --ext backup
   python bh.py diff     --old ./out_before --new ./out_after --fail-on-new
   python bh.py history  --root ./bh_runs
@@ -11614,7 +14028,7 @@ examples:
 
     def common(sp):
         sp.add_argument("-d", "--domain", help="target domain")
-        sp.add_argument("-u", "--url", help="single target URL (dirs/secrets/sourcemaps/headers/redirects/fuzz/cors/takeover/graphql/api/params/exposure/wellknown/dns/oidc)")
+        sp.add_argument("-u", "--url", help="single target URL (dirs/secrets/sourcemaps/headers/redirects/fuzz/cors/takeover/graphql/api/api-probe/cache/authz/origin/backups/crawl/params/exposure/wellknown/dns/oidc)")
         sp.add_argument("-o", "--out", help="output directory")
         sp.add_argument("--proxy", help="http(s) proxy, e.g. http://127.0.0.1:8080")
         sp.add_argument("--timeout", type=int, default=None,
@@ -11796,6 +14210,60 @@ examples:
     sp.add_argument("--max-candidates", type=int, default=4,
                     help="max issuer candidates to probe (default 4)")
 
+    sp = sub.add_parser("api-probe",
+                        help="live read-only probe of sensitive OpenAPI endpoints (unauth GET vs auth GET)")
+    common(sp)
+    sp.add_argument("--max-endpoints", type=int, default=None,
+                    help="max sensitive endpoints from api.json to probe (default 25)")
+    sp.add_argument("--all-endpoints", action="store_true",
+                    help="probe all documented endpoints, not only those flagged sensitive")
+
+    sp = sub.add_parser("cache",
+                        help="cache poisoning (unkeyed headers) + web cache deception probes")
+    common(sp)
+    sp.add_argument("--max-urls", type=int, default=None,
+                    help="max URLs to probe when using -d (default 5)")
+    sp.add_argument("--no-deception", action="store_true",
+                    help="skip web cache deception path-variant probes")
+
+    sp = sub.add_parser("authz",
+                        help="two-session authorization differential (BOLA/IDOR candidates)")
+    common(sp)
+    sp.add_argument("--auth-a", action="append", default=None, metavar="HEADER",
+                    help="session A header 'Name: value' (repeatable; @FILE reads one per line)")
+    sp.add_argument("--auth-b", action="append", default=None, metavar="HEADER",
+                    help="session B header 'Name: value' (repeatable; @FILE reads one per line)")
+    sp.add_argument("--urls-file", metavar="FILE",
+                    help="file with candidate URLs (one per line, or a urls.json)")
+    sp.add_argument("--max-urls", type=int, default=None,
+                    help="max candidate URLs to test (default 15)")
+
+    sp = sub.add_parser("origin",
+                        help="CDN/origin discovery: DoH DNS + Host-header probes, edge vs direct origin")
+    common(sp)
+    sp.add_argument("--max-ips", type=int, default=None,
+                    help="max candidate IPs to probe (default 20)")
+    sp.add_argument("--no-probe", action="store_true",
+                    help="DNS/CDN detection only; skip Host-header HTTP probes")
+    sp.add_argument("--probe-aux", action="store_true",
+                    help="also probe SPF/MX-derived auxiliary IPs (default: primary only)")
+
+    sp = sub.add_parser("backups",
+                        help="backup/source mutation scan (.bak/.old/~/.swp/.zip) with content validation")
+    common(sp)
+    sp.add_argument("--max-urls", type=int, default=None,
+                    help="max source URLs to mutate (default 20)")
+    sp.add_argument("--max-candidates", type=int, default=None,
+                    help="max mutated candidate URLs to probe (default 250)")
+
+    sp = sub.add_parser("crawl",
+                        help="bounded same-origin crawl (robots/sitemap/links) -> merges URLs into urls.json")
+    common(sp)
+    sp.add_argument("--max-pages", type=int, default=None,
+                    help="max HTML pages to fetch (default 30)")
+    sp.add_argument("--max-depth", type=int, default=None,
+                    help="max link depth from seed (default 2)")
+
     sp = sub.add_parser("diff", help="retest diff: compare two output dirs, highlight new/resolved findings")
     sp.add_argument("--old", required=True, help="baseline output directory (previous run)")
     sp.add_argument("--new", required=True, help="current output directory (new run)")
@@ -11837,8 +14305,8 @@ examples:
     sp.add_argument("--interval", type=float, default=0.0,
                     help="seconds to wait between cycles (default 0)")
     sp.add_argument("--modules", metavar="LIST",
-                    help="comma list: recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,sourcemaps,headers,redirects,params,exposure,wellknown,dns,oidc "
-                         "(default domain: full pipeline; -u: cors,fuzz,graphql,params)")
+                    help="comma list: recon,urls,secrets,jwt,takeover,cors,fuzz,graphql,api,api-probe,cache,authz,origin,backups,crawl,sourcemaps,headers,redirects,params,exposure,wellknown,dns,oidc "
+                         "(default domain: full pipeline; -u: cors,fuzz,graphql,params; v1.19 modules opt-in)")
     sp.add_argument("--params", action="store_true",
                     help="include hidden-param discovery in the default domain pipeline")
     sp.add_argument("--seed", metavar="DIR",
@@ -12040,10 +14508,16 @@ def main():
                                          getattr(args, "user_agent", None))
 
     if args.cmd in ("recon", "urls", "secrets", "all", "fuzz", "cors", "takeover",
-                    "graphql", "api", "sourcemaps", "headers", "redirects", "params",
+                    "graphql", "api", "api-probe", "cache", "origin", "backups",
+                    "crawl", "sourcemaps", "headers", "redirects", "params",
                     "exposure", "wellknown", "dns", "oidc", "watch") \
             and not args.domain and not args.url:
         p.error("--domain or --url required")
+    if args.cmd == "authz":
+        if not (args.domain or args.url or getattr(args, "urls_file", None)):
+            p.error("authz requires --urls-file FILE, -u URL, or -d DOMAIN")
+        if bool(getattr(args, "auth_a", None)) != bool(getattr(args, "auth_b", None)):
+            p.error("authz requires both --auth-a and --auth-b")
     if args.cmd == "history" and not (getattr(args, "runs", None) or getattr(args, "root", None)):
         p.error("history requires --runs DIR [DIR...] or --root DIR")
     if args.cmd == "export" and not (getattr(args, "dir", None) or args.domain or args.url):
@@ -12110,6 +14584,8 @@ def main():
         result = {"recon": cmd_recon, "urls": cmd_urls, "secrets": cmd_secrets,
                   "jwt": cmd_jwt, "dirs": cmd_dirs, "fuzz": cmd_fuzz, "cors": cmd_cors,
                   "takeover": cmd_takeover, "graphql": cmd_graphql, "api": cmd_api,
+                  "api-probe": cmd_api_probe, "cache": cmd_cache, "authz": cmd_authz,
+                  "origin": cmd_origin, "backups": cmd_backups, "crawl": cmd_crawl,
                   "sourcemaps": cmd_sourcemaps, "headers": cmd_headers,
                   "redirects": cmd_redirects, "exposure": cmd_exposure,
                   "wellknown": cmd_wellknown, "dns": cmd_dns, "oidc": cmd_oidc,

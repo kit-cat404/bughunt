@@ -45,6 +45,12 @@ jobs:
           python bh.py wellknown -h
           python bh.py dns -h
           python bh.py oidc -h
+          python bh.py api-probe -h
+          python bh.py cache -h
+          python bh.py authz -h
+          python bh.py origin -h
+          python bh.py backups -h
+          python bh.py crawl -h
           python bh.py diff -h
           python bh.py history -h
           python bh.py watch -h
@@ -749,7 +755,7 @@ jobs:
               with open(_wlp, "w", encoding="utf-8") as f:
                   f.write("# c" + chr(10) + " alpha " + chr(10) + chr(10) + "beta" + chr(10))
               assert bh.load_jwt_wordlist(_wlp) == ["alpha", "beta"]
-          assert len(bh.FINDING_HINTS) == 134
+          assert len(bh.FINDING_HINTS) == 145
           for _t in ("jwt-alg-none", "jwt-unsigned", "jwt-weak-secret", "jwt-missing-exp",
                      "jwt-expired", "jwt-long-lived", "jwt-not-yet-valid", "jwt-kid-header",
                      "jwt-remote-key-header", "jwt-privileged-claims", "jwt-pii-claims",
@@ -862,7 +868,7 @@ jobs:
                                               "--no-crack", "--max-tokens", "5", "--json"])
           assert _jp.cmd == "jwt" and _jp.token == ["a.b.c", "d.e.f"] and _jp.no_crack is True
           assert _jp.max_tokens == 5 and _jp.json is True and _jp.out is None
-          assert bh.RUN_MODULE_FILES[-10:] == ("sourcemaps.json", "headers.json", "redirects.json", "params.json", "exposure.json", "wellknown.json", "dns.json", "oidc.json", "nuclei.json", "httpx.json")
+          assert bh.RUN_MODULE_FILES[-10:] == ("dns.json", "oidc.json", "api_probe.json", "cache.json", "authz.json", "origin.json", "backups.json", "crawl.json", "nuclei.json", "httpx.json")
           _src_all = __import__("inspect").getsource(bh.cmd_all)
           assert "cmd_jwt(" in _src_all and "jwt findings" in _src_all
 
@@ -1221,7 +1227,7 @@ jobs:
           _rk12 = [bh.HEADERS_SEV_ORDER[f["severity"]] for f in _rec12["findings"]]
           assert _rk12 == sorted(_rk12)
           assert "v0" not in _json.dumps(_rec12) and "v59" not in _json.dumps(_rec12)
-          assert len(bh.FINDING_HINTS) == 134
+          assert len(bh.FINDING_HINTS) == 145
           for _hint_t12 in ("header-csp-missing", "header-csp-report-only", "header-csp-unsafe-inline",
                             "header-csp-unsafe-eval", "header-csp-wildcard", "header-hsts-missing",
                             "header-hsts-short", "header-hsts-no-subdomains", "header-xcto-missing",
@@ -2015,8 +2021,8 @@ jobs:
           assert _wm13 is None and "require --domain" in _we13, _we13
           _wm13, _we13 = bh.normalize_watch_modules("redirects,headers", False, False)
           assert _wm13 == ["headers", "redirects"] and _we13 is None, _wm13
-          assert bh.RUN_MODULE_FILES[-10:] == ("sourcemaps.json", "headers.json", "redirects.json", "params.json", "exposure.json", "wellknown.json", "dns.json", "oidc.json", "nuclei.json", "httpx.json")
-          assert len(bh.FINDING_HINTS) == 134
+          assert bh.RUN_MODULE_FILES[-10:] == ("dns.json", "oidc.json", "api_probe.json", "cache.json", "authz.json", "origin.json", "backups.json", "crawl.json", "nuclei.json", "httpx.json")
+          assert len(bh.FINDING_HINTS) == 145
           for _ht13 in ("redirect-open-param", "redirect-downgrade", "redirect-external", "redirect-loop", "redirect-chain-long",
                         "redirect-chain-truncated", "redirect-to-non-http", "redirect-meta-refresh", "redirect-js-redirect", "redirect-future"):
               assert bh.finding_hint(_ht13) != bh.EXPORT_FALLBACK_HINT, _ht13
@@ -2042,10 +2048,10 @@ jobs:
           import threading as _th14, urllib.parse as _up14, contextlib as _ctx14, io as _io14, shutil as _sh14
           from http.server import BaseHTTPRequestHandler as _H14B, ThreadingHTTPServer as _S14S
 
-          assert bh.VERSION == "1.18.2"
+          assert bh.VERSION == "1.19"
           assert "exposure.json" in bh.RUN_MODULE_FILES and "wellknown.json" in bh.RUN_MODULE_FILES
-          assert len(bh.RUN_MODULE_FILES) == 19
-          assert len(bh.WATCH_MODULES) == 17
+          assert len(bh.RUN_MODULE_FILES) == 25
+          assert len(bh.WATCH_MODULES) == 23
           assert "exposure" in bh.WATCH_URL_MODULES and "wellknown" in bh.WATCH_URL_MODULES
           assert len(bh.EXPOSURE_PATHS) >= 20 and len(bh.WELLKNOWN_TARGETS) >= 8
 
@@ -2258,11 +2264,11 @@ jobs:
           import base64 as _b64_15, threading as _th15
           from http.server import BaseHTTPRequestHandler as _H15, ThreadingHTTPServer as _S15
 
-          assert bh.VERSION == "1.18.2"
+          assert bh.VERSION == "1.19"
           assert "dns.json" in bh.RUN_MODULE_FILES and "oidc.json" in bh.RUN_MODULE_FILES
-          assert len(bh.RUN_MODULE_FILES) == 19 and len(bh.WATCH_MODULES) == 17
+          assert len(bh.RUN_MODULE_FILES) == 25 and len(bh.WATCH_MODULES) == 23
           assert "dns" in bh.WATCH_URL_MODULES and "oidc" in bh.WATCH_URL_MODULES
-          assert len(bh.FINDING_HINTS) == 134
+          assert len(bh.FINDING_HINTS) == 145
 
           # watch normalization
           _wm15, _we15 = bh.normalize_watch_modules(None, False, False)
@@ -2578,10 +2584,10 @@ jobs:
           import time as _time16
           from email.utils import formatdate as _fd16
 
-          assert bh.VERSION == "1.18.2"
+          assert bh.VERSION == "1.19"
           assert "triage.json" not in bh.RUN_MODULE_FILES
-          assert len(bh.RUN_MODULE_FILES) == 19 and len(bh.WATCH_MODULES) == 17
-          assert len(bh.FINDING_HINTS) == 134
+          assert len(bh.RUN_MODULE_FILES) == 25 and len(bh.WATCH_MODULES) == 23
+          assert len(bh.FINDING_HINTS) == 145
 
           # scope file parsing + gating
           with _tempfile.TemporaryDirectory() as td:
@@ -2789,7 +2795,7 @@ jobs:
                   assert _ptr16.returncode == 0, _ptr16.stdout + _ptr16.stderr
                   _tj16 = _json.load(open(_os.path.join(_rd16, "triage.json"),
                                           encoding="utf-8"))
-                  assert _tj16["version"] == "1.18.2", _tj16["version"]
+                  assert _tj16["version"] == "1.19", _tj16["version"]
                   assert _tj16["summary"]["total"] == 4, _tj16["summary"]
                   _bp16 = _tj16["summary"]["by_priority"]
                   assert (_bp16["P1"], _bp16["P2"], _bp16["P3"]) == (2, 1, 1), _bp16
@@ -2926,9 +2932,9 @@ jobs:
           import threading as _th17, urllib.parse as _up17
           from http.server import BaseHTTPRequestHandler as _H17, ThreadingHTTPServer as _S17
 
-          assert bh.VERSION == "1.18.2"
-          assert len(bh.RUN_MODULE_FILES) == 19 and len(bh.WATCH_MODULES) == 17
-          assert len(bh.FINDING_HINTS) == 134
+          assert bh.VERSION == "1.19"
+          assert len(bh.RUN_MODULE_FILES) == 25 and len(bh.WATCH_MODULES) == 23
+          assert len(bh.FINDING_HINTS) == 145
           assert "cache-control" in bh.HEADERS_STORED and "age" in bh.HEADERS_STORED
 
           # cache analysis units
@@ -3192,10 +3198,10 @@ jobs:
               _srv17.server_close()
 
           # ------------------------------------------------------ v1.18.0
-          assert bh.VERSION == "1.18.2"
-          assert len(bh.FINDING_HINTS) == 134
-          assert len(bh.RUN_MODULE_FILES) == 19
-          assert len(bh.WATCH_MODULES) == 17
+          assert bh.VERSION == "1.19"
+          assert len(bh.FINDING_HINTS) == 145
+          assert len(bh.RUN_MODULE_FILES) == 25
+          assert len(bh.WATCH_MODULES) == 23
           assert bh.RUN_MODULE_FILES[-2:] == ("nuclei.json", "httpx.json")
           assert bh.finding_hint("nuclei-cves-2021-cve-2021-44228") != bh.EXPORT_FALLBACK_HINT
           assert bh.finding_hint("httpx-legacy-tech") != bh.EXPORT_FALLBACK_HINT
@@ -3363,7 +3369,7 @@ jobs:
               assert all(r["level"] in ("error", "warning", "note") for r in _sres18)
 
           # ------------------------------------------------------ v1.18.1
-          assert bh.VERSION == "1.18.2"
+          assert bh.VERSION == "1.19"
           assert bh.parse_export_formats("checklist") == (["md"], [])
           assert bh.parse_export_formats("html, CHECKLIST") == (["html", "md"], [])
           assert bh.parse_export_formats("bogus,checklist") == (["md"], ["bogus"])
@@ -3389,7 +3395,7 @@ jobs:
           assert _help181.returncode == 0 and "checklist=md" in _help181.stdout
 
           # ------------------------------------------------------ v1.18.2
-          assert bh.VERSION == "1.18.2"
+          assert bh.VERSION == "1.19"
           def _echo182(qs):
               _b = "<html><body>reflected query: %s</body></html>" % qs
               return {"status": 200, "len": len(_b),
@@ -3447,5 +3453,598 @@ jobs:
               _srv182.shutdown()
               _srv182.server_close()
 
+          import sys, os, json, tempfile, threading, subprocess, hashlib, time
+          import urllib.parse
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          import bh
+
+          assert bh.VERSION == "1.19"
+          assert len(bh.FINDING_HINTS) == 145
+          assert len(bh.RUN_MODULE_FILES) == 25
+          assert len(bh.WATCH_MODULES) == 23
+          assert len(bh.WATCH_URL_MODULES) == 13
+
+          # ---- pure helpers
+          assert bh._digest_text("abc") == hashlib.sha1(b"abc").hexdigest()[:12]
+          assert bh._text_similarity("hello world", "hello world") == 1.0
+          assert bh._text_similarity("", "x") == 0.0
+          assert bh._text_similarity("", "") == 1.0
+          assert 0.0 <= bh._text_similarity("abc def", "abc xyz") <= 1.0
+          assert bh._json_top_keys('{"b":1,"a":2}') == ["a", "b"]
+          assert bh._json_top_keys('[{"id":1,"name":"x"}]') == ["[]", "id", "name"]
+          assert bh._json_top_keys("not json") == []
+          red = bh._redact_evidence_text("password=supersecret token=abcdef")
+          assert "supersecret" not in red and "<redacted>" in red, red
+
+          # ---- api-probe
+          assert bh.api_probe_build_url(
+              "https://x.test/api", "/users/{user_id}",
+              [{"in": "query", "name": "limit", "required": True},
+               {"in": "query", "name": "opt"}]) == "https://x.test/api/users/1?limit=1"
+          assert bh._api_probe_block_class(200, {"content-type": "application/json"}, "{}") == "ok"
+          assert bh._api_probe_block_class(401, {}, "") == "auth-required"
+          assert bh._api_probe_block_class(302, {"location": "/login"}, "") == "auth-redirect"
+          assert bh._api_probe_block_class(404, {}, "") == "not-found"
+          assert bh._api_probe_block_class(200, {"cf-mitigated": "challenge"}, "") == "challenge"
+          assert bh._api_probe_looks_data(200, {"content-type": "application/json"}, '{"a":1}')
+          assert not bh._api_probe_looks_data(200, {"content-type": "text/html"}, "<html>x</html>")
+          assert not bh._api_probe_looks_data(401, {"content-type": "application/json"}, '{"a":1}')
+          assert not bh._api_probe_looks_data(200, {"content-type": "application/json"}, "")
+          spec = {"is_spec": True, "url": "https://x.test/openapi.json", "base_url": "https://x.test",
+                  "endpoints": [
+                      {"method": "GET", "path": "/api/users", "sensitive": True, "auth": True},
+                      {"method": "GET", "path": "/api/health", "sensitive": False, "auth": False},
+                      {"method": "POST", "path": "/api/admin", "sensitive": True, "auth": True},
+                  ]}
+          t = bh.build_api_probe_tasks([spec])
+          assert len(t) == 2 and [e["path"] for _, _, e in t] == ["/api/users", "/api/admin"]
+          assert len(bh.build_api_probe_tasks([spec], include_all=True)) == 3
+          assert len(bh.build_api_probe_tasks([spec], max_endpoints=1)) == 1
+
+          # ---- authz pure
+          ha, wa = bh.parse_authz_headers(["Cookie: a=1", "cookie: b=2", "Authorization: Bearer x"])
+          assert wa == [] and ha["Cookie"] == "a=1; b=2" and ha["Authorization"] == "Bearer x", (ha, wa)
+          hb, wb = bh.parse_authz_headers(["Nope"])
+          assert hb == {} and len(wb) == 1
+          with tempfile.TemporaryDirectory() as td:
+              hf = os.path.join(td, "h.txt")
+              with open(hf, "w", encoding="utf-8") as f:
+                  f.write("# c\nX-A: 1\n\nX-B: 2\n")
+              hc, wc = bh.parse_authz_headers(["@" + hf])
+              assert hc == {"X-A": "1", "X-B": "2"} and wc == [], (hc, wc)
+          assert bh.url_has_object_id("https://x.test/api/orders/1001")
+          assert bh.url_has_object_id("https://x.test/users/123e4567-e89b-12d3-a456-426614174000")
+          assert bh.url_has_object_id("https://x.test/order?order_id=55")
+          assert not bh.url_has_object_id("https://x.test/api/profile")
+          assert not bh.url_has_object_id("https://x.test/search?page=2&q=x")
+          ab = bh._authz_summary(200, {"content-type": "application/json"}, '{"id":1,"owner":"a"}')
+          ab2 = bh._authz_summary(200, {"content-type": "application/json"}, '{"id":1,"owner":"a"}')
+          r = bh.evaluate_authz_pair("https://x.test/api/orders/1", ab, ab2,
+                                     '{"id":1,"owner":"a"}', '{"id":1,"owner":"a"}')
+          assert r["verdict"] == "bola-candidate" and r["findings"][0]["severity"] == "medium", r
+          ab_a = bh._authz_summary(200, {"content-type": "application/json"},
+                                   '{"user":"alpha","bio":"alpha profile with a long unique biography here","orders":[1,2,3]}')
+          ab_b = bh._authz_summary(200, {"content-type": "application/json"},
+                                   '{"user":"beta","preferences":{"theme":"light","notifications":false}}')
+          diff = bh.evaluate_authz_pair("https://x.test/api/profile", ab_a, ab_b,
+                                        '{"user":"alpha","bio":"alpha profile with a long unique biography here","orders":[1,2,3]}',
+                                        '{"user":"beta","preferences":{"theme":"light","notifications":false}}')
+          assert diff["verdict"] == "session-differential" and diff["findings"][0]["severity"] == "info", diff
+          den = bh.evaluate_authz_pair("https://x.test/api/orders/1",
+                                       bh._authz_summary(403, {}, "denied"), ab, "", '{"id":1}')
+          assert den["verdict"] == "asymmetry-b-allowed" and den["findings"][0]["type"] == "authz-access-asymmetry", den
+          enf = bh.evaluate_authz_pair("https://x.test/api/orders/1", ab,
+                                       bh._authz_summary(403, {}, "denied"), '{"id":1}', "")
+          assert enf["verdict"] == "authz-enforced" and enf["findings"] == []
+
+          # ---- cache pure
+          def _r119(status, body, headers=None):
+              return bh._cache_resp(status, headers or {}, body)
+          tok = "bhcacheabc123"
+          base = _r119(200, "<html>plain page</html>", {"cache-control": "public"})
+          poison = _r119(200, "<html>%s.invalid</html>" % tok, {"cache-control": "public"})
+          verify = _r119(200, "<html>%s.invalid</html>" % tok,
+                         {"cache-control": "public", "age": "12", "x-cache": "HIT"})
+          f, prep = bh.evaluate_cache_poison_probe(poison, verify, tok, base=base)
+          assert f and f["type"] == "cache-poisoning" and f["severity"] == "medium" and prep["cached"], (f, prep)
+          verify_hi = _r119(200, "x", {"location": "https://%s.invalid/" % tok, "x-cache": "HIT"})
+          f_hi, _ = bh.evaluate_cache_poison_probe(poison, verify_hi, tok, base=base)
+          assert f_hi and f_hi["severity"] == "high", f_hi
+          f_ref, _ = bh.evaluate_cache_poison_probe(poison, base, tok, base=base)
+          assert f_ref and f_ref["type"] == "cache-unkeyed-reflection" and f_ref["severity"] == "low", f_ref
+          f_none, _ = bh.evaluate_cache_poison_probe(base, base, tok, base=base)
+          assert f_none is None
+          orig = _r119(200, "<html><title>Account</title><body>private account page</body></html>",
+                       {"cache-control": "public, max-age=60"})
+          decoy = _r119(200, "<html><title>Account</title><body>private account page</body></html>",
+                        {"cache-control": "public, max-age=60"})
+          ctrl = _r119(404, "not found")
+          f_dec, drec = bh.evaluate_cache_deception("https://x.test/account", orig, decoy, ctrl)
+          assert f_dec and f_dec["type"] == "cache-deception" and f_dec["severity"] == "medium", (f_dec, drec)
+          orig_priv = _r119(200, "<html><title>Account</title><body>private account page</body></html>",
+                            {"cache-control": "private, no-store"})
+          assert bh.evaluate_cache_deception("https://x.test/account", orig_priv, decoy, ctrl)[0] is None
+          assert bh.evaluate_cache_deception("https://x.test/", orig, decoy, ctrl)[0] is None
+
+          # ---- origin pure
+          assert bh.origin_detect_cdn({"cf-ray": "x"}) == ("Cloudflare", ["cf-ray"])
+          assert bh.origin_detect_cdn({"x-amz-cf-id": "x"})[0] == "AWS CloudFront"
+          assert bh.origin_detect_cdn({"server": "cloudflare"}) == ("Cloudflare", ["server"])
+          assert bh.origin_detect_cdn({"server": "nginx"}) == (None, [])
+          assert "cf-ray" in bh.origin_edge_headers({"cf-ray": "x", "server": "cloudflare"})
+          assert bh.origin_cname_provider(["d123.cloudfront.net"]) == "AWS CloudFront"
+          assert bh.origin_cname_provider(["x.example.com"]) is None
+          spf = bh.origin_parse_spf("v=spf1 ip4:203.0.113.7 ip6:2001:db8::1 include:_spf.example.net a:mail.example.org -all")
+          assert spf["ips"] == ["2001:db8::1", "203.0.113.7"], spf
+          assert spf["hosts"] == ["_spf.example.net", "mail.example.org"], spf
+          assert not bh._origin_is_public_ip("127.0.0.1")
+          assert not bh._origin_is_public_ip("10.0.0.1")
+          assert not bh._origin_is_public_ip("::1")
+          assert bh._origin_is_public_ip("8.8.8.8")
+          assert bh._origin_is_public_ip("2606:4700:4700::1111")
+          assert bh._origin_url_for_ip("127.0.0.1", "http", 8080) == "http://127.0.0.1:8080/"
+          assert bh._origin_url_for_ip("2001:db8::1", "https") == "https://[2001:db8::1]/"
+          obody = "<html><head><title>Origin App</title></head><body><h1>origin app</h1></body></html>"
+          obase = {"status": 200, "body": obody, "hash": bh._digest_text(obody), "title": "Origin App",
+                   "cdn": "Cloudflare"}
+          cresp = bh._cache_resp(200, {"content-type": "text/html"}, obody)
+          assert bh._origin_response_check("example.test", cresp, obase) == (True, "body-hash-match", True)
+          assert bh._origin_response_check("example.test", bh._cache_resp(200, {"cf-ray": "x"}, obody), obase)[1] == "edge-provider:Cloudflare"
+          assert bh._origin_response_check("example.test", bh._cache_resp(200, {"content-type": "text/html"}, "<title>Just a moment...</title>"), obase)[1] == "challenge"
+
+          # ---- backups pure
+          mp = bh.backup_mutation_paths("/config.php")
+          cd = dict((c, l) for c, l in mp)
+          assert cd["/config.php.bak"] == "append .bak" and cd["/config.bak"] == "stem .bak"
+          assert "/config.zip" in cd and "/.config.php.swp" in cd, cd
+          assert bh.backup_mutation_paths("/") == []
+          assert bh.backup_mutation_paths("/app.js?v=1")[0][0] == "/app.js.bak"
+          cu = bh.backup_candidate_urls("https://x.test/a/b.php?x=1")
+          assert cu[0][0] == "https://x.test/a/b.php.bak"
+          assert bh.backup_validate_body("<?php\necho 'hi';\n$password = 'x';\n" + "a" * 20, "text/plain") == "code"
+          assert bh.backup_validate_body("DB_HOST=localhost\nSECRET_KEY=abcdef123456\n", "text/plain") == "env"
+          assert bh.backup_validate_body("PK\x03\x04" + "x" * 30, "application/zip") == "zip"
+          assert bh.backup_validate_body("<html><body>sorry not found</body></html>", "text/html") is None
+          assert bh.backup_validate_body("", "text/plain") is None
+          assert bh.backup_severity("env", "SECRET_KEY=abc") == "critical"
+          assert bh.backup_severity("code", "<?php echo 1;") == "medium"
+          assert bh.backup_severity("code", "<?php $password = 'x';") == "high"
+          assert bh.backup_severity("sql", "INSERT INTO x VALUES (1)") == "high"
+
+          # ---- crawl pure
+          links = bh.crawl_extract_links(
+              '<a href="/a">x</a><script src="/x.js"></script><a href="https://evil.tld/z">e</a>'
+              '<a href="/a#frag">dup</a>', "https://x.test/", "x.test")
+          assert links == ["https://x.test/a", "https://x.test/x.js"], links
+          sm = bh.crawl_parse_sitemap(
+              "<urlset><url><loc>https://x.test/a&amp;b</loc></url>"
+              "<url><loc>https://evil.tld/x</loc></url></urlset>", "https://x.test/", "x.test")
+          assert sm == ["https://x.test/a&b"], sm
+          assert not bh.crawl_is_page_url("https://x.test/app.js")
+          assert not bh.crawl_is_page_url("https://x.test/style.css?v=1")
+          assert not bh.crawl_is_page_url("https://x.test/logout")
+          assert not bh.crawl_is_page_url("https://x.test/account/delete")
+          assert bh.crawl_is_page_url("https://x.test/about")
+          assert bh.crawl_is_page_url("https://x.test/api/users?id=1")
+
+          # ---- watch opt-in + parser wiring
+          assert bh.normalize_watch_modules("crawl,cache,backups,authz", True)[1] is None
+          assert bh.normalize_watch_modules("origin", True)[1] is not None
+          assert bh.normalize_watch_modules("api-probe", True)[1] is not None
+          assert bh.normalize_watch_modules("origin,api-probe", False)[1] is None
+          default_mods, err = bh.normalize_watch_modules(None, False)
+          assert err is None and "cache" not in default_mods and "crawl" not in default_mods
+          p = bh.build_parser().parse_args(["api-probe", "-d", "x.test", "--all-endpoints", "--max-endpoints", "5"])
+          assert p.all_endpoints and p.max_endpoints == 5
+          p = bh.build_parser().parse_args(["cache", "-u", "https://x.test/account", "--no-deception", "--max-urls", "3"])
+          assert p.no_deception and p.max_urls == 3
+          p = bh.build_parser().parse_args(["authz", "-u", "https://x.test/a/1", "--auth-a", "Cookie: a=1",
+                                            "--auth-b", "Cookie: b=2", "--max-urls", "4"])
+          assert p.auth_a == ["Cookie: a=1"] and p.auth_b == ["Cookie: b=2"]
+          p = bh.build_parser().parse_args(["origin", "-d", "x.test", "--probe-aux", "--max-ips", "3"])
+          assert p.probe_aux and p.max_ips == 3
+          p = bh.build_parser().parse_args(["backups", "-u", "https://x.test/app.js", "--max-candidates", "10"])
+          assert p.max_candidates == 10
+          p = bh.build_parser().parse_args(["crawl", "-d", "x.test", "--max-pages", "2", "--max-depth", "1"])
+          assert p.max_pages == 2 and p.max_depth == 1
+
+          # ---- local HTTP E2E
+          BODY_ORIGIN = "<html><head><title>Origin App</title></head><body><h1>origin app</h1></body></html>"
+          CACHE = {}
+          HITS = []
+          HEADERS_SEEN = []
+
+          class H(BaseHTTPRequestHandler):
+              protocol_version = "HTTP/1.1"
+              def log_message(self, *a):
+                  pass
+              def _send(self, code, body, headers=None, ctype="text/html; charset=utf-8"):
+                  if isinstance(body, str):
+                      body = body.encode("utf-8")
+                  self.send_response(code)
+                  for k, v in (headers or {}).items():
+                      self.send_header(k, v)
+                  self.send_header("Content-Type", ctype)
+                  self.send_header("Content-Length", str(len(body)))
+                  self.send_header("Connection", "close")
+                  self.end_headers()
+                  if self.command != "HEAD":
+                      self.wfile.write(body)
+              def do_OPTIONS(self):
+                  self.send_response(204)
+                  self.send_header("Allow", "GET, POST, OPTIONS")
+                  self.send_header("Content-Length", "0")
+                  self.end_headers()
+              def do_GET(self):
+                  HITS.append(self.path)
+                  HEADERS_SEEN.append(dict((k.lower(), v) for k, v in self.headers.items()))
+                  u = urllib.parse.urlparse(self.path)
+                  path = u.path
+                  q = urllib.parse.parse_qs(u.query, keep_blank_values=True)
+                  # api-probe
+                  if path == "/api/public-users":
+                      self._send(200, json.dumps({"users": [{"id": 1, "email": "x@example.test"}]}),
+                                 ctype="application/json")
+                      return
+                  if path == "/api/private":
+                      if "authorization" in {k.lower() for k in self.headers.keys()}:
+                          self._send(200, json.dumps({"ok": True}), ctype="application/json")
+                      else:
+                          self._send(401, json.dumps({"error": "auth required"}), ctype="application/json")
+                      return
+                  if path.startswith("/api/orders/"):
+                      if self.headers.get("Cookie") == "sid=alpha":
+                          self._send(200, json.dumps({"id": 1001, "owner": "alpha", "email": "a@example.test"}),
+                                     ctype="application/json")
+                      elif self.headers.get("Cookie") == "sid=beta":
+                          self._send(200, json.dumps({"id": 1001, "owner": "alpha", "email": "a@example.test"}),
+                                     ctype="application/json")
+                      else:
+                          self._send(401, json.dumps({"error": "no session"}), ctype="application/json")
+                      return
+                  if path == "/api/profile":
+                      if self.headers.get("Cookie") == "sid=alpha":
+                          self._send(200, json.dumps({"user": "alpha",
+                                                      "bio": "alpha profile with a long unique biography here",
+                                                      "orders": [1, 2, 3]}),
+                                     ctype="application/json")
+                      else:
+                          self._send(200, json.dumps({"user": "beta",
+                                                      "preferences": {"theme": "light",
+                                                                      "notifications": False}}),
+                                     ctype="application/json")
+                      return
+                  if path == "/api/admin":
+                      if self.headers.get("Cookie") == "sid=beta":
+                          self._send(200, json.dumps({"admin": True}), ctype="application/json")
+                      else:
+                          self._send(403, json.dumps({"error": "forbidden"}), ctype="application/json")
+                      return
+                  # cache
+                  if path == "/account":
+                      key = path + "?" + (q.get("bhcb", [""])[0] or "")
+                      xfh = self.headers.get("X-Forwarded-Host")
+                      if xfh:
+                          body = "<html><title>Account</title><body>account page %s</body></html>" % xfh
+                          CACHE[key] = body
+                          self._send(200, body, {"Cache-Control": "public, max-age=60", "X-Cache": "MISS"})
+                          return
+                      if key in CACHE:
+                          self._send(200, CACHE[key],
+                                     {"Cache-Control": "public, max-age=60", "Age": "25", "X-Cache": "HIT"})
+                          return
+                      self._send(200, "<html><title>Account</title><body>account page for user</body></html>",
+                                 {"Cache-Control": "public, max-age=60"})
+                      return
+                  if path.startswith("/account/") and path.endswith(".css"):
+                      self._send(200, "<html><title>Account</title><body>account page for user</body></html>",
+                                 {"Cache-Control": "public, max-age=60"})
+                      return
+                  if path.startswith("/account;") and path.endswith(".js"):
+                      self._send(200, "<html><title>Account</title><body>account page for user</body></html>",
+                                 {"Cache-Control": "public, max-age=60"})
+                      return
+                  # backups
+                  if path == "/app.js":
+                      self._send(200, 'console.log("hello world app");\n' * 4, ctype="application/javascript")
+                      return
+                  if path == "/app.js.bak":
+                      self._send(200, "<?php\n$db_password = 'supersecretpassword123456';\n"
+                                      "$api_key = 'abc123def456ghi789abc123def456';\n",
+                                 ctype="text/plain")
+                      return
+                  # crawl / origin vhost
+                  if path == "/":
+                      if self.headers.get("Host") == "example.test":
+                          self._send(200, BODY_ORIGIN)
+                          return
+                      self._send(200, '<html><head><title>Home</title></head><body>'
+                                      '<a href="/about">About</a><a href="/logout">Logout</a>'
+                                      '<script src="/app.js"></script>'
+                                      '<a href="https://evil.tld/x">Ext</a></body></html>')
+                      return
+                  if path == "/robots.txt":
+                      port = self.server.server_address[1]
+                      self._send(200, "User-agent: *\nDisallow: /secret\nSitemap: http://127.0.0.1:%d/sitemap.xml\n" % port,
+                                 ctype="text/plain")
+                      return
+                  if path == "/sitemap.xml":
+                      port = self.server.server_address[1]
+                      self._send(200, "<urlset><url><loc>http://127.0.0.1:%d/about</loc></url>"
+                                      "<url><loc>http://127.0.0.1:%d/deep</loc></url></urlset>"
+                                 % (port, port), ctype="application/xml")
+                      return
+                  if path == "/about":
+                      self._send(200, '<html><head><title>About</title></head><body>'
+                                      '<a href="/team">Team</a></body></html>')
+                      return
+                  if path == "/team":
+                      self._send(200, "<html><head><title>Team</title></head><body>team</body></html>")
+                      return
+                  if path == "/logout":
+                      self._send(200, "<html>should never be fetched as a page</html>")
+                      return
+                  if path == "/origin":
+                      self._send(200, BODY_ORIGIN)
+                      return
+                  if path == "/x":
+                      self._send(200, json.dumps({"ok": True}), ctype="application/json")
+                      return
+                  self._send(200, "soft-404 page not found", {"Cache-Control": "public"})
+                  return
+
+          srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+          thr = threading.Thread(target=srv.serve_forever, daemon=True)
+          thr.start()
+          port = srv.server_address[1]
+          base_url = "http://127.0.0.1:%d" % port
+          env = dict(os.environ, PYTHONIOENCODING="utf-8", NO_COLOR="1")
+          try:
+              with tempfile.TemporaryDirectory() as td:
+                  # no_custom check
+                  bh.set_custom_headers(["X-Secret: leak"], None, None)
+                  bh.set_scope("127.0.0.1", None)
+                  try:
+                      st, _, _ = bh.http(base_url + "/x", timeout=5)
+                      assert st == 200 and HEADERS_SEEN[-1].get("x-secret") == "leak", HEADERS_SEEN[-1]
+                      st, _, _ = bh.http(base_url + "/x", timeout=5, no_custom=True)
+                      assert st == 200 and "x-secret" not in HEADERS_SEEN[-1], HEADERS_SEEN[-1]
+                  finally:
+                      bh.set_scope(None, None)
+                      bh.set_custom_headers([], None, None)
+
+                  # api-probe CLI E2E
+                  api_out = os.path.join(td, "apiout")
+                  os.makedirs(api_out)
+                  with open(os.path.join(api_out, "api.json"), "w", encoding="utf-8") as f:
+                      json.dump([{
+                          "is_spec": True, "url": base_url + "/openapi.json", "base_url": base_url,
+                          "title": "Test API", "endpoints": [
+                              {"method": "GET", "path": "/api/public-users", "sensitive": True,
+                               "auth": True, "operation_id": "listPublicUsers", "parameters": []},
+                              {"method": "GET", "path": "/api/private", "sensitive": True,
+                               "auth": True, "operation_id": "getPrivate", "parameters": []},
+                              {"method": "GET", "path": "/api/orders/{order_id}", "sensitive": True,
+                               "auth": True, "operation_id": "getOrder",
+                               "parameters": [{"in": "query", "name": "limit", "required": True}]},
+                              {"method": "POST", "path": "/api/admin/delete", "sensitive": True,
+                               "auth": True, "operation_id": "deleteAdmin", "parameters": []},
+                              {"method": "GET", "path": "/api/public-health", "sensitive": False,
+                               "auth": False, "operation_id": "health", "parameters": []},
+                          ]}], f)
+                  pr = subprocess.run(
+                      [sys.executable, "bh.py", "api-probe", "-d", "127.0.0.1", "-o", api_out,
+                       "-H", "Authorization: Bearer TOK", "--quiet", "--timeout", "5"],
+                      capture_output=True, text=True, encoding="utf-8", errors="replace",
+                      env=env, cwd=".", timeout=120)
+                  assert pr.returncode == 0, pr.stdout + pr.stderr
+                  d = json.load(open(os.path.join(api_out, "api_probe.json"), encoding="utf-8"))
+                  assert len(d) == 4, d
+                  by_path = {x["path"]: x for x in d}
+                  assert by_path["/api/public-users"]["verdict"] == "unauth-accessible", by_path
+                  assert by_path["/api/public-users"]["findings"][0]["severity"] == "high"
+                  assert by_path["/api/private"]["verdict"] == "auth-required-ok", by_path["/api/private"]
+                  assert by_path["/api/private"]["unauth"]["status"] == 401
+                  assert by_path["/api/private"]["auth"]["status"] == 200
+                  assert by_path["/api/orders/{order_id}"]["unauth"]["status"] == 401
+                  assert by_path["/api/orders/{order_id}"]["verdict"] == "auth-required", by_path["/api/orders/{order_id}"]
+                  assert by_path["/api/orders/{order_id}"]["url"].endswith("/api/orders/1?limit=1"), by_path["/api/orders/{order_id}"]
+                  assert by_path["/api/admin/delete"]["probed_method"] == "OPTIONS"
+                  assert by_path["/api/admin/delete"]["verdict"] == "write-skipped"
+                  assert "/api/public-health" not in by_path
+                  rep = open(os.path.join(api_out, "report.md"), encoding="utf-8").read()
+                  assert "## API Live Probe" in rep and "api-unauth-accessible" in rep
+
+                  # cache CLI E2E
+                  cache_out = os.path.join(td, "cacheout")
+                  pr = subprocess.run(
+                      [sys.executable, "bh.py", "cache", "-u", base_url + "/account", "-o", cache_out,
+                       "--quiet", "--timeout", "5"],
+                      capture_output=True, text=True, encoding="utf-8", errors="replace",
+                      env=env, cwd=".", timeout=180)
+                  assert pr.returncode == 0, pr.stdout + pr.stderr
+                  d = json.load(open(os.path.join(cache_out, "cache.json"), encoding="utf-8"))
+                  assert len(d) == 1, d
+                  types = [f["type"] for f in d[0]["findings"]]
+                  assert "cache-poisoning" in types and "cache-deception" in types, types
+                  assert any(f["severity"] == "medium" for f in d[0]["findings"] if f["type"] == "cache-poisoning")
+                  rep = open(os.path.join(cache_out, "report.md"), encoding="utf-8").read()
+                  assert "## Cache Poisoning / Deception Probe" in rep and "cache-poisoning" in rep
+
+                  # authz CLI E2E
+                  az_out = os.path.join(td, "azout")
+                  pr = subprocess.run(
+                      [sys.executable, "bh.py", "authz", "-u", base_url + "/api/orders/1001",
+                       "--auth-a", "Cookie: sid=alpha", "--auth-b", "Cookie: sid=beta",
+                       "-o", az_out, "--quiet", "--timeout", "5"],
+                      capture_output=True, text=True, encoding="utf-8", errors="replace",
+                      env=env, cwd=".", timeout=120)
+                  assert pr.returncode == 0, pr.stdout + pr.stderr
+                  d = json.load(open(os.path.join(az_out, "authz.json"), encoding="utf-8"))
+                  assert len(d) == 1 and d[0]["verdict"] == "bola-candidate", d
+                  assert d[0]["findings"][0]["type"] == "authz-bola-candidate"
+                  assert "sid=alpha" not in json.dumps(d) and "sid=beta" not in json.dumps(d)
+                  rep = open(os.path.join(az_out, "report.md"), encoding="utf-8").read()
+                  assert "## Authorization Differential (Two-Session)" in rep
+
+                  # authz urls-file + multi-URL CLI E2E
+                  uf = os.path.join(td, "urls.txt")
+                  with open(uf, "w", encoding="utf-8") as f:
+                      f.write(base_url + "/api/profile\n" + base_url + "/api/admin\n")
+                  az2_out = os.path.join(td, "azout2")
+                  pr = subprocess.run(
+                      [sys.executable, "bh.py", "authz", "-d", "127.0.0.1", "--urls-file", uf,
+                       "--auth-a", "Cookie: sid=alpha", "--auth-b", "Cookie: sid=beta",
+                       "-o", az2_out, "--quiet", "--timeout", "5"],
+                      capture_output=True, text=True, encoding="utf-8", errors="replace",
+                      env=env, cwd=".", timeout=120)
+                  assert pr.returncode == 0, pr.stdout + pr.stderr
+                  d = json.load(open(os.path.join(az2_out, "authz.json"), encoding="utf-8"))
+                  verdicts = {x["url"].rsplit("/", 1)[-1]: x["verdict"] for x in d}
+                  assert verdicts.get("profile") == "session-differential", verdicts
+                  assert verdicts.get("admin") == "asymmetry-b-allowed", verdicts
+
+                  # backups CLI E2E
+                  bk_out = os.path.join(td, "bkout")
+                  pr = subprocess.run(
+                      [sys.executable, "bh.py", "backups", "-u", base_url + "/app.js",
+                       "-o", bk_out, "--quiet", "--timeout", "5"],
+                      capture_output=True, text=True, encoding="utf-8", errors="replace",
+                      env=env, cwd=".", timeout=120)
+                  assert pr.returncode == 0, pr.stdout + pr.stderr
+                  d = json.load(open(os.path.join(bk_out, "backups.json"), encoding="utf-8"))
+                  assert len(d) == 1 and len(d[0]["hits"]) == 1, d
+                  hit = d[0]["hits"][0]
+                  assert hit["url"].endswith("/app.js.bak") and hit["kind"] == "code" and hit["severity"] == "high", hit
+                  assert "supersecretpassword" not in json.dumps(d), d
+                  rep = open(os.path.join(bk_out, "report.md"), encoding="utf-8").read()
+                  assert "## Backup Mutation Scan" in rep and "app.js.bak" in rep
+
+                  # crawl CLI E2E
+                  cr_out = os.path.join(td, "crout")
+                  pr = subprocess.run(
+                      [sys.executable, "bh.py", "crawl", "-u", base_url + "/",
+                       "--max-pages", "5", "--max-depth", "1", "-o", cr_out,
+                       "--quiet", "--timeout", "5"],
+                      capture_output=True, text=True, encoding="utf-8", errors="replace",
+                      env=env, cwd=".", timeout=120)
+                  assert pr.returncode == 0, pr.stdout + pr.stderr
+                  cj = json.load(open(os.path.join(cr_out, "crawl.json"), encoding="utf-8"))
+                  assert cj["stats"]["robots"] == 1 and cj["stats"]["sitemaps"] >= 1, cj["stats"]
+                  pages = [p["url"] for p in cj["pages"]]
+                  assert base_url + "/" in pages and base_url + "/about" in pages, pages
+                  assert base_url + "/team" not in pages, pages
+                  assert base_url + "/logout" not in pages, pages
+                  assert any(u.endswith("/app.js") for u in cj["urls"]), cj["urls"]
+                  assert any(u.endswith("/deep") for u in cj["urls"]), cj["urls"]
+                  assert not any("evil.tld" in u for u in cj["urls"]), cj["urls"]
+                  uj = json.load(open(os.path.join(cr_out, "urls.json"), encoding="utf-8"))
+                  assert base_url + "/about" in uj["urls"]
+                  assert uj["js_files"] and any(u.endswith("/app.js") for u in uj["js_files"])
+                  rep = open(os.path.join(cr_out, "report.md"), encoding="utf-8").read()
+                  assert "## Same-Origin Crawl" in rep
+
+                  # origin E2E via local server + mocked baseline
+                  bn = {"url": base_url + "/origin", "status": 200, "len": len(BODY_ORIGIN),
+                        "hash": bh._digest_text(BODY_ORIGIN), "title": "Origin App",
+                        "body": BODY_ORIGIN, "cdn": "Cloudflare", "cdn_headers": ["cf-ray"],
+                        "edge_headers": ["cf-ray"]}
+                  res = bh.probe_origin_candidates(
+                      "example.test", [{"ip": "127.0.0.1", "port": port, "sources": ["apex"]}],
+                      baseline=bn, timeout=5)
+                  assert len(res["candidates"]) == 1 and res["candidates"][0]["direct"] is True, res
+                  assert res["findings"] and res["findings"][0]["type"] == "origin-direct-access"
+                  assert res["findings"][0]["severity"] == "medium"
+                  # no CDN baseline -> no direct-origin finding
+                  bn2 = dict(bn, cdn=None, cdn_headers=[], edge_headers=[])
+                  res2 = bh.probe_origin_candidates(
+                      "example.test", [{"ip": "127.0.0.1", "port": port, "sources": ["apex"]}],
+                      baseline=bn2, timeout=5)
+                  assert res2["candidates"][0]["direct"] is False and res2["findings"] == [], res2
+
+                  # cmd_origin integration with mocked DoH/baseline
+                  og_out = os.path.join(td, "ogout")
+                  orig_collect = bh._origin_collect_dns
+                  orig_base = bh._origin_baseline_fetch
+                  try:
+                      bh._origin_collect_dns = lambda domain, timeout=10: ({
+                          "records": {"A": ["203.0.113.9"], "AAAA": [], "CNAME": ["x.cloudfront.net"],
+                                      "MX": ["10 mail.example.test"], "TXT": ["v=spf1 ip4:198.51.100.2 -all"], "NS": []},
+                          "cnames": ["x.cloudfront.net"], "cdn_hint": "AWS CloudFront",
+                          "spf": ["v=spf1 ip4:198.51.100.2 -all"],
+                          "mx_hosts": ["mail.example.test"], "notes": [], "failed": [],
+                      }, [{"ip": "203.0.113.9", "sources": ["apex"], "aux": False},
+                          {"ip": "198.51.100.2", "sources": ["spf"], "aux": True}])
+                      bh._origin_baseline_fetch = lambda domain, baseline_url=None, timeout=12, delay=0.0: dict(bn)
+                      import argparse
+                      ns = argparse.Namespace(domain="example.test", url=None, out=og_out,
+                                              timeout=5, delay=0.0, threads=1, color="never",
+                                              json=False, quiet=True, max_ips=5, no_probe=True,
+                                              probe_aux=False, header=None, cookie=None,
+                                              user_agent=None)
+                      oldq = bh.QUIET
+                      bh.QUIET = True
+                      try:
+                          bh.cmd_origin(ns)
+                      finally:
+                          bh.QUIET = oldq
+                  finally:
+                      bh._origin_collect_dns = orig_collect
+                      bh._origin_baseline_fetch = orig_base
+                  oj = json.load(open(os.path.join(og_out, "origin.json"), encoding="utf-8"))
+                  assert oj[0]["domain"] == "example.test" and oj[0]["dns"]["cdn_hint"] == "AWS CloudFront", oj
+                  assert oj[0]["baseline"]["cdn"] == "Cloudflare"
+                  assert len(oj[0]["aux_candidates"]) == 1 and oj[0]["aux_candidates"][0]["aux"] is True
+                  rep = open(os.path.join(og_out, "report.md"), encoding="utf-8").read()
+                  assert "## CDN / Origin Discovery" in rep
+
+                  # integration: load_previous + collect_outdir_findings parse new files
+                  lp = bh.load_previous(bk_out)
+                  assert lp.get("backups") and isinstance(lp["backups"], list), lp.keys()
+                  recs, mods = bh.collect_outdir_findings(bk_out)
+                  assert "backups" in mods and any(r["module"] == "backups" and r["type"] == "backup-file"
+                                                   for r in recs), recs
+                  recs, mods = bh.collect_outdir_findings(api_out)
+                  assert "api-probe" in mods and any(r["type"] == "api-unauth-accessible" for r in recs)
+                  recs, mods = bh.collect_outdir_findings(cache_out)
+                  assert "cache" in mods and any(r["type"] == "cache-poisoning" for r in recs)
+                  recs, mods = bh.collect_outdir_findings(az_out)
+                  assert "authz" in mods and any(r["type"] == "authz-bola-candidate" for r in recs)
+                  recs, mods = bh.collect_outdir_findings(cr_out)
+                  assert "crawl" in mods
+                  for _t in ("api-unauth-accessible", "cache-poisoning", "cache-deception",
+                             "authz-bola-candidate", "origin-direct-access", "backup-file"):
+                      assert bh.finding_hint(_t) != bh.EXPORT_FALLBACK_HINT, _t
+                  # diff between two runs picks up new module findings
+                  empty_dir = os.path.join(td, "empty")
+                  os.makedirs(empty_dir)
+                  bk_recs, bk_mods = bh.collect_outdir_findings(bk_out)
+                  dd = bh.compute_diff([], bk_recs, set(), bk_mods)
+                  assert dd["summary"]["new"] >= 1, dd
+                  # report sections present in combined run
+                  comb = os.path.join(td, "combined")
+                  os.makedirs(comb)
+                  import shutil
+                  for src in (api_out, cache_out, az_out, bk_out, og_out, cr_out):
+                      for fn in os.listdir(src):
+                          if fn.endswith(".json"):
+                              shutil.copyfile(os.path.join(src, fn), os.path.join(comb, fn))
+                  cdata = bh.load_previous(comb)
+                  assert cdata.get("api_probe") and cdata.get("cache") and cdata.get("authz")
+                  assert cdata.get("origin") and cdata.get("backups") and cdata.get("crawl")
+                  crec, cmods = bh.collect_outdir_findings(comb)
+                  assert {"api-probe", "cache", "authz", "origin", "backups", "crawl"} <= cmods, cmods
+                  # watch dispatch map has new modules
+                  src_watch = __import__("inspect").getsource(bh.cmd_watch)
+                  for _m in ("api-probe", "cache", "authz", "origin", "backups", "crawl"):
+                      assert '"%s": cmd_' % _m in src_watch, _m
+                  src_all = __import__("inspect").getsource(bh.cmd_all)
+                  assert "cmd_crawl(ns)" in src_all and "cmd_api_probe(ns)" in src_all
+                  assert "cmd_cache(ns)" in src_all and "cmd_backups(ns)" in src_all and "cmd_origin(ns)" in src_all
+          finally:
+              srv.shutdown()
+              srv.server_close()
+
+          # v1.19: api-probe/cache/authz/origin/backups/crawl E2E done
           print("offline logic tests passed")
           PY
