@@ -103,7 +103,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
-VERSION = "1.18.1"
+VERSION = "1.18.2"
 MAXBODY = 3 * 1024 * 1024
 
 # Runtime output mode (set from CLI before any command runs).
@@ -3000,11 +3000,17 @@ def _probe_fetch_info(url, timeout=12, delay=0.0):
             "body": body}
 
 
-def evaluate_param_probe(ctrl1, ctrl2, resp, marker):
+def evaluate_param_probe(ctrl1, ctrl2, resp, marker, echo=False, echo_delta=0):
     """Compare one candidate-param response against two random-param controls.
 
     Each dict needs status/len/hash (+ body for marker reflection). Returns
     (accepted: bool, signals: list[str], reflected: bool).
+
+    echo=True means the controls already show that arbitrary query input is
+    echoed into the response body (so every candidate's body differs from the
+    controls). In that mode the hash-only signal is suppressed and the length
+    delta is adjusted by echo_delta (candidate name length minus control name
+    length), leaving only signals that cannot be explained by query echo.
     """
     signals = []
     statuses = {ctrl1["status"], ctrl2["status"]}
@@ -3014,13 +3020,15 @@ def evaluate_param_probe(ctrl1, ctrl2, resp, marker):
     c_spread = abs(ctrl1["len"] - ctrl2["len"])
     threshold = max(40, c_spread * 2 + 10, int(c_med * 0.08))
     delta = resp["len"] - c_med
+    if echo:
+        delta -= echo_delta
     len_changed = abs(delta) > threshold
     if len_changed:
         signals.append("len %+d" % delta)
     ctrl_stable = (ctrl1["status"] == ctrl2["status"]
                    and ctrl1["len"] == ctrl2["len"]
                    and ctrl1["hash"] == ctrl2["hash"])
-    if ctrl_stable and resp["hash"] != ctrl1["hash"] and not len_changed:
+    if not echo and ctrl_stable and resp["hash"] != ctrl1["hash"] and not len_changed:
         signals.append("body differs from control")
     ctrl_reflects = marker in (ctrl1.get("body") or "") or marker in (ctrl2.get("body") or "")
     reflected = (marker in (resp.get("body") or "")) and not ctrl_reflects
@@ -3038,7 +3046,8 @@ def discover_params(url, words, timeout=12, delay=0.0, threads=10, probe=False,
     probe set. Never raises.
     """
     marker = "%s%06x" % (XSS_MARK, random.getrandbits(24))
-    ctl_url = with_param(url, "bhctl%06x" % random.getrandbits(24), marker)
+    ctl_name = "bhctl%06x" % random.getrandbits(24)
+    ctl_url = with_param(url, ctl_name, marker)
     existing = {k for k, _v in query_params(url)}
     cands = [w for w in words if w not in existing]
 
@@ -3046,6 +3055,8 @@ def discover_params(url, words, timeout=12, delay=0.0, threads=10, probe=False,
     base2 = _probe_fetch_info(url, timeout, delay)
     ctl1 = _probe_fetch_info(ctl_url, timeout, delay)
     ctl2 = _probe_fetch_info(ctl_url, timeout, delay)
+    ctl_blob = (ctl1.get("body") or "") + (ctl2.get("body") or "")
+    echo_target = bool(ctl_name in ctl_blob or marker in ctl_blob)
 
     def one(name):
         return name, _probe_fetch_info(with_param(url, name, marker), timeout, delay)
@@ -3077,7 +3088,9 @@ def discover_params(url, words, timeout=12, delay=0.0, threads=10, probe=False,
         findings.append(f)
 
     for name, r in responses:
-        ok, signals, reflected = evaluate_param_probe(ctl1, ctl2, r, marker)
+        ok, signals, reflected = evaluate_param_probe(
+            ctl1, ctl2, r, marker, echo=echo_target,
+            echo_delta=(len(name) - len(ctl_name)) if echo_target else 0)
         if not ok:
             continue
         ev = ", ".join(signals)
@@ -3111,7 +3124,7 @@ def discover_params(url, words, timeout=12, delay=0.0, threads=10, probe=False,
                             f.get("evidence", ""), f.get("payload"))
 
     return {
-        "url": url, "tried": len(cands),
+        "url": url, "tried": len(cands), "echo_target": echo_target,
         "baseline": {"status": base1["status"], "len": base1["len"],
                      "stable": base1["hash"] == base2["hash"]},
         "control": {"status": ctl1["status"], "len": ctl1["len"],
@@ -7818,6 +7831,8 @@ def cmd_params(args):
             log("  [-] %s error: %s" % (u, e))
             continue
         results.append(r)
+        if r.get("echo_target"):
+            log("  [!] %s echoes query input — hash/len echo signals suppressed; review manually" % u)
         for x in r["accepted"]:
             log("  [+] PARAM %-24s %s | %s" % (x["param"], u, x["evidence"]))
             emit({"event": "param", "module": "params", "url": u,

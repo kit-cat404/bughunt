@@ -2042,7 +2042,7 @@ jobs:
           import threading as _th14, urllib.parse as _up14, contextlib as _ctx14, io as _io14, shutil as _sh14
           from http.server import BaseHTTPRequestHandler as _H14B, ThreadingHTTPServer as _S14S
 
-          assert bh.VERSION == "1.18.1"
+          assert bh.VERSION == "1.18.2"
           assert "exposure.json" in bh.RUN_MODULE_FILES and "wellknown.json" in bh.RUN_MODULE_FILES
           assert len(bh.RUN_MODULE_FILES) == 19
           assert len(bh.WATCH_MODULES) == 17
@@ -2258,7 +2258,7 @@ jobs:
           import base64 as _b64_15, threading as _th15
           from http.server import BaseHTTPRequestHandler as _H15, ThreadingHTTPServer as _S15
 
-          assert bh.VERSION == "1.18.1"
+          assert bh.VERSION == "1.18.2"
           assert "dns.json" in bh.RUN_MODULE_FILES and "oidc.json" in bh.RUN_MODULE_FILES
           assert len(bh.RUN_MODULE_FILES) == 19 and len(bh.WATCH_MODULES) == 17
           assert "dns" in bh.WATCH_URL_MODULES and "oidc" in bh.WATCH_URL_MODULES
@@ -2578,7 +2578,7 @@ jobs:
           import time as _time16
           from email.utils import formatdate as _fd16
 
-          assert bh.VERSION == "1.18.1"
+          assert bh.VERSION == "1.18.2"
           assert "triage.json" not in bh.RUN_MODULE_FILES
           assert len(bh.RUN_MODULE_FILES) == 19 and len(bh.WATCH_MODULES) == 17
           assert len(bh.FINDING_HINTS) == 134
@@ -2789,7 +2789,7 @@ jobs:
                   assert _ptr16.returncode == 0, _ptr16.stdout + _ptr16.stderr
                   _tj16 = _json.load(open(_os.path.join(_rd16, "triage.json"),
                                           encoding="utf-8"))
-                  assert _tj16["version"] == "1.18.1", _tj16["version"]
+                  assert _tj16["version"] == "1.18.2", _tj16["version"]
                   assert _tj16["summary"]["total"] == 4, _tj16["summary"]
                   _bp16 = _tj16["summary"]["by_priority"]
                   assert (_bp16["P1"], _bp16["P2"], _bp16["P3"]) == (2, 1, 1), _bp16
@@ -2926,7 +2926,7 @@ jobs:
           import threading as _th17, urllib.parse as _up17
           from http.server import BaseHTTPRequestHandler as _H17, ThreadingHTTPServer as _S17
 
-          assert bh.VERSION == "1.18.1"
+          assert bh.VERSION == "1.18.2"
           assert len(bh.RUN_MODULE_FILES) == 19 and len(bh.WATCH_MODULES) == 17
           assert len(bh.FINDING_HINTS) == 134
           assert "cache-control" in bh.HEADERS_STORED and "age" in bh.HEADERS_STORED
@@ -3192,7 +3192,7 @@ jobs:
               _srv17.server_close()
 
           # ------------------------------------------------------ v1.18.0
-          assert bh.VERSION == "1.18.1"
+          assert bh.VERSION == "1.18.2"
           assert len(bh.FINDING_HINTS) == 134
           assert len(bh.RUN_MODULE_FILES) == 19
           assert len(bh.WATCH_MODULES) == 17
@@ -3363,7 +3363,7 @@ jobs:
               assert all(r["level"] in ("error", "warning", "note") for r in _sres18)
 
           # ------------------------------------------------------ v1.18.1
-          assert bh.VERSION == "1.18.1"
+          assert bh.VERSION == "1.18.2"
           assert bh.parse_export_formats("checklist") == (["md"], [])
           assert bh.parse_export_formats("html, CHECKLIST") == (["html", "md"], [])
           assert bh.parse_export_formats("bogus,checklist") == (["md"], ["bogus"])
@@ -3387,6 +3387,65 @@ jobs:
                              capture_output=True, text=True, timeout=60,
                              env=dict(_os.environ, NO_COLOR="1", PYTHONIOENCODING="utf-8"))
           assert _help181.returncode == 0 and "checklist=md" in _help181.stdout
+
+          # ------------------------------------------------------ v1.18.2
+          assert bh.VERSION == "1.18.2"
+          def _echo182(qs):
+              _b = "<html><body>reflected query: %s</body></html>" % qs
+              return {"status": 200, "len": len(_b),
+                      "hash": _hashlib.sha1(_b.encode("utf-8")).hexdigest()[:12],
+                      "body": _b}
+          _mk182 = "bhxss123456"
+          _ctl182 = _echo182("bhctl1=" + _mk182)
+          _cand182 = _echo182("id=" + _mk182)
+          _leg182 = bh.evaluate_param_probe(_ctl182, _ctl182, _cand182, _mk182)
+          assert _leg182[0] is True and "body differs from control" in _leg182[1], _leg182
+          _ech182 = bh.evaluate_param_probe(_ctl182, _ctl182, _cand182, _mk182,
+                                            echo=True, echo_delta=len("id") - len("bhctl1"))
+          assert _ech182 == (False, [], False), _ech182
+          _long182 = _echo182("id=" + _mk182 + "X" * 600)
+          _ok182, _sig182, _ref182 = bh.evaluate_param_probe(
+              _ctl182, _ctl182, _long182, _mk182, echo=True,
+              echo_delta=len("id") - len("bhctl1"))
+          assert _ok182 and _sig182 == ["len +600"], _sig182
+          class _PMH182(_SMH):
+              protocol_version = "HTTP/1.1"
+              def log_message(self, *a):
+                  pass
+              def do_GET(self):
+                  _qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+                  if self.path.startswith("/echo"):
+                      _body = ("<html><body>echo: %s</body></html>" % _qs).encode("utf-8")
+                  else:
+                      _body = b"<html><body>plain page</body></html>"
+                      if "debug=" in _qs:
+                          _body += b" " + b"Z" * 600
+                  self.send_response(200)
+                  self.send_header("Content-Type", "text/html; charset=utf-8")
+                  self.send_header("Content-Length", str(len(_body)))
+                  self.send_header("Connection", "close")
+                  self.end_headers()
+                  self.wfile.write(_body)
+          _srv182 = _SMS(("127.0.0.1", 0), _PMH182)
+          _thr182 = _threading.Thread(target=_srv182.serve_forever, daemon=True)
+          _thr182.start()
+          try:
+              _p182 = _srv182.server_address[1]
+              _re182 = bh.discover_params("http://127.0.0.1:%d/echo" % _p182,
+                                          ["id", "page", "debug", "longparametername"],
+                                          timeout=5, threads=2)
+              assert _re182["echo_target"] is True, _re182
+              assert _re182["accepted"] == [] and _re182["findings"] == [], _re182
+              _rn182 = bh.discover_params("http://127.0.0.1:%d/plain" % _p182,
+                                          ["id", "page", "debug", "debug_long"],
+                                          timeout=5, threads=2)
+              assert _rn182["echo_target"] is False, _rn182
+              assert [a["param"] for a in _rn182["accepted"]] == ["debug"], _rn182["accepted"]
+              assert any(f["type"] == "param-found" and f["param"] == "debug"
+                         for f in _rn182["findings"]), _rn182["findings"]
+          finally:
+              _srv182.shutdown()
+              _srv182.server_close()
 
           print("offline logic tests passed")
           PY

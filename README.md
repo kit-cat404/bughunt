@@ -1081,6 +1081,11 @@ python bh.py params -d target.com --max-urls 3 -w params.txt --max-words 120
   - the injected marker is reflected when neither control reflects it.
   Unstable/dynamic pages (random tokens, changing ads) don't trip the hash-only signal, and small
   length noise under the threshold is ignored.
+- **Query-echo guard** — if the random control name or marker shows up in the control response
+  body, the page echoes arbitrary query input, so every candidate body would differ from the
+  control. In that case the hash-only signal is disabled, length deltas are adjusted by the
+  candidate-vs-control name length, and `echo_target: true` is recorded in `params.json` (a
+  notice is logged); status changes and unique marker reflection still surface real params.
 - **Follow-up checks** — every accepted param gets a raw-XSS check (`"><bhxss…>`):
   `xss-reflected-raw` (high) when `<bhxss…>` survives unescaped, otherwise `reflection-encoded`
   (low) when the marker was reflected. With `--probe`, up to `--max-fuzz` accepted params per URL
@@ -1089,9 +1094,9 @@ python bh.py params -d target.com --max-urls 3 -w params.txt --max-words 120
 - **Targets** — `-u URL` checks one URL. `-d domain` takes up to `--max-urls` (default 3) targets
   from cached `urls.json` (`param_urls`, `kw_urls`, `urls`, static assets skipped), falling back
   to live HTML discovery. `--threads` is capped at 10 for this command and `--delay` is honored.
-- **Output** — `params.json` holds one record per URL: `url`, `tried`, `baseline`/`control`
-  (`status`, `len`, `stable`), `accepted` (`param`, `status`, `len`, `signals`, `evidence`) and
-  `findings`. Re-runs on the same URL merge by URL, keeping earlier findings when `--probe` is
+- **Output** — `params.json` holds one record per URL: `url`, `tried`, `echo_target`,
+  `baseline`/`control` (`status`, `len`, `stable`), `accepted` (`param`, `status`, `len`,
+  `signals`, `evidence`) and `findings`. Re-runs on the same URL merge by URL, keeping earlier findings when `--probe` is
   omitted later. `report.md` gets a Hidden Parameter Discovery section; NDJSON emits
   `event: "param"` for accepted params and `event: "finding"` for the follow-up findings.
 - `params` is **not** chained into `all --active` (it is request-heavy: 4 baseline/control
@@ -1366,7 +1371,7 @@ box at the end of every command.
 
 ```
   ────────────────────────────────────────────────────────────────
-  ◆ bh.py v1.18.1  · Bug Hunter Lite  · zero-dep recon
+  ◆ bh.py v1.18.2  · Bug Hunter Lite  · zero-dep recon
   ────────────────────────────────────────────────────────────────
 
   ╭────────────────────────────────────────────────────────────────╮
@@ -1660,10 +1665,13 @@ severity-sorted tables and NDJSON events.
 **Hidden params** (`params`) — sends two baseline and two random-control GET requests to a URL,
 then one GET per candidate param name carrying a unique `bhxss<hex>` marker. A candidate is
 accepted on status change, length delta beyond `max(40, 2×spread+10, 8%×median)`, body-hash
-change against a stable control, or unique marker reflection. Accepted params get a raw-XSS
-follow-up; `--probe` also runs the SQL-error, open-redirect and path-traversal probes on the
-first `--max-fuzz` accepted names. Dynamic pages whose control responses differ are protected
-from hash-only false positives. GET only, read-only.
+change against a stable control, or unique marker reflection. When the controls echo arbitrary
+query input (control name/marker appears in the control body), the hash-only signal is
+suppressed and length deltas are adjusted by the candidate-vs-control name length, so URL echo
+does not flag every candidate (`echo_target: true` in `params.json`). Accepted params get a
+raw-XSS follow-up; `--probe` also runs the SQL-error, open-redirect and path-traversal probes on
+the first `--max-fuzz` accepted names. Dynamic pages whose control responses differ are
+protected from hash-only false positives. GET only, read-only.
 
 **History** (`history`) — walks the given run directories, reads their module JSON files via
 the same normalization used by `diff`, and tracks each module's latest known state. For each
@@ -1833,6 +1841,7 @@ in `export`, and score in `triage` like any native finding.
 - [x] Cache audit + HTTP methods probe (`OPTIONS`/`TRACE`) + IDOR checks + CRLF probe in `fuzz` — v1.17
 - [x] SARIF export + watch webhook + nuclei/httpx ingest + Python 3.13/3.14 CI + `--retries` — v1.18
 - [x] `export --format checklist` alias for `md` + timezone-aware JWT timestamp formatting (no Python 3.12 deprecation warning) — v1.18.1
+- [x] `params` query-echo guard: suppress hash/len false positives when the target reflects arbitrary query input (`echo_target`) — v1.18.2
 
 ## Legal
 
